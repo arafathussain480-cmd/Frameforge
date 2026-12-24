@@ -130,11 +130,45 @@ export async function withTransaction<T>(
   }
 }
 
+export const EXPECTED_SCHEMA_TABLES = [
+  'schema_migrations',
+  'users',
+  'sessions',
+  'jobs',
+  'job_checkpoints',
+  'job_logs',
+  'job_retries',
+  'artifacts',
+  'providers',
+  'platform_settings',
+  'audit_logs',
+] as const;
+
+const COUNT_QUERIES: Record<(typeof EXPECTED_SCHEMA_TABLES)[number], string> = {
+  schema_migrations: 'SELECT COUNT(*)::text AS cnt FROM schema_migrations',
+  users: 'SELECT COUNT(*)::text AS cnt FROM users',
+  sessions: 'SELECT COUNT(*)::text AS cnt FROM sessions',
+  jobs: 'SELECT COUNT(*)::text AS cnt FROM jobs',
+  job_checkpoints: 'SELECT COUNT(*)::text AS cnt FROM job_checkpoints',
+  job_logs: 'SELECT COUNT(*)::text AS cnt FROM job_logs',
+  job_retries: 'SELECT COUNT(*)::text AS cnt FROM job_retries',
+  artifacts: 'SELECT COUNT(*)::text AS cnt FROM artifacts',
+  providers: 'SELECT COUNT(*)::text AS cnt FROM providers',
+  platform_settings: 'SELECT COUNT(*)::text AS cnt FROM platform_settings',
+  audit_logs: 'SELECT COUNT(*)::text AS cnt FROM audit_logs',
+};
+
 export async function checkDbHealth(poolOverride?: Pool): Promise<{
   ok: boolean;
   ssl: boolean;
   latencyMs: number;
   schemaVersion: string | null;
+  appliedMigrations: string[];
+  migration001Recorded: boolean;
+  expectedTables: string[];
+  existingTables: string[];
+  missingTables: string[];
+  schemaComplete: boolean;
   tableCounts: Record<string, number> | null;
   error: string | null;
 }> {
@@ -152,52 +186,83 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
     const latencyMs = Date.now() - start;
 
     let schemaVersion: string | null = null;
+    let appliedMigrations: string[] = [];
+    let migration001Recorded = false;
+    let existingTables: string[] = [];
+    let missingTables: string[] = [...EXPECTED_SCHEMA_TABLES];
     let tableCounts: Record<string, number> | null = null;
+
     try {
-      const mig = await pool.query<{ version: string | null }>(
-        'SELECT MAX(version) AS version FROM schema_migrations',
+      const tableRes = await pool.query<{ table_name: string }>(
+        `SELECT table_name
+         FROM information_schema.tables
+         WHERE table_schema = current_schema()
+           AND table_type = 'BASE TABLE'
+           AND table_name = ANY($1::text[])`,
+        [[...EXPECTED_SCHEMA_TABLES]],
       );
-      schemaVersion = mig.rows[0]?.version ?? null;
-      const counts = await pool.query<{
-        users: string;
-        sessions: string;
-        jobs: string;
-        artifacts: string;
-        providers: string;
-        audit_logs: string;
-      }>(
-        `SELECT
-          (SELECT COUNT(*)::text FROM users) AS users,
-          (SELECT COUNT(*)::text FROM sessions) AS sessions,
-          (SELECT COUNT(*)::text FROM jobs) AS jobs,
-          (SELECT COUNT(*)::text FROM artifacts) AS artifacts,
-          (SELECT COUNT(*)::text FROM providers) AS providers,
-          (SELECT COUNT(*)::text FROM audit_logs) AS audit_logs`,
-      );
-      const row = counts.rows[0];
-      if (row) {
-        tableCounts = {
-          users: Number(row.users),
-          sessions: Number(row.sessions),
-          jobs: Number(row.jobs),
-          artifacts: Number(row.artifacts),
-          providers: Number(row.providers),
-          audit_logs: Number(row.audit_logs),
-        };
+      const foundSet = new Set(tableRes.rows.map((r) => String(r.table_name)));
+      existingTables = EXPECTED_SCHEMA_TABLES.filter((t) => foundSet.has(t));
+      missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !foundSet.has(t));
+
+      if (foundSet.has('schema_migrations')) {
+        const migRes = await pool.query<{ version: string }>(
+          'SELECT version FROM schema_migrations ORDER BY version ASC',
+        );
+        appliedMigrations = migRes.rows.map((r) => String(r.version));
+        schemaVersion = appliedMigrations.at(-1) ?? null;
+        migration001Recorded = appliedMigrations.some(
+          (v) => v === '001_initial' || v === '001' || v.startsWith('001_'),
+        );
+      }
+
+      if (existingTables.length > 0) {
+        const countsMap: Record<string, number> = {};
+        for (const table of EXPECTED_SCHEMA_TABLES) {
+          if (!foundSet.has(table)) continue;
+          const cntRes = await pool.query<{ cnt: string }>(COUNT_QUERIES[table]);
+          countsMap[table] = Number(cntRes.rows[0]?.cnt ?? 0);
+        }
+        tableCounts = countsMap;
       }
     } catch {
-      // Schema not migrated yet — connectivity itself succeeded.
+      // Schema inspection failed or not migrated yet — connectivity itself succeeded.
       schemaVersion = null;
+      appliedMigrations = [];
+      migration001Recorded = false;
+      existingTables = [];
+      missingTables = [...EXPECTED_SCHEMA_TABLES];
       tableCounts = null;
     }
 
-    return { ok: true, ssl: useSsl, latencyMs, schemaVersion, tableCounts, error: null };
+    const schemaComplete = missingTables.length === 0 && migration001Recorded;
+
+    return {
+      ok: true,
+      ssl: useSsl,
+      latencyMs,
+      schemaVersion,
+      appliedMigrations,
+      migration001Recorded,
+      expectedTables: [...EXPECTED_SCHEMA_TABLES],
+      existingTables,
+      missingTables,
+      schemaComplete,
+      tableCounts,
+      error: null,
+    };
   } catch (err) {
     return {
       ok: false,
       ssl: useSsl,
       latencyMs: Date.now() - start,
       schemaVersion: null,
+      appliedMigrations: [],
+      migration001Recorded: false,
+      expectedTables: [...EXPECTED_SCHEMA_TABLES],
+      existingTables: [],
+      missingTables: [...EXPECTED_SCHEMA_TABLES],
+      schemaComplete: false,
       tableCounts: null,
       error: sanitizeDbError(err, 'Failed to connect to PostgreSQL.'),
     };

@@ -116,6 +116,32 @@ function createFakePgPool() {
       ]);
     }
 
+    // Schema table existence check in checkDbHealth
+    if (/FROM information_schema\.tables/i.test(sql)) {
+      const requested = (params[0] as string[]) ?? [];
+      return makeFakeResult(requested.map((table_name) => ({ table_name })));
+    }
+
+    // Per-table COUNT(*) queries in checkDbHealth
+    const cntMatch = /^SELECT COUNT\(\*\)::text AS cnt FROM ([a-z_]+)$/i.exec(sql);
+    if (cntMatch) {
+      const tbl = cntMatch[1];
+      const map: Record<string, number> = {
+        schema_migrations: state.appliedMigrations.size,
+        users: state.users.size,
+        sessions: state.sessions.size,
+        jobs: state.jobs.size,
+        job_checkpoints: state.checkpoints.size,
+        job_logs: state.logs.length,
+        job_retries: state.retries.size,
+        artifacts: state.artifacts.size,
+        providers: state.providers.size,
+        platform_settings: 1,
+        audit_logs: state.auditLogs.length,
+      };
+      return makeFakeResult([{ cnt: String(map[tbl] ?? 0) }]);
+    }
+
     // Users
     if (/^SELECT id FROM users$/i.test(sql)) {
       return makeFakeResult([...state.users.values()].map((u) => ({ id: u.id })));
@@ -546,6 +572,15 @@ async function runTests() {
       const second = await runMigrations(pool);
       assert.deepEqual(second.applied, []);
       assert.deepEqual(second.skipped, ['001_initial']);
+
+      const health = await checkDbHealth(pool);
+      assert.equal(health.ok, true);
+      assert.equal(health.schemaComplete, true);
+      assert.equal(health.migration001Recorded, true);
+      assert.deepEqual(health.missingTables, []);
+      assert.equal(health.existingTables.length, 11);
+      assert.equal(health.tableCounts?.platform_settings, 1);
+      assert.equal(health.tableCounts?.schema_migrations, 1);
     });
 
     await check('PostgresRepository handles env_admin NULL FKs, parameterized SQL, idempotency, retries, and audit logs', async () => {
