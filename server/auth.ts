@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { loadState, updateState } from './store.ts';
+import { getRepository } from './db/index.ts';
+import type { StateRepository } from './db/repository.ts';
 import type {
   DashboardUser,
   RenderArtifact,
@@ -121,11 +122,10 @@ export function getEnvAdminConfig(): EnvAdminConfig {
   return { configured, email, password, passwordHash };
 }
 
-export function isSetupRequired(): boolean {
+export async function isSetupRequired(repo: StateRepository = getRepository()): Promise<boolean> {
   const envAdmin = getEnvAdminConfig();
   if (envAdmin.configured) return false;
-  const users = loadState().users ?? [];
-  return !users.some((u) => u.role === 'admin');
+  return !(await repo.hasAnyAdminUser());
 }
 
 export function getSanitizedUser(user: AuthenticatedUser) {
@@ -136,10 +136,11 @@ export function getSanitizedUser(user: AuthenticatedUser) {
   };
 }
 
-export function verifyCredentials(
+export async function verifyCredentials(
   emailRaw: unknown,
   passwordRaw: unknown,
-): AuthenticatedUser | null {
+  repo: StateRepository = getRepository(),
+): Promise<AuthenticatedUser | null> {
   const email = normalizeEmail(emailRaw);
   const password = typeof passwordRaw === 'string' ? passwordRaw : '';
   if (!email || !password) return null;
@@ -161,8 +162,7 @@ export function verifyCredentials(
     }
   }
 
-  const users = loadState().users ?? [];
-  const match = users.find((u) => normalizeEmail(u.email) === email);
+  const match = await repo.findUserByEmail(email);
   if (!match) {
     // Perform a dummy scrypt verification to reduce user-enumeration timing signal.
     verifyPassword(password, DUMMY_SCRYPT_HASH);
@@ -269,19 +269,15 @@ export function clearSessionCookies(req: Request, res: Response): void {
   ]);
 }
 
-function pruneExpiredSessions(sessions: StoredSession[], nowMs: number): StoredSession[] {
-  return sessions.filter((s) => {
-    const exp = Date.parse(s.expiresAt);
-    return Number.isFinite(exp) && exp > nowMs;
-  });
-}
-
-export function createSessionForUser(user: AuthenticatedUser): {
+export async function createSessionForUser(
+  user: AuthenticatedUser,
+  repo: StateRepository = getRepository(),
+): Promise<{
   rawToken: string;
   csrfToken: string;
   expiresAt: string;
   ttlMs: number;
-} {
+}> {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashSessionToken(rawToken);
   const csrfToken = crypto.randomBytes(24).toString('base64url');
@@ -299,42 +295,37 @@ export function createSessionForUser(user: AuthenticatedUser): {
     expiresAt,
   };
 
-  updateState((s) => {
-    const kept = pruneExpiredSessions(s.sessions ?? [], nowMs);
-    kept.push(record);
-    // Bound total stored sessions to avoid unbounded growth.
-    s.sessions = kept.slice(-100);
-  });
+  await repo.createSession(record);
 
   return { rawToken, csrfToken, expiresAt, ttlMs };
 }
 
-export function revokeSessionByToken(rawToken: string): void {
+export async function revokeSessionByToken(
+  rawToken: string,
+  repo: StateRepository = getRepository(),
+): Promise<void> {
   if (!rawToken) return;
   const targetHash = hashSessionToken(rawToken);
-  const nowMs = Date.now();
-  updateState((s) => {
-    s.sessions = pruneExpiredSessions(s.sessions ?? [], nowMs).filter(
-      (item) => item.tokenHash !== targetHash,
-    );
-  });
+  await repo.revokeSessionByTokenHash(targetHash);
 }
 
-export function resolveSessionFromRequest(req: Request): SessionContext | null {
+export async function resolveSessionFromRequest(
+  req: Request,
+  repo: StateRepository = getRepository(),
+): Promise<SessionContext | null> {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) return null;
 
   const tokenHash = hashSessionToken(rawToken);
-  const state = loadState();
-  const nowMs = Date.now();
-  const stored = (state.sessions ?? []).find((s) => s.tokenHash === tokenHash);
+  const stored = await repo.findSessionByTokenHash(tokenHash);
   if (!stored) return null;
 
+  const nowMs = Date.now();
   const expMs = Date.parse(stored.expiresAt);
   if (!Number.isFinite(expMs) || expMs <= nowMs) {
     // Clean up expired session opportunistically.
-    revokeSessionByToken(rawToken);
+    await revokeSessionByToken(rawToken, repo);
     return null;
   }
 
@@ -355,7 +346,7 @@ export function resolveSessionFromRequest(req: Request): SessionContext | null {
     };
   }
 
-  const user = (state.users ?? []).find((u) => u.id === stored.userId);
+  const user = await repo.findUserById(stored.userId);
   if (!user) return null;
 
   return {
@@ -371,11 +362,14 @@ export function resolveSessionFromRequest(req: Request): SessionContext | null {
   };
 }
 
-export function createStoreUser(input: {
-  email: string;
-  password: string;
-  role: UserRole;
-}): DashboardUser {
+export async function createStoreUser(
+  input: {
+    email: string;
+    password: string;
+    role: UserRole;
+  },
+  repo: StateRepository = getRepository(),
+): Promise<DashboardUser> {
   const now = new Date().toISOString();
   const user: DashboardUser = {
     id: `usr_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
@@ -385,12 +379,7 @@ export function createStoreUser(input: {
     createdAt: now,
     updatedAt: now,
   };
-  updateState((s) => {
-    const list = s.users ?? [];
-    list.push(user);
-    s.users = list;
-  });
-  return user;
+  return repo.createUser(user);
 }
 
 export function getAllowedOrigins(): Set<string> {
@@ -460,28 +449,36 @@ export function verifySameOrigin(req: Request): boolean {
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const session = resolveSessionFromRequest(req);
-  if (!session) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
-  req.authSession = session;
+export function createRequireAuth(repo?: StateRepository) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const session = await resolveSessionFromRequest(req, repo ?? getRepository());
+      if (!session) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      req.authSession = session;
 
-  if (!SAFE_METHODS.has(req.method.toUpperCase())) {
-    if (!verifySameOrigin(req)) {
-      res.status(403).json({ error: 'Cross-origin request rejected.' });
-      return;
-    }
-    const providedCsrf = String(req.headers[CSRF_HEADER_NAME] ?? '').trim();
-    if (!providedCsrf || !constantTimeEqual(providedCsrf, session.csrfToken)) {
-      res.status(403).json({ error: 'Invalid or missing CSRF token.' });
-      return;
-    }
-  }
+      if (!SAFE_METHODS.has(req.method.toUpperCase())) {
+        if (!verifySameOrigin(req)) {
+          res.status(403).json({ error: 'Cross-origin request rejected.' });
+          return;
+        }
+        const providedCsrf = String(req.headers[CSRF_HEADER_NAME] ?? '').trim();
+        if (!providedCsrf || !constantTimeEqual(providedCsrf, session.csrfToken)) {
+          res.status(403).json({ error: 'Invalid or missing CSRF token.' });
+          return;
+        }
+      }
 
-  next();
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
 }
+
+export const requireAuth = createRequireAuth();
 
 export function requireRole(...allowedRoles: UserRole[]) {
   const allowed = new Set<UserRole>(allowedRoles);
@@ -574,4 +571,9 @@ export class LoginRateLimiter {
 export function getClientKey(req: Request): string {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   return `ip:${ip}`;
+}
+
+export function hashIp(req: Request): string {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  return crypto.createHash('sha256').update(ip, 'utf-8').digest('hex').slice(0, 16);
 }

@@ -40,6 +40,7 @@ export interface JobResourceLimits {
 export interface RenderJob {
   id: string;
   ownerId?: string | null;
+  idempotencyKey?: string | null;
   title: string;
   mode: ProductionMode;
   action: JobActionType;
@@ -109,6 +110,13 @@ export interface WorkerTestReport {
   };
 }
 
+export type ArtifactStorageLocation =
+  | 'local'
+  | 'cloudinary'
+  | 'r2'
+  | 'github-actions-artifact'
+  | 'unverified';
+
 export interface RenderArtifact {
   id: string;
   jobId: string;
@@ -117,6 +125,9 @@ export interface RenderArtifact {
   filename: string;
   localPath: string | null;
   externalUrl: string | null;
+  externalStorageKey?: string | null;
+  checksumSha256?: string | null;
+  expiresAt?: string | null;
   sizeBytes: number;
   codec: string | null;
   width: number | null;
@@ -124,7 +135,31 @@ export interface RenderArtifact {
   durationSeconds: number | null;
   verifiedPlayable: boolean;
   validationNote: string;
-  storageLocation: 'local' | 'github-actions-artifact' | 'unverified';
+  storageLocation: ArtifactStorageLocation;
+  createdAt: string;
+}
+
+export interface JobRetryRecord {
+  id: number;
+  jobId: string;
+  attemptNumber: number;
+  workerProvider: string;
+  externalRunId: string | null;
+  status: string;
+  errorMessage: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actorUserId: string | null;
+  actorEmail: string | null;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  metadata: Record<string, unknown>;
+  ipHash: string | null;
   createdAt: string;
 }
 
@@ -192,6 +227,8 @@ export interface PlatformState {
   providers: ProviderEvaluation[];
   users?: DashboardUser[];
   sessions?: StoredSession[];
+  jobRetries?: JobRetryRecord[];
+  auditLogs?: AuditLogEntry[];
   lastTestReport: WorkerTestReport | null;
   settings: CostProtectionSettings;
   updatedAt: string;

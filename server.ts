@@ -3,8 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import express, { type Request, type Response } from 'express';
-import { ARTIFACTS_DIR, loadState, updateState } from './server/store.ts';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { ARTIFACTS_DIR } from './server/store.ts';
+import { getRepository } from './server/db/index.ts';
+import { closeDb, sanitizeDbError } from './server/db/client.ts';
+import { isDuplicateKeyError, type StateRepository } from './server/db/repository.ts';
 import {
   LoginRateLimiter,
   MIN_PASSWORD_LENGTH,
@@ -13,16 +16,17 @@ import {
   canAccessJob,
   clearSessionCookies,
   constantTimeEqual,
+  createRequireAuth,
   createSessionForUser,
   createStoreUser,
   getClientKey,
   getEnvAdminConfig,
   getSanitizedUser,
+  hashIp,
   isSetupRequired,
   isValidEmail,
   normalizeEmail,
   parseCookies,
-  requireAuth,
   requireRole,
   resolveSessionFromRequest,
   revokeSessionByToken,
@@ -67,6 +71,39 @@ function createId(prefix: string): string {
 function safeString(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
+}
+
+function readIdempotencyKey(req: Request): string | null {
+  const headerVal = req.headers['idempotency-key'];
+  const raw = typeof headerVal === 'string' ? headerVal : req.body?.idempotencyKey;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  // Restrict to safe URL-token characters to prevent control characters or junk keys.
+  if (!/^[A-Za-z0-9._:-]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>,
+) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function isDbConnectivityError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  return (
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ENOTFOUND' ||
+    code === '57P01' ||
+    code === '57014' ||
+    code === '08001' ||
+    code === '08006'
+  );
 }
 
 function isValidHttpUrl(value: string | null | undefined): string | null {
@@ -211,11 +248,10 @@ function appendLog(job: RenderJob, level: 'info' | 'warn' | 'error', message: st
 }
 
 function applyReportToJob(
-  s: { lastTestReport: WorkerTestReport | null },
   job: RenderJob,
   rawReport: Record<string, unknown>,
   now: string,
-): WorkerTestReport {
+): { report: WorkerTestReport; checkpoints: JobCheckpoint[] } {
   const env = (rawReport.workerEnvironment ?? {}) as Record<string, unknown>;
   const tools = (rawReport.tools ?? {}) as Record<string, unknown>;
   const checks = (rawReport.checks ?? {}) as Record<string, unknown>;
@@ -264,10 +300,9 @@ function applyReportToJob(
     },
   };
 
-  s.lastTestReport = report;
-
+  const checkpoints = job.checkpoints.map((c) => ({ ...c }));
   const setCp = (id: string, status: JobCheckpoint['status'], detail: string | null) => {
-    const cp = job.checkpoints.find((c) => c.id === id);
+    const cp = checkpoints.find((c) => c.id === id);
     if (cp) {
       cp.status = status;
       cp.updatedAt = now;
@@ -308,7 +343,7 @@ function applyReportToJob(
     setCp('report_saved', 'completed', 'Environment probe report saved.');
   }
 
-  return report;
+  return { report, checkpoints };
 }
 
 function verifyCallbackToken(req: Request): boolean {
@@ -340,14 +375,43 @@ const VALID_ROLES = new Set<UserRole>(['admin', 'operator', 'viewer']);
 
 export interface CreateAppOptions {
   cloudflareAdapterOverride?: CloudflareWorkerAdapter;
+  repoOverride?: StateRepository;
   loginMaxAttempts?: number;
   loginWindowMs?: number;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  const repo = options.repoOverride ?? getRepository();
+  const requireAuth = createRequireAuth(repo);
   const activeCloudflareAdapter = options.cloudflareAdapterOverride ?? cloudflareAdapter;
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
+
+  const safeAudit = async (
+    req: Request,
+    action: string,
+    extra: {
+      actorUserId?: string | null;
+      actorEmail?: string | null;
+      targetType?: string | null;
+      targetId?: string | null;
+      metadata?: Record<string, unknown>;
+    } = {},
+  ): Promise<void> => {
+    try {
+      await repo.appendAuditLog({
+        actorUserId: extra.actorUserId ?? req.authSession?.user.id ?? null,
+        actorEmail: extra.actorEmail ?? req.authSession?.user.email ?? null,
+        action,
+        targetType: extra.targetType ?? null,
+        targetId: extra.targetId ?? null,
+        metadata: extra.metadata ?? {},
+        ipHash: hashIp(req),
+      });
+    } catch {
+      // Audit logging must not leak DB internals or break completed actions.
+    }
+  };
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -373,13 +437,13 @@ export function createApp(options: CreateAppOptions = {}) {
   // ------------------------------------------------------------------
   // Dashboard authentication & session routes
   // ------------------------------------------------------------------
-  app.get('/api/auth/session', (req: Request, res: Response) => {
+  app.get('/api/auth/session', asyncHandler(async (req: Request, res: Response) => {
     const envAdmin = getEnvAdminConfig();
-    const session = resolveSessionFromRequest(req);
+    const session = await resolveSessionFromRequest(req, repo);
     if (!session) {
       res.json({
         authenticated: false,
-        setupRequired: isSetupRequired(),
+        setupRequired: await isSetupRequired(repo),
         envAdminConfigured: envAdmin.configured,
         user: null,
         csrfToken: null,
@@ -395,9 +459,9 @@ export function createApp(options: CreateAppOptions = {}) {
       csrfToken: session.csrfToken,
       expiresAt: session.expiresAt,
     });
-  });
+  }));
 
-  app.post('/api/auth/setup', (req: Request, res: Response) => {
+  app.post('/api/auth/setup', asyncHandler(async (req: Request, res: Response) => {
     if (!verifySameOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin request rejected.' });
       return;
@@ -409,7 +473,7 @@ export function createApp(options: CreateAppOptions = {}) {
       });
       return;
     }
-    if (!isSetupRequired()) {
+    if (!(await isSetupRequired(repo))) {
       res.status(409).json({ error: 'Administrator account has already been initialized.' });
       return;
     }
@@ -425,10 +489,25 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
-    const created = createStoreUser({ email, password, role: 'admin' });
+    let created;
+    try {
+      created = await createStoreUser({ email, password, role: 'admin' }, repo);
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+      throw err;
+    }
     const sessionUser = { id: created.id, email: created.email, role: created.role, source: 'store' as const };
-    const session = createSessionForUser(sessionUser);
+    const session = await createSessionForUser(sessionUser, repo);
     setSessionCookies(req, res, session.rawToken, session.csrfToken, session.ttlMs);
+    await safeAudit(req, 'auth.setup.admin', {
+      actorUserId: created.id,
+      actorEmail: created.email,
+      targetType: 'user',
+      targetId: created.id,
+    });
 
     res.status(201).json({
       authenticated: true,
@@ -436,9 +515,9 @@ export function createApp(options: CreateAppOptions = {}) {
       csrfToken: session.csrfToken,
       expiresAt: session.expiresAt,
     });
-  });
+  }));
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', asyncHandler(async (req: Request, res: Response) => {
     if (!verifySameOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin request rejected.' });
       return;
@@ -457,20 +536,28 @@ export function createApp(options: CreateAppOptions = {}) {
 
     if (!email || !password) {
       loginLimiter.recordFailure(rateKeys);
+      await safeAudit(req, 'auth.login.failed', { actorEmail: email || null, metadata: { reason: 'missing_credentials' } });
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
 
-    const user = verifyCredentials(email, password);
+    const user = await verifyCredentials(email, password, repo);
     if (!user) {
       loginLimiter.recordFailure(rateKeys);
+      await safeAudit(req, 'auth.login.failed', { actorEmail: email, metadata: { reason: 'invalid_credentials' } });
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
 
     loginLimiter.reset(rateKeys);
-    const session = createSessionForUser(user);
+    const session = await createSessionForUser(user, repo);
     setSessionCookies(req, res, session.rawToken, session.csrfToken, session.ttlMs);
+    await safeAudit(req, 'auth.login.success', {
+      actorUserId: user.id,
+      actorEmail: user.email,
+      targetType: 'session',
+      metadata: { role: user.role },
+    });
 
     res.json({
       authenticated: true,
@@ -478,18 +565,19 @@ export function createApp(options: CreateAppOptions = {}) {
       csrfToken: session.csrfToken,
       expiresAt: session.expiresAt,
     });
-  });
+  }));
 
-  app.post('/api/auth/logout', requireAuth, (req: Request, res: Response) => {
+  app.post('/api/auth/logout', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const cookies = parseCookies(req);
-    revokeSessionByToken(cookies[SESSION_COOKIE_NAME] ?? '');
+    await revokeSessionByToken(cookies[SESSION_COOKIE_NAME] ?? '', repo);
+    await safeAudit(req, 'auth.logout', { targetType: 'session' });
     clearSessionCookies(req, res);
     res.json({ ok: true, authenticated: false });
-  });
+  }));
 
-  app.get('/api/auth/users', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
+  app.get('/api/auth/users', requireAuth, requireRole('admin'), asyncHandler(async (_req: Request, res: Response) => {
     const envAdmin = getEnvAdminConfig();
-    const storeUsers = (loadState().users ?? []).map((u) => ({
+    const storeUsers = (await repo.listUsers()).map((u) => ({
       id: u.id,
       email: u.email,
       role: u.role,
@@ -500,9 +588,9 @@ export function createApp(options: CreateAppOptions = {}) {
       ? [{ id: 'env_admin', email: envAdmin.email, role: 'admin' as const, createdAt: null, source: 'env' as const }, ...storeUsers]
       : storeUsers;
     res.json({ users });
-  });
+  }));
 
-  app.post('/api/auth/users', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  app.post('/api/auth/users', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
     const email = normalizeEmail(req.body?.email);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const roleRaw = safeString(req.body?.role, 32) as UserRole;
@@ -518,12 +606,26 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(400).json({ error: 'Role must be "admin", "operator", or "viewer".' });
       return;
     }
-    const existing = (loadState().users ?? []).some((u) => normalizeEmail(u.email) === email);
+    const existing = await repo.findUserByEmail(email);
     if (existing) {
       res.status(409).json({ error: 'A user with this email already exists.' });
       return;
     }
-    const created = createStoreUser({ email, password, role: roleRaw });
+    let created;
+    try {
+      created = await createStoreUser({ email, password, role: roleRaw }, repo);
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        res.status(409).json({ error: 'A user with this email already exists.' });
+        return;
+      }
+      throw err;
+    }
+    await safeAudit(req, 'user.create', {
+      targetType: 'user',
+      targetId: created.id,
+      metadata: { role: created.role },
+    });
     res.status(201).json({
       user: {
         id: created.id,
@@ -532,12 +634,17 @@ export function createApp(options: CreateAppOptions = {}) {
         createdAt: created.createdAt,
       },
     });
-  });
+  }));
 
-  app.get('/api/system/status', requireAuth, (req: Request, res: Response) => {
+  app.get('/api/system/status', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authSession!.user;
-    const state = loadState();
-    const visibleJobs = state.jobs.filter((j) => canAccessJob(user, j));
+    const [allJobs, providers, settings, lastTestReport] = await Promise.all([
+      repo.listJobs(),
+      repo.listProviders(),
+      repo.getSettings(),
+      repo.getLastTestReport(),
+    ]);
+    const visibleJobs = allJobs.filter((j) => canAccessJob(user, j));
     const adapter = getActiveWorkerAdapter();
     const workerConfig = adapter.getConfiguration();
     const firebase = getFirebaseConfigStatus();
@@ -550,6 +657,7 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({
       phase: 2,
       serverTime: new Date().toISOString(),
+      persistence: { backend: repo.backend },
       jobCounts: {
         total: visibleJobs.length,
         completed: completedJobs,
@@ -565,24 +673,24 @@ export function createApp(options: CreateAppOptions = {}) {
       storage: user.role === 'admin'
         ? storage
         : { ...storage, artifactsDirectory: 'restricted' },
-      costProtection: state.settings,
-      lastTestReport: user.role === 'admin' ? state.lastTestReport : null,
+      costProtection: settings,
+      lastTestReport: user.role === 'admin' ? lastTestReport : null,
       engineStatus: {
         cartoon2d: {
           primaryEngine: 'Synfig',
           secondaryCandidate: 'OpenToonz',
           status: !workerConfig.configured
             ? 'worker_not_configured'
-            : state.lastTestReport?.checks.outputVerified
+            : lastTestReport?.checks.outputVerified
               ? 'verified'
-              : state.lastTestReport?.status === 'failed'
+              : lastTestReport?.status === 'failed'
                 ? 'failed'
                 : 'not_tested',
         },
         realisticCinematic: {
           engineType: 'Hosted AI video-generation providers (independent)',
-          trackedProviders: state.providers.length,
-          status: state.providers.some((p) => p.testStatus === 'verified_free')
+          trackedProviders: providers.length,
+          status: providers.some((p) => p.testStatus === 'verified_free')
             ? 'provider_verified'
             : 'not_tested',
         },
@@ -593,27 +701,33 @@ export function createApp(options: CreateAppOptions = {}) {
         note: 'Not tested — live quota counters require authenticated provider API access.',
       },
     });
-  });
+  }));
 
-  app.post('/api/worker/check', requireAuth, requireRole('admin', 'operator'), async (_req: Request, res: Response) => {
+  app.post('/api/worker/check', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (_req: Request, res: Response) => {
     const adapter = getActiveWorkerAdapter();
     const result = await adapter.checkAvailability();
     res.json(result);
-  });
+  }));
 
-  app.post('/api/worker/diagnostics', requireAuth, requireRole('admin', 'operator'), async (_req: Request, res: Response) => {
+  app.post('/api/worker/diagnostics', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (_req: Request, res: Response) => {
     const adapter = getActiveWorkerAdapter();
     const report = await adapter.runDiagnostics();
     res.json(report);
-  });
+  }));
 
   // ------------------------------------------------------------------
   // Phase 2: Cloudflare Worker -> GitHub Actions proxy routes
   // Secrets (CLOUDFLARE_WORKER_API_KEY, GITHUB_TOKEN) never leave server.
   // ------------------------------------------------------------------
-  app.get('/api/cloudflare/status', (req: Request, res: Response) => {
+  app.get('/api/cloudflare/status', asyncHandler(async (req: Request, res: Response) => {
     const cfg = activeCloudflareAdapter.getConfiguration();
-    const session = resolveSessionFromRequest(req);
+    let session = null;
+    try {
+      session = await resolveSessionFromRequest(req, repo);
+    } catch {
+      // Keep public probe safe and sanitized even if persistence backend is temporarily unreachable.
+      session = null;
+    }
     if (!session) {
       // Public deployment probe: reveal no worker URL, repo, missing env names, or internal notes.
       res.json({
@@ -630,24 +744,42 @@ export function createApp(options: CreateAppOptions = {}) {
       persistenceMode: 'stateless-github-correlated',
       timestamp: new Date().toISOString(),
     });
-  });
+  }));
 
-  app.post('/api/cloudflare/health', requireAuth, requireRole('admin', 'operator'), async (_req: Request, res: Response) => {
+  app.post('/api/cloudflare/health', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (_req: Request, res: Response) => {
     const result = await activeCloudflareAdapter.checkCloudflareHealth();
     res.json(result);
-  });
+  }));
 
-  app.post('/api/cloudflare/jobs', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
+  app.post('/api/cloudflare/jobs', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
     const rawAction = safeString(req.body?.action, 64) || 'synfig-ffmpeg-smoke-test';
     if (rawAction !== 'synfig-ffmpeg-smoke-test' && rawAction !== 'probe-only') {
       res.status(400).json({ error: 'Only "synfig-ffmpeg-smoke-test" or "probe-only" are allowed.' });
       return;
     }
 
-    const state = loadState();
-    if (!state.settings.freeFirstOnly) {
+    const settings = await repo.getSettings();
+    if (!settings.freeFirstOnly) {
       res.status(403).json({ error: 'Free-first policy must remain active.' });
       return;
+    }
+
+    const idempotencyKey = readIdempotencyKey(req);
+    if (idempotencyKey) {
+      const existingByKey = await repo.findJobByIdempotencyKey(idempotencyKey);
+      if (existingByKey) {
+        if (!canAccessJob(req.authSession!.user, existingByKey)) {
+          res.status(409).json({ error: 'Idempotency key is already in use.' });
+          return;
+        }
+        res.status(200).json({
+          job: existingByKey,
+          dispatched: false,
+          deduplicated: true,
+          message: 'Duplicate request ignored (idempotency key already used).',
+        });
+        return;
+      }
     }
 
     const cfg = activeCloudflareAdapter.getConfiguration();
@@ -655,6 +787,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const job: RenderJob = {
       id: createJobId(),
       ownerId: req.authSession!.user.id,
+      idempotencyKey,
       title:
         rawAction === 'probe-only'
           ? 'Cloudflare → 2D Worker Probe'
@@ -696,10 +829,16 @@ export function createApp(options: CreateAppOptions = {}) {
       job.checkpoints[0].updatedAt = now;
       job.checkpoints[0].detail = msg;
       appendLog(job, 'error', msg);
-      updateState((s) => {
-        s.jobs.unshift(job);
-      });
-      res.status(409).json({ job, dispatched: false, message: msg });
+      const saved = await repo.createJob(job);
+      if (!saved.created) {
+        if (!canAccessJob(req.authSession!.user, saved.job)) {
+          res.status(409).json({ error: 'Idempotency key is already in use.' });
+          return;
+        }
+        res.status(200).json({ job: saved.job, dispatched: false, deduplicated: true, message: 'Duplicate request ignored.' });
+        return;
+      }
+      res.status(409).json({ job: saved.job, dispatched: false, message: msg });
       return;
     }
 
@@ -712,10 +851,13 @@ export function createApp(options: CreateAppOptions = {}) {
       job.status = 'failed';
       job.errorMessage = dispatch.message;
       appendLog(job, 'error', dispatch.message);
-      updateState((s) => {
-        s.jobs.unshift(job);
+      const saved = await repo.createJob(job);
+      await safeAudit(req, 'job.dispatch', {
+        targetType: 'job',
+        targetId: saved.job.id,
+        metadata: { action: rawAction, provider: 'cloudflare', accepted: false },
       });
-      res.status(502).json({ job, dispatched: false, message: dispatch.message });
+      res.status(502).json({ job: saved.job, dispatched: false, message: dispatch.message });
       return;
     }
 
@@ -726,15 +868,26 @@ export function createApp(options: CreateAppOptions = {}) {
     job.externalRunUrl = dispatch.externalRunUrl;
     appendLog(job, 'info', dispatch.message);
 
-    updateState((s) => {
-      s.jobs.unshift(job);
+    const saved = await repo.createJob(job);
+    if (!saved.created) {
+      if (!canAccessJob(req.authSession!.user, saved.job)) {
+        res.status(409).json({ error: 'Idempotency key is already in use.' });
+        return;
+      }
+      res.status(200).json({ job: saved.job, dispatched: false, deduplicated: true, message: 'Duplicate request ignored.' });
+      return;
+    }
+    await safeAudit(req, 'job.dispatch', {
+      targetType: 'job',
+      targetId: saved.job.id,
+      metadata: { action: rawAction, provider: 'cloudflare', accepted: true },
     });
 
-    res.status(202).json({ job, dispatched: true, message: dispatch.message });
-  });
+    res.status(202).json({ job: saved.job, dispatched: true, message: dispatch.message });
+  }));
 
-  app.post('/api/cloudflare/jobs/:id/poll', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const job = loadState().jobs.find((j) => j.id === req.params.id);
+  app.post('/api/cloudflare/jobs/:id/poll', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -744,19 +897,16 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     const remote = await activeCloudflareAdapter.fetchJobStatus(job);
-    const updated = updateState((s) => {
-      const target = s.jobs.find((j) => j.id === job.id);
-      if (!target) return null;
+    const updated = await repo.updateJob(job.id, (target) => {
       const now = new Date().toISOString();
       const transition = applyRemotePollStatus(target, remote, now);
       appendLog(target, transition.logLevel, transition.logMessage);
-      return target;
     });
     res.json({ job: updated, remoteStatus: remote });
-  });
+  }));
 
-  app.get('/api/cloudflare/jobs/:id/artifacts', requireAuth, async (req: Request, res: Response) => {
-    const job = loadState().jobs.find((j) => j.id === req.params.id);
+  app.get('/api/cloudflare/jobs/:id/artifacts', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -785,10 +935,10 @@ export function createApp(options: CreateAppOptions = {}) {
       })),
       message: listed.message,
     });
-  });
+  }));
 
-  app.post('/api/cloudflare/jobs/:id/artifacts', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const job = loadState().jobs.find((j) => j.id === req.params.id);
+  app.post('/api/cloudflare/jobs/:id/artifacts', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -825,12 +975,9 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const dl = await activeCloudflareAdapter.downloadJobArtifactViaWorker(job.id, candidate.id);
     if (!dl.ok || !dl.data) {
-      updateState((s) => {
-        const target = s.jobs.find((j) => j.id === job.id);
-        if (target) {
-          appendLog(target, 'error', dl.message);
-          target.updatedAt = new Date().toISOString();
-        }
+      await repo.updateJob(job.id, (target) => {
+        appendLog(target, 'error', dl.message);
+        target.updatedAt = new Date().toISOString();
       });
       res.status(502).json({ error: dl.message });
       return;
@@ -840,83 +987,94 @@ export function createApp(options: CreateAppOptions = {}) {
     const processed = await processArtifactZip(dl.data, artifactId);
     const now = new Date().toISOString();
 
-    const result = updateState((s) => {
-      const target = s.jobs.find((j) => j.id === job.id);
-      if (!target) return { job: null, artifact: null };
-      if (remote.externalRunId) target.externalRunId = remote.externalRunId;
-      if (remote.externalRunUrl) target.externalRunUrl = remote.externalRunUrl;
-
-      if (processed.logTail) {
-        for (const line of processed.logTail.split(/\r?\n/).slice(-35)) {
-          if (line.trim()) appendLog(target, 'info', line.trim());
-        }
+    const logLines: Array<{ level: 'info' | 'warn' | 'error'; message: string }> = [];
+    if (processed.logTail) {
+      for (const line of processed.logTail.split(/\r?\n/).slice(-35)) {
+        if (line.trim()) logLines.push({ level: 'info', message: line.trim() });
       }
-      if (processed.report) {
-        applyReportToJob(s, target, processed.report, now);
-      }
-      appendLog(target, processed.ok ? 'info' : 'error', processed.message);
+    }
+    const applied = processed.report ? applyReportToJob(job, processed.report, now) : null;
+    logLines.push({ level: processed.ok ? 'info' : 'error', message: processed.message });
 
-      let storedArtifact: RenderArtifact | null = null;
-      const mp4Verified = isMp4VerificationComplete(processed);
-      if (mp4Verified && processed.mp4StoredFilename && processed.mp4Probe) {
-        const existingIdx = s.artifacts.findIndex((a) => a.id === artifactId || a.jobId === target.id);
-        storedArtifact = {
-          id: artifactId,
-          jobId: target.id,
-          ownerId: target.ownerId ?? null,
-          mode: target.mode,
-          filename: 'test-animation.mp4',
-          localPath: processed.mp4StoredFilename,
-          externalUrl: remote.externalRunUrl ?? target.externalRunUrl,
-          sizeBytes: processed.mp4SizeBytes,
-          codec: processed.mp4Probe.codec,
-          width: processed.mp4Probe.width,
-          height: processed.mp4Probe.height,
-          durationSeconds: processed.mp4Probe.durationSeconds,
-          verifiedPlayable: true,
-          validationNote: 'Retrieved via Cloudflare Worker proxy and verified with server-side ffprobe.',
-          storageLocation: 'local',
-          createdAt: now,
-        };
-        if (existingIdx >= 0) s.artifacts[existingIdx] = storedArtifact;
-        else s.artifacts.unshift(storedArtifact);
-        target.artifactId = storedArtifact.id;
-        target.status = 'completed';
-        target.errorMessage = null;
-        target.completedAt = now;
-      } else {
-        // Never mark a render job completed without a downloaded, ffprobe-verified MP4.
-        if (target.status === 'completed') {
-          target.status = 'running';
-          target.completedAt = null;
-        }
-        target.errorMessage = processed.message;
-      }
-      target.updatedAt = now;
-      return { job: target, artifact: storedArtifact };
-    });
+    const mp4Verified = isMp4VerificationComplete(processed);
+    let result;
+    if (mp4Verified && processed.mp4StoredFilename && processed.mp4Probe) {
+      const storedArtifact: RenderArtifact = {
+        id: artifactId,
+        jobId: job.id,
+        ownerId: job.ownerId ?? null,
+        mode: job.mode,
+        filename: 'test-animation.mp4',
+        localPath: processed.mp4StoredFilename,
+        externalUrl: remote.externalRunUrl ?? job.externalRunUrl,
+        sizeBytes: processed.mp4SizeBytes,
+        codec: processed.mp4Probe.codec,
+        width: processed.mp4Probe.width,
+        height: processed.mp4Probe.height,
+        durationSeconds: processed.mp4Probe.durationSeconds,
+        verifiedPlayable: true,
+        validationNote: 'Retrieved via Cloudflare Worker proxy and verified with server-side ffprobe.',
+        storageLocation: 'local',
+        createdAt: now,
+      };
+      result = await repo.completeJobWithVerifiedArtifact({
+        jobId: job.id,
+        artifact: storedArtifact,
+        externalRunId: remote.externalRunId,
+        externalRunUrl: remote.externalRunUrl,
+        logLines,
+        checkpoints: applied?.checkpoints,
+        report: applied?.report,
+        now,
+      });
+    } else {
+      // Never mark a render job completed without a downloaded, ffprobe-verified MP4.
+      result = await repo.recordUnverifiedArtifactOutcome({
+        jobId: job.id,
+        errorMessage: processed.message,
+        remoteFailed: false,
+        externalRunId: remote.externalRunId,
+        externalRunUrl: remote.externalRunUrl,
+        logLines,
+        checkpoints: applied?.checkpoints,
+        report: applied?.report,
+        now,
+      });
+    }
 
-    const verifiedOk = isMp4VerificationComplete(processed);
     res.json({
-      ok: verifiedOk,
+      ok: mp4Verified,
       message: processed.message,
       job: result.job,
       artifact: result.artifact,
       mp4Probe: processed.mp4Probe,
     });
-  });
+  }));
 
-  app.post('/api/worker/test-lab/run', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
+  app.post('/api/worker/test-lab/run', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
     const rawAction = safeString(req.body?.action, 64) || 'synfig-ffmpeg-smoke-test';
     if (rawAction !== 'probe-only' && rawAction !== 'synfig-ffmpeg-smoke-test') {
       res.status(400).json({ error: 'Only "probe-only" or "synfig-ffmpeg-smoke-test" actions are permitted.' });
       return;
     }
 
-    const state = loadState();
-    if (!state.settings.freeFirstOnly) {
+    const settings = await repo.getSettings();
+    if (!settings.freeFirstOnly) {
       res.status(403).json({ error: 'Free-first policy must remain active in Phase 1.' });
       return;
+    }
+
+    const idempotencyKey = readIdempotencyKey(req);
+    if (idempotencyKey) {
+      const existingByKey = await repo.findJobByIdempotencyKey(idempotencyKey);
+      if (existingByKey) {
+        if (!canAccessJob(req.authSession!.user, existingByKey)) {
+          res.status(409).json({ error: 'Idempotency key is already in use.' });
+          return;
+        }
+        res.status(200).json({ job: existingByKey, dispatched: false, deduplicated: true, message: 'Duplicate request ignored.' });
+        return;
+      }
     }
 
     const adapter =
@@ -929,6 +1087,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const job: RenderJob = {
       id: createJobId(),
       ownerId: req.authSession!.user.id,
+      idempotencyKey,
       title:
         rawAction === 'probe-only'
           ? '2D Worker Environment Probe'
@@ -971,10 +1130,8 @@ export function createApp(options: CreateAppOptions = {}) {
       job.checkpoints[0].detail = msg;
       appendLog(job, 'error', msg);
       appendLog(job, 'info', 'No local or simulated rendering was executed. Configure a remote Linux worker to run this test.');
-      updateState((s) => {
-        s.jobs.unshift(job);
-      });
-      res.status(409).json({ job, dispatched: false, message: msg });
+      const saved = await repo.createJob(job);
+      res.status(409).json({ job: saved.job, dispatched: false, message: msg });
       return;
     }
 
@@ -990,11 +1147,14 @@ export function createApp(options: CreateAppOptions = {}) {
       if (dispatch.troubleshooting) {
         appendLog(job, 'info', `Resolution: ${dispatch.troubleshooting}`);
       }
-      updateState((s) => {
-        s.jobs.unshift(job);
+      const saved = await repo.createJob(job);
+      await safeAudit(req, 'job.dispatch', {
+        targetType: 'job',
+        targetId: saved.job.id,
+        metadata: { action: rawAction, provider: config.provider, accepted: false },
       });
       res.status(502).json({
-        job,
+        job: saved.job,
         dispatched: false,
         message: dispatch.message,
         errorCode: dispatch.errorCode,
@@ -1009,14 +1169,17 @@ export function createApp(options: CreateAppOptions = {}) {
     job.externalRunUrl = dispatch.externalRunUrl;
     appendLog(job, 'info', dispatch.message);
 
-    updateState((s) => {
-      s.jobs.unshift(job);
+    const saved = await repo.createJob(job);
+    await safeAudit(req, 'job.dispatch', {
+      targetType: 'job',
+      targetId: saved.job.id,
+      metadata: { action: rawAction, provider: config.provider, accepted: true },
     });
 
-    res.status(202).json({ job, dispatched: true, message: dispatch.message });
-  });
+    res.status(202).json({ job: saved.job, dispatched: true, message: dispatch.message });
+  }));
 
-  app.post('/api/worker/callback', (req: Request, res: Response) => {
+  app.post('/api/worker/callback', asyncHandler(async (req: Request, res: Response) => {
     if (!verifyCallbackToken(req)) {
       res.status(401).json({ error: 'Unauthorized worker callback.' });
       return;
@@ -1028,66 +1191,76 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
+    const existingJob = await repo.getJobById(jobId);
+    if (!existingJob) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+
     const externalRunId = safeString(req.body?.externalRunId, 64) || null;
     const externalRunUrl = isValidHttpUrl(safeString(req.body?.externalRunUrl, 500));
     const logTail = safeString(req.body?.logTail, 16000);
     const rawReport = req.body?.report as Record<string, unknown> | undefined;
+    const now = new Date().toISOString();
 
-    const updated = updateState((s) => {
-      const job = s.jobs.find((j) => j.id === jobId);
-      if (!job) return null;
+    const logLines = logTail
+      ? logTail
+          .split(/\r?\n/)
+          .slice(-40)
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
 
-      const now = new Date().toISOString();
-      job.updatedAt = now;
-      if (externalRunId) job.externalRunId = externalRunId;
-      if (externalRunUrl) job.externalRunUrl = externalRunUrl;
+    let report: WorkerTestReport | null = null;
+    let checkpoints: JobCheckpoint[] | undefined;
+    let reportStatus: 'completed' | 'failed' | undefined;
+    let artifactRecord: RenderArtifact | null = null;
+    let awaitingVerificationLog: string | null = null;
 
-      if (logTail) {
-        for (const line of logTail.split(/\r?\n/).slice(-40)) {
-          if (line.trim()) appendLog(job, 'info', line.trim());
-        }
+    if (rawReport && typeof rawReport === 'object') {
+      const applied = applyReportToJob(existingJob, rawReport, now);
+      report = applied.report;
+      checkpoints = applied.checkpoints;
+      reportStatus = report.status === 'completed' ? 'completed' : 'failed';
+
+      if (report.checks.outputVerified && report.artifact.filename && !existingJob.artifactId) {
+        artifactRecord = {
+          id: createId('art'),
+          jobId: existingJob.id,
+          ownerId: existingJob.ownerId ?? null,
+          mode: existingJob.mode,
+          filename: report.artifact.filename,
+          localPath: null,
+          externalUrl: externalRunUrl,
+          sizeBytes: report.artifact.sizeBytes,
+          codec: report.artifact.codec,
+          width: report.artifact.width || null,
+          height: report.artifact.height || null,
+          durationSeconds: report.artifact.durationSeconds || null,
+          verifiedPlayable: true,
+          validationNote: 'Validated via ffprobe on remote Linux worker. Click "Sync Artifact" to download MP4 for inline playback.',
+          storageLocation: 'github-actions-artifact',
+          createdAt: now,
+        };
       }
 
-      if (rawReport && typeof rawReport === 'object') {
-        const report = applyReportToJob(s, job, rawReport, now);
-        const reportStatus = report.status === 'completed' ? 'completed' : 'failed';
-
-        if (report.checks.outputVerified && report.artifact.filename && !job.artifactId) {
-          const artifactRecord: RenderArtifact = {
-            id: createId('art'),
-            jobId: job.id,
-            ownerId: job.ownerId ?? null,
-            mode: job.mode,
-            filename: report.artifact.filename,
-            localPath: null,
-            externalUrl: externalRunUrl,
-            sizeBytes: report.artifact.sizeBytes,
-            codec: report.artifact.codec,
-            width: report.artifact.width || null,
-            height: report.artifact.height || null,
-            durationSeconds: report.artifact.durationSeconds || null,
-            verifiedPlayable: true,
-            validationNote: 'Validated via ffprobe on remote Linux worker. Click "Sync Artifact" to download MP4 for inline playback.',
-            storageLocation: 'github-actions-artifact',
-            createdAt: now,
-          };
-          s.artifacts.unshift(artifactRecord);
-          job.artifactId = artifactRecord.id;
-        }
-
-        if (job.action === 'synfig-ffmpeg-smoke-test' && reportStatus === 'completed') {
-          // Remote webhook alone cannot complete a render job before local MP4 verification.
-          job.status = 'running';
-          job.completedAt = null;
-          appendLog(job, 'info', AWAITING_VERIFICATION_LOG);
-        } else {
-          job.status = reportStatus;
-          job.errorMessage = report.error;
-          job.completedAt = now;
-        }
+      if (existingJob.action === 'synfig-ffmpeg-smoke-test' && reportStatus === 'completed') {
+        // Remote webhook alone cannot complete a render job before local MP4 verification.
+        awaitingVerificationLog = AWAITING_VERIFICATION_LOG;
       }
+    }
 
-      return job;
+    const updated = await repo.recordRemoteReportCallback({
+      jobId,
+      externalRunId,
+      externalRunUrl,
+      logLines,
+      report,
+      reportStatus,
+      artifact: artifactRecord,
+      awaitingVerificationLog,
+      checkpoints,
+      now,
     });
 
     if (!updated) {
@@ -1096,24 +1269,21 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     res.json({ ok: true, jobId: updated.id, status: updated.status });
-  });
+  }));
 
-  app.get('/api/jobs', requireAuth, (req: Request, res: Response) => {
+  app.get('/api/jobs', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const statusFilter = safeString(req.query.status, 32);
     const modeFilter = safeString(req.query.mode, 32);
-    const state = loadState();
-    let jobs = state.jobs.filter((j) => canAccessJob(req.authSession!.user, j));
-    if (statusFilter && statusFilter !== 'all') {
-      jobs = jobs.filter((j) => j.status === statusFilter);
-    }
-    if (modeFilter && modeFilter !== 'all') {
-      jobs = jobs.filter((j) => j.mode === modeFilter);
-    }
+    const allJobs = await repo.listJobs({
+      status: statusFilter || undefined,
+      mode: modeFilter || undefined,
+    });
+    const jobs = allJobs.filter((j) => canAccessJob(req.authSession!.user, j));
     res.json({ jobs });
-  });
+  }));
 
-  app.get('/api/jobs/:id', requireAuth, (req: Request, res: Response) => {
-    const job = loadState().jobs.find((j) => j.id === req.params.id);
+  app.get('/api/jobs/:id', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1123,9 +1293,9 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     res.json({ job });
-  });
+  }));
 
-  app.post('/api/jobs', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
+  app.post('/api/jobs', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
     const title = safeString(req.body?.title, 120);
     const mode = safeString(req.body?.mode, 32) as ProductionMode;
     const action = safeString(req.body?.action, 64) as JobActionType;
@@ -1152,6 +1322,24 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
+    const idempotencyKey = readIdempotencyKey(req);
+    if (idempotencyKey) {
+      const existingByKey = await repo.findJobByIdempotencyKey(idempotencyKey);
+      if (existingByKey) {
+        if (!canAccessJob(req.authSession!.user, existingByKey)) {
+          res.status(409).json({ error: 'Idempotency key is already in use.' });
+          return;
+        }
+        res.status(200).json({
+          job: existingByKey,
+          dispatched: false,
+          deduplicated: true,
+          message: 'Duplicate request ignored (idempotency key already used).',
+        });
+        return;
+      }
+    }
+
     const now = new Date().toISOString();
     const adapter =
       options.cloudflareAdapterOverride && getRequestedWorkerProvider() === 'cloudflare'
@@ -1165,6 +1353,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const job: RenderJob = {
       id: createJobId(),
       ownerId: req.authSession!.user.id,
+      idempotencyKey,
       title,
       mode,
       action,
@@ -1215,10 +1404,8 @@ export function createApp(options: CreateAppOptions = {}) {
         job.checkpoints[0].updatedAt = now;
         job.checkpoints[0].detail = msg;
         appendLog(job, 'warn', msg);
-        updateState((s) => {
-          s.jobs.unshift(job);
-        });
-        res.status(201).json({ job, dispatched: false, message: msg });
+        const saved = await repo.createJob(job);
+        res.status(201).json({ job: saved.job, dispatched: false, message: msg });
         return;
       }
 
@@ -1230,10 +1417,13 @@ export function createApp(options: CreateAppOptions = {}) {
         job.status = 'failed';
         job.errorMessage = dispatch.message;
         appendLog(job, 'error', dispatch.message);
-        updateState((s) => {
-          s.jobs.unshift(job);
+        const saved = await repo.createJob(job);
+        await safeAudit(req, 'job.dispatch', {
+          targetType: 'job',
+          targetId: saved.job.id,
+          metadata: { action, provider: adapter.providerId, accepted: false },
         });
-        res.status(502).json({ job, dispatched: false, message: dispatch.message });
+        res.status(502).json({ job: saved.job, dispatched: false, message: dispatch.message });
         return;
       }
 
@@ -1242,22 +1432,38 @@ export function createApp(options: CreateAppOptions = {}) {
       job.externalRunId = dispatch.externalRunId;
       job.externalRunUrl = dispatch.externalRunUrl;
       appendLog(job, 'info', dispatch.message);
-      updateState((s) => {
-        s.jobs.unshift(job);
+      const saved = await repo.createJob(job);
+      if (!saved.created) {
+        if (!canAccessJob(req.authSession!.user, saved.job)) {
+          res.status(409).json({ error: 'Idempotency key is already in use.' });
+          return;
+        }
+        res.status(200).json({ job: saved.job, dispatched: false, deduplicated: true, message: 'Duplicate request ignored.' });
+        return;
+      }
+      await safeAudit(req, 'job.dispatch', {
+        targetType: 'job',
+        targetId: saved.job.id,
+        metadata: { action, provider: adapter.providerId, accepted: true },
       });
-      res.status(202).json({ job, dispatched: true, message: dispatch.message });
+      res.status(202).json({ job: saved.job, dispatched: true, message: dispatch.message });
       return;
     }
 
-    updateState((s) => {
-      s.jobs.unshift(job);
-    });
-    res.status(201).json({ job, dispatched: false });
-  });
+    const saved = await repo.createJob(job);
+    if (!saved.created) {
+      if (!canAccessJob(req.authSession!.user, saved.job)) {
+        res.status(409).json({ error: 'Idempotency key is already in use.' });
+        return;
+      }
+      res.status(200).json({ job: saved.job, dispatched: false, deduplicated: true, message: 'Duplicate request ignored.' });
+      return;
+    }
+    res.status(201).json({ job: saved.job, dispatched: false });
+  }));
 
-  app.post('/api/jobs/:id/refresh', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const state = loadState();
-    const job = state.jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/refresh', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1276,21 +1482,17 @@ export function createApp(options: CreateAppOptions = {}) {
         ? options.cloudflareAdapterOverride
         : getAdapterForJob(job)
     ).fetchJobStatus(job);
-    const updated = updateState((s) => {
-      const target = s.jobs.find((j) => j.id === job.id);
-      if (!target) return null;
+    const updated = await repo.updateJob(job.id, (target) => {
       const now = new Date().toISOString();
       const transition = applyRemotePollStatus(target, status, now);
       appendLog(target, transition.logLevel, transition.logMessage);
-      return target;
     });
 
     res.json({ job: updated, remoteStatus: status });
-  });
+  }));
 
-  app.post('/api/jobs/:id/logs', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const state = loadState();
-    const job = state.jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/logs', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1319,13 +1521,10 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     const logResult = await adapter.fetchJobLogs(runId);
-    const updated = updateState((s) => {
-      const target = s.jobs.find((j) => j.id === job.id);
-      if (!target) return null;
+    const updated = await repo.updateJob(job.id, (target) => {
       target.externalRunId = runId;
       appendLog(target, logResult.ok ? 'info' : 'warn', logResult.message);
       target.updatedAt = new Date().toISOString();
-      return target;
     });
 
     res.json({
@@ -1334,11 +1533,10 @@ export function createApp(options: CreateAppOptions = {}) {
       message: logResult.message,
       job: updated,
     });
-  });
+  }));
 
-  app.post('/api/jobs/:id/sync-artifacts', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const state = loadState();
-    const job = state.jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/sync-artifacts', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const job = await repo.getJobById(req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1410,13 +1608,10 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     if (!dl.ok || !dl.data) {
-      updateState((s) => {
-        const j = s.jobs.find((item) => item.id === job.id);
-        if (j) {
-          if (runId) j.externalRunId = runId;
-          appendLog(j, 'error', dl.message);
-          j.updatedAt = new Date().toISOString();
-        }
+      await repo.updateJob(job.id, (j) => {
+        if (runId) j.externalRunId = runId;
+        appendLog(j, 'error', dl.message);
+        j.updatedAt = new Date().toISOString();
       });
       res.status(502).json({ error: dl.message });
       return;
@@ -1426,84 +1621,74 @@ export function createApp(options: CreateAppOptions = {}) {
     const processed = await processArtifactZip(dl.data, artifactId);
     const now = new Date().toISOString();
 
-    const result = updateState((s) => {
-      const target = s.jobs.find((j) => j.id === job.id);
-      if (!target) return { job: null, artifact: null };
-      if (runId) target.externalRunId = runId;
-      if (externalRunUrl) target.externalRunUrl = externalRunUrl;
-
-      if (processed.logTail) {
-        for (const line of processed.logTail.split(/\r?\n/).slice(-35)) {
-          if (line.trim()) appendLog(target, 'info', line.trim());
-        }
+    const logLines: Array<{ level: 'info' | 'warn' | 'error'; message: string }> = [];
+    if (processed.logTail) {
+      for (const line of processed.logTail.split(/\r?\n/).slice(-35)) {
+        if (line.trim()) logLines.push({ level: 'info', message: line.trim() });
       }
+    }
+    const applied = processed.report ? applyReportToJob(job, processed.report, now) : null;
+    logLines.push({ level: processed.ok ? 'info' : 'error', message: processed.message });
 
-      if (processed.report) {
-        applyReportToJob(s, target, processed.report, now);
-      }
+    const mp4Verified = isMp4VerificationComplete(processed);
+    let result;
+    if (mp4Verified && processed.mp4StoredFilename && processed.mp4Probe) {
+      const storedArtifact: RenderArtifact = {
+        id: artifactId,
+        jobId: job.id,
+        ownerId: job.ownerId ?? null,
+        mode: job.mode,
+        filename: 'test-animation.mp4',
+        localPath: processed.mp4StoredFilename,
+        externalUrl: externalRunUrl ?? job.externalRunUrl,
+        sizeBytes: processed.mp4SizeBytes,
+        codec: processed.mp4Probe.codec,
+        width: processed.mp4Probe.width,
+        height: processed.mp4Probe.height,
+        durationSeconds: processed.mp4Probe.durationSeconds,
+        verifiedPlayable: true,
+        validationNote:
+          adapter.providerId === 'cloudflare'
+            ? 'Retrieved via Cloudflare Worker proxy and independently verified via server-side ffprobe.'
+            : 'Downloaded from GitHub Actions and independently verified via server-side ffprobe.',
+        storageLocation: 'local',
+        createdAt: now,
+      };
+      result = await repo.completeJobWithVerifiedArtifact({
+        jobId: job.id,
+        artifact: storedArtifact,
+        externalRunId: runId,
+        externalRunUrl,
+        logLines,
+        checkpoints: applied?.checkpoints,
+        report: applied?.report,
+        now,
+      });
+    } else {
+      result = await repo.recordUnverifiedArtifactOutcome({
+        jobId: job.id,
+        errorMessage: processed.message,
+        remoteFailed: remoteStatusLabel === 'failed',
+        externalRunId: runId,
+        externalRunUrl,
+        logLines,
+        checkpoints: applied?.checkpoints,
+        report: applied?.report,
+        now,
+      });
+    }
 
-      appendLog(target, processed.ok ? 'info' : 'error', processed.message);
-
-      let storedArtifact: RenderArtifact | null = null;
-      const mp4Verified = isMp4VerificationComplete(processed);
-      if (mp4Verified && processed.mp4StoredFilename && processed.mp4Probe) {
-        const existingIdx = s.artifacts.findIndex((a) => a.id === artifactId || a.jobId === target.id);
-        storedArtifact = {
-          id: artifactId,
-          jobId: target.id,
-          ownerId: target.ownerId ?? null,
-          mode: target.mode,
-          filename: 'test-animation.mp4',
-          localPath: processed.mp4StoredFilename,
-          externalUrl: externalRunUrl ?? target.externalRunUrl,
-          sizeBytes: processed.mp4SizeBytes,
-          codec: processed.mp4Probe.codec,
-          width: processed.mp4Probe.width,
-          height: processed.mp4Probe.height,
-          durationSeconds: processed.mp4Probe.durationSeconds,
-          verifiedPlayable: true,
-          validationNote:
-            adapter.providerId === 'cloudflare'
-              ? 'Retrieved via Cloudflare Worker proxy and independently verified via server-side ffprobe.'
-              : 'Downloaded from GitHub Actions and independently verified via server-side ffprobe.',
-          storageLocation: 'local',
-          createdAt: now,
-        };
-        if (existingIdx >= 0) {
-          s.artifacts[existingIdx] = storedArtifact;
-        } else {
-          s.artifacts.unshift(storedArtifact);
-        }
-        target.artifactId = storedArtifact.id;
-        target.status = 'completed';
-        target.errorMessage = null;
-        target.completedAt = now;
-      } else {
-        target.errorMessage = processed.message;
-        if (remoteStatusLabel === 'failed') {
-          target.status = 'failed';
-          target.completedAt = now;
-        } else if (target.status === 'completed') {
-          target.status = 'running';
-          target.completedAt = null;
-        }
-      }
-      target.updatedAt = now;
-      return { job: target, artifact: storedArtifact };
-    });
-
-    const verifiedOk = isMp4VerificationComplete(processed);
     res.json({
-      ok: verifiedOk,
+      ok: mp4Verified,
       message: processed.message,
       job: result.job,
       artifact: result.artifact,
       mp4Probe: processed.mp4Probe,
     });
-  });
+  }));
 
-  app.post('/api/jobs/:id/pause', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
-    const existing = loadState().jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/pause', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const existing = await repo.getJobById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1512,20 +1697,17 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
       return;
     }
-    const updated = updateState((s) => {
-      const job = s.jobs.find((j) => j.id === req.params.id);
-      if (!job) return null;
-      if (job.status === 'completed' || job.status === 'cancelled') return job;
+    const updated = await repo.updateJob(existing.id, (job) => {
+      if (job.status === 'completed' || job.status === 'cancelled') return;
       job.status = 'paused';
       job.updatedAt = new Date().toISOString();
       appendLog(job, 'info', 'Job paused by user. Completed checkpoints are preserved for resume.');
-      return job;
     });
     res.json({ job: updated });
-  });
+  }));
 
-  app.post('/api/jobs/:id/resume', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
-    const existing = loadState().jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/resume', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const existing = await repo.getJobById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1534,22 +1716,19 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
       return;
     }
-    const updated = updateState((s) => {
-      const job = s.jobs.find((j) => j.id === req.params.id);
-      if (!job) return null;
-      if (job.status !== 'paused' && job.status !== 'blocked') return job;
+    const updated = await repo.updateJob(existing.id, (job) => {
+      if (job.status !== 'paused' && job.status !== 'blocked') return;
       job.status = 'queued';
       job.errorMessage = null;
       job.updatedAt = new Date().toISOString();
       const preserved = job.checkpoints.filter((c) => c.status === 'completed').length;
       appendLog(job, 'info', `Job resumed (${preserved} completed checkpoint(s) will be skipped).`);
-      return job;
     });
     res.json({ job: updated });
-  });
+  }));
 
-  app.post('/api/jobs/:id/retry', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const existing = loadState().jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/retry', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const existing = await repo.getJobById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1575,23 +1754,29 @@ export function createApp(options: CreateAppOptions = {}) {
       (existing.action === 'probe-only' || existing.action === 'synfig-ffmpeg-smoke-test') &&
       !config.configured
     ) {
-      const updated = updateState((s) => {
-        const job = s.jobs.find((j) => j.id === existing.id);
-        if (!job) return null;
+      const updated = await repo.updateJob(existing.id, (job) => {
         job.retryCount += 1;
         job.status = 'blocked';
         job.errorMessage = `Worker not configured. Missing: ${config.missingEnvVars.join(', ')}.`;
         job.updatedAt = now;
         appendLog(job, 'error', `Retry blocked — ${job.errorMessage}`);
-        return job;
+        return {
+          retryRecord: {
+            attemptNumber: job.retryCount,
+            workerProvider: job.workerProvider,
+            externalRunId: null,
+            status: 'blocked',
+            errorMessage: job.errorMessage,
+            startedAt: now,
+            finishedAt: now,
+          },
+        };
       });
       res.status(409).json({ job: updated, error: updated?.errorMessage });
       return;
     }
 
-    const updated = updateState((s) => {
-      const job = s.jobs.find((j) => j.id === existing.id);
-      if (!job) return null;
+    const updated = await repo.updateJob(existing.id, (job) => {
       job.retryCount += 1;
       job.errorMessage = null;
       job.status = 'queued';
@@ -1607,7 +1792,17 @@ export function createApp(options: CreateAppOptions = {}) {
         }
       }
       appendLog(job, 'info', `Retry #${job.retryCount} queued. Preserving ${skipped} completed checkpoint(s).`);
-      return job;
+      return {
+        retryRecord: {
+          attemptNumber: job.retryCount,
+          workerProvider: job.workerProvider,
+          externalRunId: null,
+          status: 'queued',
+          errorMessage: null,
+          startedAt: now,
+          finishedAt: null,
+        },
+      };
     });
 
     if (
@@ -1616,9 +1811,8 @@ export function createApp(options: CreateAppOptions = {}) {
       (updated.action === 'probe-only' || updated.action === 'synfig-ffmpeg-smoke-test')
     ) {
       const dispatch = await adapter.dispatchEngineTest(updated, updated.action);
-      const finalJob = updateState((s) => {
-        const target = s.jobs.find((j) => j.id === updated.id);
-        if (!target) return null;
+      const finalJob = await repo.updateJob(updated.id, (target) => {
+        const finishedNow = new Date().toISOString();
         if (dispatch.accepted) {
           target.status = dispatch.externalRunId ? 'running' : 'queued';
           target.externalRunId = dispatch.externalRunId;
@@ -1629,18 +1823,28 @@ export function createApp(options: CreateAppOptions = {}) {
           target.errorMessage = dispatch.message;
           appendLog(target, 'error', dispatch.message);
         }
-        target.updatedAt = new Date().toISOString();
-        return target;
+        target.updatedAt = finishedNow;
+        return {
+          retryRecord: {
+            attemptNumber: target.retryCount,
+            workerProvider: target.workerProvider,
+            externalRunId: dispatch.accepted ? dispatch.externalRunId : null,
+            status: dispatch.accepted ? target.status : 'failed',
+            errorMessage: dispatch.accepted ? null : dispatch.message,
+            startedAt: now,
+            finishedAt: dispatch.accepted ? null : finishedNow,
+          },
+        };
       });
       res.json({ job: finalJob, dispatched: dispatch.accepted });
       return;
     }
 
     res.json({ job: updated, dispatched: false });
-  });
+  }));
 
-  app.post('/api/jobs/:id/cancel', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
-    const existing = loadState().jobs.find((j) => j.id === req.params.id);
+  app.post('/api/jobs/:id/cancel', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const existing = await repo.getJobById(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
       return;
@@ -1658,40 +1862,43 @@ export function createApp(options: CreateAppOptions = {}) {
       const result = await adapter.cancelJob(existing);
       cancelNote = result.message;
     }
-    const updated = updateState((s) => {
-      const job = s.jobs.find((j) => j.id === existing.id);
-      if (!job) return null;
+    const updated = await repo.updateJob(existing.id, (job) => {
       job.status = 'cancelled';
       job.updatedAt = new Date().toISOString();
       job.completedAt = new Date().toISOString();
       appendLog(job, 'warn', cancelNote);
-      return job;
+    });
+    await safeAudit(req, 'job.cancel', {
+      targetType: 'job',
+      targetId: existing.id,
     });
     res.json({ job: updated });
-  });
+  }));
 
-  app.get('/api/artifacts', requireAuth, (req: Request, res: Response) => {
+  app.get('/api/artifacts', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authSession!.user;
-    const state = loadState();
-    const visibleArtifacts = state.artifacts.filter((art) => {
-      const parentJob = state.jobs.find((j) => j.id === art.jobId);
-      return canAccessArtifact(user, art, parentJob);
-    });
+    const [allArtifacts, allJobs] = await Promise.all([
+      repo.listArtifacts(),
+      repo.listJobs(),
+    ]);
+    const jobById = new Map(allJobs.map((j) => [j.id, j]));
+    const visibleArtifacts = allArtifacts.filter((art) =>
+      canAccessArtifact(user, art, jobById.get(art.jobId)),
+    );
     const storage = getStorageStats();
     res.json({
       artifacts: visibleArtifacts,
       storage: user.role === 'admin' ? storage : { ...storage, artifactsDirectory: 'restricted' },
     });
-  });
+  }));
 
-  app.get('/api/artifacts/:id/video', requireAuth, (req: Request, res: Response) => {
-    const state = loadState();
-    const artifact = state.artifacts.find((a) => a.id === req.params.id);
+  app.get('/api/artifacts/:id/video', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const artifact = await repo.getArtifactById(req.params.id);
     if (!artifact) {
       res.status(404).json({ error: 'No local video file stored for this artifact.' });
       return;
     }
-    const parentJob = state.jobs.find((j) => j.id === artifact.jobId);
+    const parentJob = (await repo.getJobById(artifact.jobId)) ?? undefined;
     if (!canAccessArtifact(req.authSession!.user, artifact, parentJob)) {
       res.status(403).json({ error: 'Forbidden: you do not have access to this artifact.' });
       return;
@@ -1736,13 +1943,13 @@ export function createApp(options: CreateAppOptions = {}) {
 
     res.setHeader('Content-Length', String(total));
     fs.createReadStream(resolved).pipe(res);
-  });
+  }));
 
-  app.get('/api/providers', requireAuth, (_req: Request, res: Response) => {
-    res.json({ providers: loadState().providers });
-  });
+  app.get('/api/providers', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ providers: await repo.listProviders() });
+  }));
 
-  app.post('/api/providers', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+  app.post('/api/providers', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
     const providerName = safeString(req.body?.providerName, 100);
     const modelName = safeString(req.body?.modelName, 120);
     if (!providerName || !modelName) {
@@ -1770,16 +1977,12 @@ export function createApp(options: CreateAppOptions = {}) {
       updatedAt: now,
     };
 
-    updateState((s) => {
-      s.providers.unshift(record);
-    });
-    res.status(201).json({ provider: record });
-  });
+    const created = await repo.createProvider(record);
+    res.status(201).json({ provider: created });
+  }));
 
-  app.patch('/api/providers/:id', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
-    const updated = updateState((s) => {
-      const target = s.providers.find((p) => p.id === req.params.id);
-      if (!target) return null;
+  app.patch('/api/providers/:id', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const updated = await repo.updateProvider(req.params.id, (target) => {
       const now = new Date().toISOString();
       if (req.body?.providerName !== undefined) target.providerName = safeString(req.body.providerName, 100) || target.providerName;
       if (req.body?.modelName !== undefined) target.modelName = safeString(req.body.modelName, 120) || target.modelName;
@@ -1798,7 +2001,6 @@ export function createApp(options: CreateAppOptions = {}) {
         }
       }
       target.updatedAt = now;
-      return target;
     });
 
     if (!updated) {
@@ -1806,27 +2008,22 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     res.json({ provider: updated });
-  });
+  }));
 
-  app.delete('/api/providers/:id', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
-    const removed = updateState((s) => {
-      const idx = s.providers.findIndex((p) => p.id === req.params.id);
-      if (idx === -1) return false;
-      s.providers.splice(idx, 1);
-      return true;
-    });
+  app.delete('/api/providers/:id', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const removed = await repo.deleteProvider(req.params.id);
     if (!removed) {
       res.status(404).json({ error: 'Provider entry not found.' });
       return;
     }
     res.json({ deleted: true });
-  });
+  }));
 
-  app.get('/api/settings', requireAuth, (req: Request, res: Response) => {
-    const state = loadState();
+  app.get('/api/settings', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const settings = await repo.getSettings();
     const isAdmin = req.authSession!.user.role === 'admin';
     res.json({
-      settings: state.settings,
+      settings,
       worker: isAdmin
         ? getActiveWorkerAdapter().getConfiguration()
         : {
@@ -1837,9 +2034,9 @@ export function createApp(options: CreateAppOptions = {}) {
       firebase: getFirebaseConfigStatus(),
       callbackEndpoint: '/api/worker/callback',
     });
-  });
+  }));
 
-  app.patch('/api/settings', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+  app.patch('/api/settings', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
     const wantPaid = req.body?.paidApiCallsEnabled === true;
     const confirmation = safeString(req.body?.adminApprovalConfirmation, 64);
 
@@ -1850,28 +2047,37 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
-    const updated = updateState((s) => {
+    const updated = await repo.updateSettings((settings) => {
       if (typeof req.body?.stopOnQuotaExhaustion === 'boolean') {
-        s.settings.stopOnQuotaExhaustion = req.body.stopOnQuotaExhaustion;
+        settings.stopOnQuotaExhaustion = req.body.stopOnQuotaExhaustion;
       }
       if (typeof req.body?.artifactRetentionDays === 'number') {
-        s.settings.artifactRetentionDays = Math.min(90, Math.max(1, Math.round(req.body.artifactRetentionDays)));
+        settings.artifactRetentionDays = Math.min(90, Math.max(1, Math.round(req.body.artifactRetentionDays)));
       }
       if (wantPaid && confirmation === 'APPROVE PAID SERVICES') {
-        s.settings.paidApiCallsEnabled = true;
+        settings.paidApiCallsEnabled = true;
       } else if (req.body?.paidApiCallsEnabled === false) {
-        s.settings.paidApiCallsEnabled = false;
+        settings.paidApiCallsEnabled = false;
       }
       // Strictly keep safety guardrails locked on in Phase 1.
-      s.settings.freeFirstOnly = true;
-      s.settings.autoUpgradeBlocked = true;
-      s.settings.adminApprovalRequiredForPaid = true;
-      s.settings.singleAccountPolicyEnforced = true;
-      return s.settings;
+      settings.freeFirstOnly = true;
+      settings.autoUpgradeBlocked = true;
+      settings.adminApprovalRequiredForPaid = true;
+      settings.singleAccountPolicyEnforced = true;
+    });
+
+    await safeAudit(req, 'settings.update', {
+      targetType: 'platform_settings',
+      targetId: '1',
+      metadata: {
+        stopOnQuotaExhaustion: updated.stopOnQuotaExhaustion,
+        artifactRetentionDays: updated.artifactRetentionDays,
+        paidApiCallsEnabled: updated.paidApiCallsEnabled,
+      },
     });
 
     res.json({ settings: updated });
-  });
+  }));
 
   app.get('/api/worker/setup-bundle', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
     res.json({
@@ -1885,6 +2091,9 @@ export function createApp(options: CreateAppOptions = {}) {
         'GITHUB_REPO_NAME',
       ],
       optionalServerEnvVars: [
+        'PERSISTENCE_BACKEND',
+        'DATABASE_URL',
+        'PG_POOL_MAX',
         'WORKER_PROVIDER',
         'CLOUDFLARE_WORKER_URL',
         'CLOUDFLARE_WORKER_API_KEY',
@@ -1909,6 +2118,18 @@ export function createApp(options: CreateAppOptions = {}) {
     res.status(404).json({ error: 'API route not found.' });
   });
 
+  // Safe Express 4 error middleware: never leak DATABASE_URL, SQL text, stack traces, or driver errors.
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const status = isDbConnectivityError(err)
+      ? 503
+      : isDuplicateKeyError(err)
+        ? 409
+        : 500;
+    const message = sanitizeDbError(err, 'Internal server error.');
+    res.status(status).json({ error: message });
+  });
+
   return app;
 }
 
@@ -1930,9 +2151,17 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Frameforge Phase 2 server listening on http://localhost:${PORT}`);
   });
+
+  const shutdown = () => {
+    server.close(() => {
+      void closeDb().finally(() => process.exit(0));
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 const isMainModule =
@@ -1941,7 +2170,7 @@ const isMainModule =
 
 if (isMainModule) {
   createServer().catch((err) => {
-    console.error('Failed to start server:', err);
+    console.error('Failed to start server:', sanitizeDbError(err, 'Server startup failed.'));
     process.exit(1);
   });
 }

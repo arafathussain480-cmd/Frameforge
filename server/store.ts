@@ -25,6 +25,8 @@ function createEmptyState(): PlatformState {
     providers: [],
     users: [],
     sessions: [],
+    jobRetries: [],
+    auditLogs: [],
     lastTestReport: null,
     settings: { ...DEFAULT_COST_SETTINGS },
     updatedAt: new Date().toISOString(),
@@ -54,6 +56,8 @@ export function loadState(): PlatformState {
       providers: Array.isArray(parsed.providers) ? parsed.providers : [],
       users: Array.isArray(parsed.users) ? parsed.users : [],
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      jobRetries: Array.isArray(parsed.jobRetries) ? parsed.jobRetries : [],
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
       lastTestReport: parsed.lastTestReport ?? null,
       settings: {
         ...DEFAULT_COST_SETTINGS,
