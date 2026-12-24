@@ -9,43 +9,184 @@ import type {
   WorkerRunStatusResult,
 } from './types.ts';
 
+const WORKERS_DEV_HOST_RE =
+  /^(?!-)[a-z0-9-]{1,63}(?<!-)(?:\.(?!-)[a-z0-9-]{1,63}(?<!-))*\.workers\.dev$/;
+
+export type WorkerUrlRejectionCode =
+  | 'invalid_url_format'
+  | 'unsupported_protocol'
+  | 'credentials_not_allowed'
+  | 'port_not_allowed'
+  | 'path_not_allowed'
+  | 'query_or_hash_not_allowed'
+  | 'blocked_host'
+  | 'host_not_allowed';
+
+const REJECTION_MESSAGES: Record<WorkerUrlRejectionCode, string> = {
+  invalid_url_format:
+    'CLOUDFLARE_WORKER_URL is malformed. Set the full HTTPS origin (e.g. https://<worker>.<subdomain>.workers.dev) with no extra spaces or characters.',
+  unsupported_protocol:
+    'CLOUDFLARE_WORKER_URL must use https:// (plaintext http:// and non-HTTP protocols are rejected to protect CLOUDFLARE_WORKER_API_KEY).',
+  credentials_not_allowed:
+    'CLOUDFLARE_WORKER_URL must not contain embedded username or password credentials.',
+  port_not_allowed:
+    'CLOUDFLARE_WORKER_URL must use the default HTTPS port (443).',
+  path_not_allowed:
+    'CLOUDFLARE_WORKER_URL must be the Worker origin without a path (remove suffixes like /health or /api/jobs).',
+  query_or_hash_not_allowed:
+    'CLOUDFLARE_WORKER_URL must not contain query parameters (?) or hash fragments (#).',
+  blocked_host:
+    'CLOUDFLARE_WORKER_URL host was rejected by SSRF protection (localhost, IP literals, private ranges, and link-local hosts are blocked).',
+  host_not_allowed:
+    'CLOUDFLARE_WORKER_URL must be a valid public *.workers.dev hostname (or listed in CLOUDFLARE_WORKER_ALLOWED_HOSTS).',
+};
+
+function normalizeRawWorkerUrl(rawInput: string): string {
+  // Remove invisible zero-width / BOM characters frequently introduced by mobile/chat copy-paste.
+  let cleaned = rawInput.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  // Strip one pair of matching surrounding quotes (e.g. copied from .env format).
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned.replace(/\/+$/, '');
+}
+
+function getAllowedCustomHosts(): Set<string> {
+  const raw = process.env.CLOUDFLARE_WORKER_ALLOWED_HOSTS ?? '';
+  return new Set(
+    raw
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase().replace(/\.+$/, ''))
+      .filter(Boolean),
+  );
+}
+
 function isBlockedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
+  // Node's URL.hostname preserves brackets around IPv6 addresses (e.g. "[::1]").
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!lower) return true;
+
   if (
     lower === 'localhost' ||
+    lower === 'localhost.localdomain' ||
+    lower === 'ip6-localhost' ||
+    lower === 'ip6-loopback' ||
     lower === '127.0.0.1' ||
     lower === '0.0.0.0' ||
     lower === '::1' ||
+    lower === '::' ||
     lower === '169.254.169.254' ||
+    lower.endsWith('.localhost') ||
     lower.endsWith('.local') ||
     lower.endsWith('.internal')
   ) {
     return true;
   }
+
+  // Block all raw IPv6 literals (covers ::1, fc00::/7, fe80::/10, ::ffff:* mapped IPv4, etc.).
+  if (lower.includes(':')) {
+    return true;
+  }
+
+  // Block all raw IPv4 literals (private, loopback, link-local, CGNAT, or arbitrary public IPs).
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
   if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
+    return true;
   }
+
+  // Block single-label hosts and integer/hex/octal obfuscated IPv4 literals.
+  if (!lower.includes('.') || /^(0x[0-9a-f]+|\d+)$/i.test(lower)) {
+    return true;
+  }
+
   return false;
 }
 
-function validateWorkerBaseUrl(rawUrl: string): URL | null {
-  if (!rawUrl) return null;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    if (parsed.username || parsed.password) return null;
-    if (parsed.search || parsed.hash) return null;
-    if (isBlockedHost(parsed.hostname)) return null;
-    return parsed;
-  } catch {
-    return null;
+export function validateWorkerBaseUrl(rawUrl: string): {
+  url: URL | null;
+  reasonCode: WorkerUrlRejectionCode | null;
+  reasonMessage: string | null;
+} {
+  const normalized = normalizeRawWorkerUrl(rawUrl);
+  if (!normalized) {
+    return { url: null, reasonCode: null, reasonMessage: null };
   }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return {
+      url: null,
+      reasonCode: 'invalid_url_format',
+      reasonMessage: REJECTION_MESSAGES.invalid_url_format,
+    };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return {
+      url: null,
+      reasonCode: 'unsupported_protocol',
+      reasonMessage: REJECTION_MESSAGES.unsupported_protocol,
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      url: null,
+      reasonCode: 'credentials_not_allowed',
+      reasonMessage: REJECTION_MESSAGES.credentials_not_allowed,
+    };
+  }
+
+  if (parsed.port && parsed.port !== '443') {
+    return {
+      url: null,
+      reasonCode: 'port_not_allowed',
+      reasonMessage: REJECTION_MESSAGES.port_not_allowed,
+    };
+  }
+
+  if (parsed.search || parsed.hash) {
+    return {
+      url: null,
+      reasonCode: 'query_or_hash_not_allowed',
+      reasonMessage: REJECTION_MESSAGES.query_or_hash_not_allowed,
+    };
+  }
+
+  if (parsed.pathname && parsed.pathname !== '/') {
+    return {
+      url: null,
+      reasonCode: 'path_not_allowed',
+      reasonMessage: REJECTION_MESSAGES.path_not_allowed,
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (isBlockedHost(host)) {
+    return {
+      url: null,
+      reasonCode: 'blocked_host',
+      reasonMessage: REJECTION_MESSAGES.blocked_host,
+    };
+  }
+
+  const isWorkersDev = WORKERS_DEV_HOST_RE.test(host);
+  const customAllowed = getAllowedCustomHosts().has(host);
+  if (!isWorkersDev && !customAllowed) {
+    return {
+      url: null,
+      reasonCode: 'host_not_allowed',
+      reasonMessage: REJECTION_MESSAGES.host_not_allowed,
+    };
+  }
+
+  return { url: new URL(parsed.origin), reasonCode: null, reasonMessage: null };
 }
 
 export interface CloudflareHealthResult {
@@ -75,21 +216,25 @@ export interface CloudflareEnvState {
   apiKey: string;
   missingServerVars: string[];
   urlRejected: boolean;
+  rejectionCode: WorkerUrlRejectionCode | null;
+  rejectionReason: string | null;
 }
 
 export function readCloudflareEnv(): CloudflareEnvState {
-  const rawUrl = (process.env.CLOUDFLARE_WORKER_URL ?? '').trim().replace(/\/+$/, '');
+  const rawUrl = normalizeRawWorkerUrl(process.env.CLOUDFLARE_WORKER_URL ?? '');
   const apiKey = (process.env.CLOUDFLARE_WORKER_API_KEY ?? '').trim();
-  const baseUrl = validateWorkerBaseUrl(rawUrl);
+  const validation = validateWorkerBaseUrl(rawUrl);
   const missingServerVars: string[] = [];
   if (!rawUrl) missingServerVars.push('CLOUDFLARE_WORKER_URL');
   if (!apiKey) missingServerVars.push('CLOUDFLARE_WORKER_API_KEY');
   return {
-    baseUrl,
+    baseUrl: validation.url,
     rawUrl,
     apiKey,
     missingServerVars,
-    urlRejected: Boolean(rawUrl && !baseUrl),
+    urlRejected: Boolean(rawUrl && !validation.url),
+    rejectionCode: validation.reasonCode,
+    rejectionReason: validation.reasonMessage,
   };
 }
 
@@ -138,7 +283,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
     const configured = Boolean(env.baseUrl) && env.apiKey.length >= 16;
 
     const notes = env.urlRejected
-      ? 'CLOUDFLARE_WORKER_URL was rejected (only public http/https URLs allowed).'
+      ? (env.rejectionReason ?? 'CLOUDFLARE_WORKER_URL was rejected (only valid public HTTPS *.workers.dev origins allowed).')
       : env.apiKey && env.apiKey.length < 16
         ? 'CLOUDFLARE_WORKER_API_KEY must be at least 16 characters.'
         : 'Coordinates automation via Cloudflare Worker -> GitHub Actions (Synfig + FFmpeg runs on GitHub Linux runners).';
@@ -164,7 +309,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
         reachable: false,
         status: env.rawUrl || env.apiKey ? 'configuration_incomplete' : 'not_configured',
         message: env.urlRejected
-          ? 'CLOUDFLARE_WORKER_URL was rejected because only public http/https origins are allowed.'
+          ? (env.rejectionReason ?? 'CLOUDFLARE_WORKER_URL was rejected because only valid public HTTPS *.workers.dev origins are allowed.')
           : 'Cloudflare Worker not configured. Set CLOUDFLARE_WORKER_URL and CLOUDFLARE_WORKER_API_KEY on the server.',
         checkedAt,
         apiVersion: null,

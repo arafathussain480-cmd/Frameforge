@@ -12,7 +12,12 @@
 
 import assert from 'node:assert/strict';
 import { handleWorkerRequest, type CloudflareWorkerEnv } from '../cloudflare/core.js';
-import { CloudflareWorkerAdapter, readCloudflareEnv } from '../server/worker/cloudflareAdapter.js';
+import {
+  CloudflareWorkerAdapter,
+  readCloudflareEnv,
+  validateWorkerBaseUrl,
+  type WorkerUrlRejectionCode,
+} from '../server/worker/cloudflareAdapter.js';
 import {
   getActiveWorkerAdapter,
   getAdapterForJob,
@@ -91,33 +96,162 @@ function test(name: string, fn: () => Promise<void> | void) {
   tests.push({ name, fn });
 }
 
-test('readCloudflareEnv accepts deployed workers.dev URL and rejects loopback/private/credentialed URLs', async () => {
+test('validateWorkerBaseUrl and readCloudflareEnv accept valid HTTPS *.workers.dev URLs and normalize formatting', async () => {
+  const acceptedCases: Array<{ input: string; expectedOrigin: string }> = [
+    { input: WORKER_URL, expectedOrigin: WORKER_URL },
+    { input: `${WORKER_URL}/`, expectedOrigin: WORKER_URL },
+    { input: `${WORKER_URL}///`, expectedOrigin: WORKER_URL },
+    { input: `${WORKER_URL}:443`, expectedOrigin: WORKER_URL },
+    { input: `  ${WORKER_URL}  `, expectedOrigin: WORKER_URL },
+    { input: `"${WORKER_URL}"`, expectedOrigin: WORKER_URL },
+    { input: `'${WORKER_URL}'`, expectedOrigin: WORKER_URL },
+    { input: `https://\u200bframeforge-api.arafathussain480.workers.dev\uFEFF`, expectedOrigin: WORKER_URL },
+    { input: 'https://my-worker.workers.dev', expectedOrigin: 'https://my-worker.workers.dev' },
+    { input: 'https://FRAMEFORGE-API.ARAFATHUSSAIN480.WORKERS.DEV', expectedOrigin: WORKER_URL },
+  ];
+
+  for (const { input, expectedOrigin } of acceptedCases) {
+    const validated = validateWorkerBaseUrl(input);
+    assert.equal(validated.url?.origin, expectedOrigin, `URL should be accepted: ${JSON.stringify(input)}`);
+    assert.equal(validated.reasonCode, null);
+    assert.equal(validated.reasonMessage, null);
+
+    await withEnv(
+      {
+        CLOUDFLARE_WORKER_URL: input,
+        CLOUDFLARE_WORKER_API_KEY: SHARED_API_KEY,
+        CLOUDFLARE_WORKER_ALLOWED_HOSTS: undefined,
+      },
+      () => {
+        const env = readCloudflareEnv();
+        assert.equal(env.baseUrl?.origin, expectedOrigin);
+        assert.equal(env.urlRejected, false);
+        assert.deepEqual(env.missingServerVars, []);
+      },
+    );
+  }
+
+  // Custom non-workers.dev HTTPS host is allowed ONLY when explicitly allowlisted.
   await withEnv(
     {
-      CLOUDFLARE_WORKER_URL: WORKER_URL,
+      CLOUDFLARE_WORKER_URL: 'https://api.frameforge.example.com',
       CLOUDFLARE_WORKER_API_KEY: SHARED_API_KEY,
+      CLOUDFLARE_WORKER_ALLOWED_HOSTS: undefined,
     },
     () => {
       const env = readCloudflareEnv();
-      assert.equal(env.baseUrl?.origin, WORKER_URL);
-      assert.equal(env.urlRejected, false);
-      assert.deepEqual(env.missingServerVars, []);
+      assert.equal(env.baseUrl, null);
+      assert.equal(env.urlRejected, true);
+      assert.equal(env.rejectionCode, 'host_not_allowed');
     },
   );
 
-  for (const badUrl of [
-    'http://127.0.0.1:8787',
-    'http://localhost:8787',
-    'http://169.254.169.254/latest/meta-data',
-    'https://user:pass@frameforge-api.arafathussain480.workers.dev',
-    'https://frameforge-api.arafathussain480.workers.dev?token=abc',
-    'ftp://frameforge-api.arafathussain480.workers.dev',
-  ]) {
-    await withEnv({ CLOUDFLARE_WORKER_URL: badUrl, CLOUDFLARE_WORKER_API_KEY: SHARED_API_KEY }, () => {
+  await withEnv(
+    {
+      CLOUDFLARE_WORKER_URL: 'https://api.frameforge.example.com',
+      CLOUDFLARE_WORKER_API_KEY: SHARED_API_KEY,
+      CLOUDFLARE_WORKER_ALLOWED_HOSTS: 'api.frameforge.example.com, other.example.com',
+    },
+    () => {
       const env = readCloudflareEnv();
-      assert.equal(env.baseUrl, null, `URL should be rejected: ${badUrl}`);
-      assert.equal(env.urlRejected, true, `urlRejected should be true: ${badUrl}`);
-    });
+      assert.equal(env.baseUrl?.origin, 'https://api.frameforge.example.com');
+      assert.equal(env.urlRejected, false);
+    },
+  );
+
+  // Blocked hosts remain rejected even if erroneously listed in CLOUDFLARE_WORKER_ALLOWED_HOSTS.
+  await withEnv(
+    {
+      CLOUDFLARE_WORKER_URL: 'https://127.0.0.1',
+      CLOUDFLARE_WORKER_API_KEY: SHARED_API_KEY,
+      CLOUDFLARE_WORKER_ALLOWED_HOSTS: '127.0.0.1,localhost',
+    },
+    () => {
+      const env = readCloudflareEnv();
+      assert.equal(env.baseUrl, null);
+      assert.equal(env.urlRejected, true);
+      assert.equal(env.rejectionCode, 'blocked_host');
+    },
+  );
+});
+
+test('validateWorkerBaseUrl rejects unsafe, malformed, SSRF, and non-workers.dev URLs with safe notes', async () => {
+  const rejectedCases: Array<{ input: string; expectedCode: WorkerUrlRejectionCode }> = [
+    // Plaintext HTTP & non-HTTP protocols
+    { input: `http://frameforge-api.arafathussain480.workers.dev`, expectedCode: 'unsupported_protocol' },
+    { input: 'http://127.0.0.1:8787', expectedCode: 'unsupported_protocol' },
+    { input: 'http://localhost:8787', expectedCode: 'unsupported_protocol' },
+    { input: 'http://169.254.169.254/latest/meta-data', expectedCode: 'unsupported_protocol' },
+    { input: `ftp://frameforge-api.arafathussain480.workers.dev`, expectedCode: 'unsupported_protocol' },
+    { input: 'javascript:alert(1)', expectedCode: 'unsupported_protocol' },
+    // Malformed / missing scheme
+    { input: 'frameforge-api.arafathussain480.workers.dev', expectedCode: 'invalid_url_format' },
+    { input: 'not-a-url', expectedCode: 'invalid_url_format' },
+    // Embedded credentials
+    { input: 'https://user:pass@frameforge-api.arafathussain480.workers.dev', expectedCode: 'credentials_not_allowed' },
+    // Non-443 port
+    { input: 'https://frameforge-api.arafathussain480.workers.dev:8443', expectedCode: 'port_not_allowed' },
+    // Query / hash / path
+    { input: 'https://frameforge-api.arafathussain480.workers.dev?token=secret123', expectedCode: 'query_or_hash_not_allowed' },
+    { input: 'https://frameforge-api.arafathussain480.workers.dev#frag', expectedCode: 'query_or_hash_not_allowed' },
+    { input: 'https://frameforge-api.arafathussain480.workers.dev/health', expectedCode: 'path_not_allowed' },
+    // Localhost, private IPs, link-local, IPv6 literals, obfuscated IPs, internal suffixes
+    { input: 'https://localhost', expectedCode: 'blocked_host' },
+    { input: 'https://localhost.', expectedCode: 'blocked_host' },
+    { input: 'https://api.localhost', expectedCode: 'blocked_host' },
+    { input: 'https://127.0.0.1', expectedCode: 'blocked_host' },
+    { input: 'https://10.0.0.1', expectedCode: 'blocked_host' },
+    { input: 'https://172.16.0.1', expectedCode: 'blocked_host' },
+    { input: 'https://192.168.1.1', expectedCode: 'blocked_host' },
+    { input: 'https://169.254.169.254', expectedCode: 'blocked_host' },
+    { input: 'https://[::1]', expectedCode: 'blocked_host' },
+    { input: 'https://[fe80::1]', expectedCode: 'blocked_host' },
+    { input: 'https://[::ffff:127.0.0.1]', expectedCode: 'blocked_host' },
+    { input: 'https://2130706433', expectedCode: 'blocked_host' },
+    { input: 'https://0x7f000001', expectedCode: 'blocked_host' },
+    { input: 'https://worker.local', expectedCode: 'blocked_host' },
+    { input: 'https://worker.internal', expectedCode: 'blocked_host' },
+    // Arbitrary / spoofed non-workers.dev hosts
+    { input: 'https://evil-workers.dev', expectedCode: 'host_not_allowed' },
+    { input: 'https://frameforge-api.arafathussain480.workers.dev.evil.com', expectedCode: 'host_not_allowed' },
+    { input: 'https://attacker.example.com', expectedCode: 'host_not_allowed' },
+  ];
+
+  const adapter = new CloudflareWorkerAdapter();
+
+  for (const { input, expectedCode } of rejectedCases) {
+    const validated = validateWorkerBaseUrl(input);
+    assert.equal(validated.url, null, `URL should be rejected: ${input}`);
+    assert.equal(validated.reasonCode, expectedCode, `Unexpected reasonCode for ${input}: ${validated.reasonCode}`);
+    assert.ok(validated.reasonMessage, `Expected safe reasonMessage for ${input}`);
+
+    await withEnv(
+      {
+        CLOUDFLARE_WORKER_URL: input,
+        CLOUDFLARE_WORKER_API_KEY: SHARED_API_KEY,
+        CLOUDFLARE_WORKER_ALLOWED_HOSTS: undefined,
+      },
+      async () => {
+        const env = readCloudflareEnv();
+        assert.equal(env.baseUrl, null);
+        assert.equal(env.urlRejected, true);
+        assert.equal(env.rejectionCode, expectedCode);
+
+        const cfg = adapter.getConfiguration();
+        assert.equal(cfg.configured, false);
+        assert.equal(cfg.targetLabel, null);
+        assert.equal(cfg.notes, validated.reasonMessage);
+        assert.ok(!JSON.stringify(cfg).includes(SHARED_API_KEY));
+        assert.ok(!JSON.stringify(cfg).includes(input), `Raw rejected URL must not leak in config: ${input}`);
+
+        const health = await adapter.checkCloudflareHealth();
+        assert.equal(health.status, 'configuration_incomplete');
+        assert.equal(health.reachable, false);
+        assert.equal(health.message, validated.reasonMessage);
+        assert.ok(!JSON.stringify(health).includes(SHARED_API_KEY));
+        assert.ok(!JSON.stringify(health).includes(input), `Raw rejected URL must not leak in health: ${input}`);
+      },
+    );
   }
 });
 
