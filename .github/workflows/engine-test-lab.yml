@@ -1,0 +1,133 @@
+name: Engine Test Lab (2D Synfig + FFmpeg)
+run-name: "Frameforge 2D Test · ${{ inputs.job_id }} (${{ inputs.action }})"
+
+# Temporary free remote Linux test worker candidate for Phase 1.1.
+# NOT a permanent rendering server. Swappable via RemoteWorkerAdapter.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Frameforge job ID"
+        required: false
+        default: "manual-test"
+      action:
+        description: "Test action"
+        required: true
+        type: choice
+        default: "synfig-ffmpeg-smoke-test"
+        options:
+          - probe-only
+          - synfig-ffmpeg-smoke-test
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-test-lab-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  engine-test:
+    name: Probe & 2D Render Test (Ubuntu Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install free open-source tools (Synfig CLI & FFmpeg)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends synfig ffmpeg python3 xvfb
+
+      - name: Run Engine Test Lab script
+        id: run_test
+        continue-on-error: true
+        env:
+          OUT_DIR: out
+          TEST_ACTION: ${{ inputs.action }}
+        run: |
+          chmod +x worker/run_test_lab.sh worker/generate_test_sif.py
+          xvfb-run -a bash worker/run_test_lab.sh "$TEST_ACTION"
+
+      - name: Print worker log tail on failure
+        if: steps.run_test.outcome == 'failure'
+        run: |
+          echo "=== Frameforge worker.log (last 120 lines) ==="
+          if [ -f out/worker.log ]; then
+            tail -n 120 out/worker.log
+          else
+            echo "out/worker.log was not created."
+          fi
+
+      - name: Upload test report and rendered MP4 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-test-${{ inputs.job_id }}-${{ github.run_id }}
+          retention-days: 7
+          path: |
+            out/test-report.json
+            out/worker.log
+            out/test-animation.mp4
+            out/test-scene.sif
+          if-no-files-found: warn
+
+      - name: Report real results back to Frameforge callback (optional)
+        if: always()
+        env:
+          CALLBACK_URL: ${{ secrets.WORKER_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.WORKER_CALLBACK_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          callback_url = os.environ.get("CALLBACK_URL", "").strip()
+          callback_secret = os.environ.get("CALLBACK_SECRET", "").strip()
+          if not callback_url or not callback_secret:
+              print("Callback secrets not set; skipping optional webhook report.")
+              raise SystemExit(0)
+          if not callback_url.startswith(("https://", "http://")):
+              print("Invalid callback URL scheme; skipping.")
+              raise SystemExit(0)
+          report_path = "out/test-report.json"
+          report = {}
+          if os.path.exists(report_path):
+              with open(report_path, "r", encoding="utf-8") as fh:
+                  report = json.load(fh)
+          log_tail = ""
+          if os.path.exists("out/worker.log"):
+              with open("out/worker.log", "r", encoding="utf-8", errors="replace") as fh:
+                  log_tail = fh.read()[-16000:]
+          payload = {
+              "jobId": os.environ["JOB_ID"],
+              "externalRunId": os.environ["RUN_ID"],
+              "externalRunUrl": os.environ["RUN_URL"],
+              "report": report,
+              "logTail": log_tail,
+          }
+          req = urllib.request.Request(
+              callback_url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "Authorization": f"Bearer {callback_secret}",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print(f"Callback HTTP {resp.status}")
+          except Exception as exc:
+              print(f"Callback failed (non-fatal): {exc}")
+          PY
+
+      - name: Propagate test exit status
+        if: steps.run_test.outcome == 'failure'
+        run: |
+          echo "Engine test failed. Inspect uploaded out/worker.log and out/test-report.json."
+          exit 1

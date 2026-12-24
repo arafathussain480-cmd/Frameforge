@@ -1,0 +1,6 @@
+{
+  "name": "Frameforge",
+  "description": "Automated Video Production Platform — Phase 1 Foundation & Engine Test Lab",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
