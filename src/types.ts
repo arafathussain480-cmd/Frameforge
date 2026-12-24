@@ -384,7 +384,17 @@ export interface FacebookConnectionStatus {
 
 export interface PublishDestinationResult {
   platform: PublishPlatform;
-  status: 'pending' | 'published' | 'scheduled' | 'failed' | 'skipped';
+  status:
+    | 'pending'
+    | 'waiting_approval'
+    | 'ready'
+    | 'uploading'
+    | 'processing'
+    | 'retrying'
+    | 'published'
+    | 'scheduled'
+    | 'failed'
+    | 'skipped';
   pageId: string | null;
   pageName: string | null;
   postId: string | null;
@@ -467,6 +477,7 @@ export type PipelineStageId =
   | 'video_assembly'
   | 'quality_verification'
   | 'cloudinary_upload'
+  | 'owner_approval'
   | 'facebook_publishing'
   | 'youtube_publishing'
   | 'final_completion';
@@ -486,8 +497,10 @@ export interface PipelineStageState {
   dependsOn: PipelineStageId[];
   status: PipelineStageStatus;
   startedAt: string | null;
+  lastActivityAt?: string | null;
   completedAt: string | null;
   durationMs: number | null;
+  expectedDurationMs?: number | null;
   progressPercent: number | null;
   progressDetail: string | null;
   activityMessage: string;
@@ -511,6 +524,7 @@ export interface PipelinePublishConfig {
   youtubePlaylistId: string | null;
   ownerAuthorized: boolean;
   autoPublishSelected: boolean;
+  autoApprovePublishing?: boolean;
 }
 
 export interface StoryboardSceneCard {
@@ -573,6 +587,7 @@ export interface PipelineAssetsState {
   lipSyncCueCount?: number;
   voiceAssets?: VoiceAssetSummary[];
   localVideoPath?: string | null;
+  localVideoAvailable?: boolean;
   localArtifactId?: string | null;
   videoProbe?: {
     valid: boolean;
@@ -593,6 +608,14 @@ export interface PipelineAssetsState {
     checksumSha256: string | null;
     sizeBytes: number;
     thumbnailUrl: string | null;
+  } | null;
+  ownerApproval?: {
+    status: 'not_needed' | 'pending_review' | 'approved' | 'changes_requested' | 'publishing_cancelled';
+    requestedAt?: string | null;
+    decidedAt?: string | null;
+    decidedBy?: string | null;
+    mode?: 'manual' | 'auto_policy' | null;
+    note?: string | null;
   } | null;
   publishResults?: Record<string, PublishDestinationResult>;
 }

@@ -99,6 +99,7 @@ import {
 import { isTtsConfigured } from './server/engines/cartoon2d/audioEngine.ts';
 import {
   PipelineEngine,
+  StageExecutionError,
   defaultPipelineEngine,
   resolveRunVideoPath,
 } from './server/orchestration/pipelineEngine.ts';
@@ -2794,15 +2795,23 @@ export function createApp(options: CreateAppOptions = {}) {
     'youtube',
   ]);
 
-  const sanitizeRunForClient = (run: ProductionRun, includeManifest = false): ProductionRun => ({
-    ...run,
-    assets: {
-      ...run.assets,
-      localVideoPath: run.assets.localVideoPath ? path.basename(run.assets.localVideoPath) : null,
-      manifest2d: includeManifest ? run.assets.manifest2d : undefined,
-      manifestCinematic: includeManifest ? run.assets.manifestCinematic : undefined,
-    },
-  });
+  const sanitizeRunForClient = (run: ProductionRun, includeManifest = false): ProductionRun => {
+    const resolvedLocalVideo = resolveRunVideoPath(run);
+    const localVideoAvailable = Boolean(resolvedLocalVideo);
+    return {
+      ...run,
+      assets: {
+        ...run.assets,
+        localVideoPath:
+          localVideoAvailable && run.assets.localVideoPath
+            ? path.basename(run.assets.localVideoPath)
+            : null,
+        localVideoAvailable,
+        manifest2d: includeManifest ? run.assets.manifest2d : undefined,
+        manifestCinematic: includeManifest ? run.assets.manifestCinematic : undefined,
+      },
+    };
+  };
 
   app.get('/api/pipeline/capabilities', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const settings = await repo.getSettings();
@@ -2968,6 +2977,7 @@ export function createApp(options: CreateAppOptions = {}) {
         youtubePlaylistId: safeString(rawPublish.youtubePlaylistId, 128) || null,
         ownerAuthorized,
         autoPublishSelected: destinations.length > 0,
+        autoApprovePublishing: rawPublish.autoApprovePublishing === true,
       },
     });
 
@@ -3099,9 +3109,60 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(404).json({ error: 'Local video file is unavailable for this production run.' });
       return;
     }
+    const qualityStage = run.stages.find((s) => s.id === 'quality_verification');
+    const isVerifiedVideo = Boolean(
+      run.finalReport?.qualityCheckPassed ||
+        (qualityStage?.status === 'completed' && run.assets.videoProbe?.valid),
+    );
+    if (!isVerifiedVideo) {
+      res.status(409).json({ error: 'Video artifact has not passed FFprobe quality verification yet.' });
+      return;
+    }
+
+    const stat = fs.statSync(videoPath);
+    const total = stat.size;
+    if (total <= 0) {
+      res.status(404).json({ error: 'Local video file is empty.' });
+      return;
+    }
+
     res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', `inline; filename="${run.id}.mp4"`);
-    res.sendFile(videoPath);
+
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        res.status(416).end();
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        res.status(416).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      fs.createReadStream(videoPath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(total));
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(videoPath).pipe(res);
   }));
 
   const handlePipelineControl = (
@@ -3143,6 +3204,132 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post('/api/pipeline/runs/:id/resume', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('resume'));
   app.post('/api/pipeline/runs/:id/retry', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('retry'));
   app.post('/api/pipeline/runs/:id/cancel', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('cancel'));
+
+  app.post('/api/pipeline/runs/:id/approve', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const existing = await activePipelineEngine.getRun(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    const note = safeString(req.body?.note, 400) || undefined;
+    try {
+      const updated = await activePipelineEngine.approvePublishing(existing.id, user.id, note);
+      if (!updated) {
+        res.status(404).json({ error: 'Production run not found.' });
+        return;
+      }
+      await safeAudit(req, 'pipeline.run.approve_publishing', {
+        targetType: 'production_run',
+        targetId: updated.id,
+        metadata: { status: updated.status, approvalStatus: updated.assets.ownerApproval?.status },
+      });
+      res.json({ run: sanitizeRunForClient(updated, false) });
+    } catch (err) {
+      if (err instanceof StageExecutionError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+  }));
+
+  app.post('/api/pipeline/runs/:id/cancel-publishing', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const existing = await activePipelineEngine.getRun(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    const reason = safeString(req.body?.reason, 400) || undefined;
+    const updated = await activePipelineEngine.cancelPublishing(existing.id, user.id, reason);
+    if (!updated) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    await safeAudit(req, 'pipeline.run.cancel_publishing', {
+      targetType: 'production_run',
+      targetId: updated.id,
+      metadata: { status: updated.status, approvalStatus: updated.assets.ownerApproval?.status },
+    });
+    res.json({ run: sanitizeRunForClient(updated, false) });
+  }));
+
+  app.post('/api/pipeline/runs/:id/request-changes', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const existing = await activePipelineEngine.getRun(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    const note = safeString(req.body?.note, 600) || undefined;
+    const updated = await activePipelineEngine.requestChanges(existing.id, user.id, note);
+    if (!updated) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    await safeAudit(req, 'pipeline.run.request_changes', {
+      targetType: 'production_run',
+      targetId: updated.id,
+      metadata: { status: updated.status, note: note ?? null },
+    });
+    res.json({ run: sanitizeRunForClient(updated, false) });
+  }));
+
+  app.post('/api/pipeline/runs/:id/publish/:platform/retry', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const existing = await activePipelineEngine.getRun(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    const rawPlat = safeString(req.params.platform, 32).toLowerCase();
+    const targetPlatform =
+      rawPlat === 'facebook' || rawPlat === 'facebook_page' || rawPlat === 'facebook_reel'
+        ? 'facebook'
+        : rawPlat === 'youtube'
+          ? 'youtube'
+          : null;
+    if (!targetPlatform) {
+      res.status(400).json({ error: 'Invalid publishing platform. Expected facebook or youtube.' });
+      return;
+    }
+    try {
+      const updated = await activePipelineEngine.retryPublishPlatform(existing.id, targetPlatform);
+      if (!updated) {
+        res.status(404).json({ error: 'Production run not found.' });
+        return;
+      }
+      await safeAudit(req, 'pipeline.run.retry_publish_platform', {
+        targetType: 'production_run',
+        targetId: updated.id,
+        metadata: { platform: targetPlatform, status: updated.status },
+      });
+      res.json({ run: sanitizeRunForClient(updated, false) });
+    } catch (err) {
+      if (err instanceof StageExecutionError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+  }));
 
   app.use('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.' });

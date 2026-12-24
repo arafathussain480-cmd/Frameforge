@@ -57,6 +57,8 @@ export function jobStatusMeta(status: string): { label: string; tone: StatusTone
       return { label: 'Queued', tone: 'warning' };
     case 'waiting':
       return { label: 'Waiting', tone: 'muted' };
+    case 'waiting_approval':
+      return { label: 'Waiting for Approval', tone: 'warning' };
     case 'paused':
       return { label: 'Paused', tone: 'muted' };
     case 'blocked':

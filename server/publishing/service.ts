@@ -9,7 +9,17 @@ import { getFacebookConnection } from './metaOAuth.ts';
 import { publishToYouTube } from './youtubeAdapter.ts';
 
 export type { PublishPlatform };
-export type PublishDestinationStatus = 'pending' | 'published' | 'scheduled' | 'failed' | 'skipped';
+export type PublishDestinationStatus =
+  | 'pending'
+  | 'waiting_approval'
+  | 'ready'
+  | 'uploading'
+  | 'processing'
+  | 'retrying'
+  | 'published'
+  | 'scheduled'
+  | 'failed'
+  | 'skipped';
 
 export interface PublishDestinationResult {
   platform: PublishPlatform;

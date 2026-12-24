@@ -23,8 +23,20 @@ export function ProductionHistoryPage({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [activeRun, setActiveRun] = useState<ProductionRun | null>(null);
+  const [sseState, setSseState] = useState<'connecting' | 'live' | 'reconnecting' | 'idle'>('idle');
 
   const canControl = currentUser.role === 'admin' || currentUser.role === 'operator';
+
+  const selectRun = (run: ProductionRun | null) => {
+    setActiveRun(run);
+    if (typeof window !== 'undefined') {
+      if (run?.id) {
+        window.sessionStorage.setItem('ff_history_active_run_id', run.id);
+      } else {
+        window.sessionStorage.removeItem('ff_history_active_run_id');
+      }
+    }
+  };
 
   const loadRuns = async () => {
     setLoading(true);
@@ -36,11 +48,20 @@ export function ProductionHistoryPage({
         q: search.trim() || undefined,
       });
       setRuns(res.runs);
-      if (selectedRunId) {
-        const match = res.runs.find((r) => r.id === selectedRunId);
-        if (match) setActiveRun(match);
-      } else if (!activeRun && res.runs.length > 0) {
-        setActiveRun(res.runs[0]);
+      const storedId =
+        typeof window !== 'undefined'
+          ? window.sessionStorage.getItem('ff_history_active_run_id')
+          : null;
+      const preferredId = selectedRunId ?? activeRun?.id ?? storedId;
+      if (preferredId) {
+        const match = res.runs.find((r) => r.id === preferredId);
+        if (match) {
+          selectRun(match);
+        } else if (res.runs.length > 0) {
+          selectRun(res.runs[0]);
+        }
+      } else if (res.runs.length > 0) {
+        selectRun(res.runs[0]);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load production history.');
@@ -54,21 +75,38 @@ export function ProductionHistoryPage({
   }, [modeFilter, statusFilter]);
 
   useEffect(() => {
-    if (!activeRun) return;
+    if (!activeRun) {
+      setSseState('idle');
+      return;
+    }
     const isTerminal =
       activeRun.status === 'completed' ||
       activeRun.status === 'failed' ||
       activeRun.status === 'blocked' ||
       activeRun.status === 'cancelled';
-    if (isTerminal) return;
 
     const unsubscribe = api.subscribeToProductionRun(activeRun.id, {
+      onConnectionState: setSseState,
       onRun: (updated) => {
-        setActiveRun(updated);
+        selectRun(updated);
         setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
       },
     });
-    return () => unsubscribe();
+    if (isTerminal) return () => unsubscribe();
+
+    const timer = window.setInterval(() => {
+      void api
+        .getProductionRun(activeRun.id)
+        .then((res) => {
+          selectRun(res.run);
+          setRuns((prev) => prev.map((r) => (r.id === res.run.id ? res.run : r)));
+        })
+        .catch(() => undefined);
+    }, 5000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(timer);
+    };
   }, [activeRun?.id, activeRun?.status]);
 
   return (
@@ -159,13 +197,16 @@ export function ProductionHistoryPage({
             <tbody className="divide-y divide-[#161F30]">
               {runs.map((run) => {
                 const done = run.stages.filter((s) => s.status === 'completed').length;
-                const meta = jobStatusMeta(run.status);
+                const meta =
+                  run.assets.ownerApproval?.status === 'pending_review' && run.status === 'paused'
+                    ? jobStatusMeta('waiting_approval')
+                    : jobStatusMeta(run.status);
                 const selected = activeRun?.id === run.id;
                 return (
                   <tr
                     key={run.id}
                     onClick={() => {
-                      setActiveRun(run);
+                      selectRun(run);
                       onSelectRunId?.(run.id);
                     }}
                     className={`cursor-pointer transition-colors ${
@@ -221,8 +262,9 @@ export function ProductionHistoryPage({
         <ProductionDetailsView
           run={activeRun}
           canControl={canControl}
+          sseState={sseState}
           onRunUpdated={(updated) => {
-            setActiveRun(updated);
+            selectRun(updated);
             setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
           }}
         />

@@ -13,12 +13,23 @@ import { ProductionRunStore } from '../server/orchestration/productionStore.ts';
 import {
   PipelineEngine,
   buildStagePlan,
+  resolveRunVideoPath,
   type PipelineRuntimeDeps,
 } from '../server/orchestration/pipelineEngine.ts';
+import {
+  describeMediaElementError,
+  resolveProductionVideoPreview,
+} from '../src/lib/videoPreview.ts';
+import {
+  buildDestinationCards,
+  buildHorizontalTimeline,
+  computeStageTimingHealth,
+} from '../src/lib/pipelineTimeline.ts';
 import { probeMediaStreams } from '../server/worker/artifactProcessor.ts';
 import { publishToYouTube } from '../server/publishing/youtubeAdapter.ts';
 import type { EpisodeManifest } from '../server/engines/cartoon2d/types.ts';
 import type { CinematicProjectManifest } from '../server/engines/cinematic/types.ts';
+import type { ProductionRun } from '../server/orchestration/types.ts';
 
 let passed = 0;
 async function test(name: string, fn: () => Promise<void> | void) {
@@ -298,8 +309,10 @@ async function run() {
       assert.ok(storageOnly2d.some((s) => s.id === 'animation_rendering'));
 
       const full2d = buildStagePlan('2d_cartoon', ['facebook_page', 'youtube']);
+      assert.ok(full2d.some((s) => s.id === 'owner_approval'));
       assert.ok(full2d.some((s) => s.id === 'facebook_publishing'));
       assert.ok(full2d.some((s) => s.id === 'youtube_publishing'));
+      assert.deepEqual(full2d.find((s) => s.id === 'facebook_publishing')?.dependsOn, ['owner_approval']);
       const final2d = full2d.find((s) => s.id === 'final_completion');
       assert.deepEqual(final2d?.dependsOn, ['cloudinary_upload', 'facebook_publishing', 'youtube_publishing']);
 
@@ -307,6 +320,7 @@ async function run() {
       assert.ok(cinematic.some((s) => s.id === 'video_generation'));
       assert.ok(!cinematic.some((s) => s.id === 'animation_rendering'));
       assert.ok(!cinematic.some((s) => s.id === 'lip_sync_processing'));
+      assert.ok(cinematic.some((s) => s.id === 'owner_approval'));
       assert.ok(!cinematic.some((s) => s.id === 'facebook_publishing'));
       assert.ok(cinematic.some((s) => s.id === 'youtube_publishing'));
     });
@@ -515,6 +529,7 @@ async function run() {
               hashtags: ['#Animation', '#FrameForge'],
               privacyStatus: 'private',
               ownerAuthorized: true,
+              autoApprovePublishing: true,
             },
           }),
         });
@@ -801,6 +816,7 @@ async function run() {
           youtubePlaylistId: null,
           ownerAuthorized: true,
           autoPublishSelected: true,
+          autoApprovePublishing: true,
         },
       });
 
@@ -965,6 +981,641 @@ async function run() {
       assert.equal(denied.permanentError, true);
       assert.ok(!denied.error?.includes('yt-client-secret-value'));
       assert.ok(!denied.error?.includes('ya29.leakedtoken'));
+    });
+
+    await test('Video preview state gating prevents premature/black player and verifies HTTP Range/HEAD MP4 streaming', async () => {
+      resetLocalFiles();
+      const repo = new FileRepository();
+      const store = new ProductionRunStore();
+      const queue = new OrchestrationQueue();
+      const engine = new PipelineEngine({ store, queue, repo, backoffBaseMs: 5 });
+      const app = createApp({ repoOverride: repo, pipelineEngineOverride: engine });
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const tempMp4Path = path.join(ARTIFACTS_DIR, `preview_verify_${Date.now()}.mp4`);
+      fs.copyFileSync(sampleMp4Path, tempMp4Path);
+      createdArtifactFiles.push(tempMp4Path);
+      const expectedBytes = fs.readFileSync(tempMp4Path);
+      const verifiedProbe = await probeMediaStreams(tempMp4Path);
+      assert.equal(verifiedProbe.valid, true);
+
+      try {
+        const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+          body: JSON.stringify({ email: 'previewadmin@frameforge.test', password: 'StrongPassword123!' }),
+        });
+        assert.equal(setupRes.status, 201);
+        const cookie = setupRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+
+        const now = new Date().toISOString();
+        const stages = buildStagePlan('2d_cartoon', []);
+        for (const st of stages) {
+          if (st.order <= 9) st.status = 'completed';
+          else if (st.id === 'audio_mixing') st.status = 'running';
+        }
+
+        const inProgressRun: ProductionRun = {
+          id: 'prod_preview_verify_1',
+          idempotencyKey: 'idem_preview_verify_1',
+          ownerUserId: 'env_admin',
+          title: 'Preview Verification Artifact Run',
+          prompt: 'Verify MP4 streaming without dispatching worker',
+          mode: '2d_cartoon',
+          cinematicProviderId: null,
+          durationSeconds: 15,
+          aspectRatio: '16:9',
+          resolution: '640x360',
+          fps: 24,
+          status: 'running',
+          currentStageId: 'audio_mixing',
+          linkedJobId: null,
+          publishJobId: null,
+          destinations: [],
+          publishConfig: {
+            title: 'Preview Verification',
+            description: '',
+            caption: '',
+            hashtags: [],
+            thumbnailUrl: null,
+            privacyStatus: 'private',
+            scheduledPublishTime: null,
+            facebookPageId: null,
+            youtubeTags: [],
+            youtubeCategoryId: '1',
+            youtubePlaylistId: null,
+            ownerAuthorized: false,
+            autoPublishSelected: false,
+          },
+          storyboard: null,
+          stages,
+          assets: {
+            // Even if animation_rendering set localVideoPath + probe early, quality_verification has NOT completed yet.
+            localVideoPath: path.basename(tempMp4Path),
+            videoProbe: verifiedProbe,
+          },
+          logs: [],
+          finalReport: null,
+          blockerReason: null,
+          errorMessage: null,
+          estimatedCostUsd: 0,
+          createdAt: now,
+          updatedAt: now,
+          startedAt: now,
+          completedAt: null,
+        };
+        await store.save(inProgressRun, 'snapshot');
+
+        // Basename path resolves safely inside ARTIFACTS_DIR
+        assert.equal(resolveRunVideoPath(inProgressRun), path.resolve(tempMp4Path));
+
+        // 1. While still in audio_mixing (quality_verification incomplete), preview state stays 'rendering' and video endpoint returns 409
+        const earlyRunJson = (await (await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}`, {
+          headers: { Cookie: cookie },
+        })).json()) as { run: ProductionRun };
+        const renderingPreview = resolveProductionVideoPreview(
+          earlyRunJson.run as never,
+          (id) => `/api/pipeline/runs/${id}/video`,
+        );
+        assert.equal(renderingPreview.kind, 'rendering');
+
+        const earlyVidRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`, {
+          headers: { Cookie: cookie },
+        });
+        assert.equal(earlyVidRes.status, 409);
+
+        // 2. Unauthenticated request returns 401
+        const unauthVidRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`);
+        assert.equal(unauthVidRes.status, 401);
+
+        // 3. Mark quality_verification completed -> now preview is 'playable' and streams real MP4 with Range + HEAD support
+        await store.mutate(inProgressRun.id, (r) => {
+          for (const st of r.stages) st.status = 'completed';
+          r.status = 'completed';
+          r.currentStageId = null;
+          r.completedAt = now;
+          r.finalReport = {
+            completed: true,
+            completedAt: now,
+            mode: '2d_cartoon',
+            durationSeconds: verifiedProbe.durationSeconds,
+            resolution: '640x360',
+            fps: 24,
+            videoCodec: verifiedProbe.videoCodec,
+            audioCodec: verifiedProbe.audioCodec,
+            qualityCheckPassed: true,
+            qualitySummary: 'FFprobe passed',
+            cloudinaryUploaded: false,
+            cloudinaryUrl: null,
+            cloudinaryAssetId: null,
+            facebookSelected: false,
+            facebookResult: null,
+            youtubeSelected: false,
+            youtubeResult: null,
+            publishedUrls: [],
+            totalProductionTimeMs: 1200,
+            warnings: [],
+          };
+        });
+
+        const readyRunJson = (await (await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}`, {
+          headers: { Cookie: cookie },
+        })).json()) as { run: ProductionRun };
+        assert.equal(readyRunJson.run.assets.localVideoAvailable, true);
+        const playablePreview = resolveProductionVideoPreview(
+          readyRunJson.run as never,
+          (id) => `/api/pipeline/runs/${id}/video`,
+        );
+        assert.equal(playablePreview.kind, 'playable');
+
+        const headRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`, {
+          method: 'HEAD',
+          headers: { Cookie: cookie },
+        });
+        assert.equal(headRes.status, 200);
+        assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+        assert.equal(headRes.headers.get('content-type'), 'video/mp4');
+        assert.equal(Number(headRes.headers.get('content-length')), expectedBytes.length);
+
+        const rangeRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`, {
+          headers: { Cookie: cookie, Range: 'bytes=0-1023' },
+        });
+        assert.equal(rangeRes.status, 206);
+        assert.equal(rangeRes.headers.get('content-range'), `bytes 0-1023/${expectedBytes.length}`);
+        const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+        assert.equal(rangeBuf.length, 1024);
+        assert.equal(rangeBuf.subarray(4, 8).toString('ascii'), 'ftyp');
+        assert.ok(rangeBuf.equals(expectedBytes.subarray(0, 1024)));
+
+        const fullRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`, {
+          headers: { Cookie: cookie },
+        });
+        assert.equal(fullRes.status, 200);
+        const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+        assert.ok(fullBuf.equals(expectedBytes));
+
+        const badRangeRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`, {
+          headers: { Cookie: cookie, Range: `bytes=${expectedBytes.length + 500}-` },
+        });
+        assert.equal(badRangeRes.status, 416);
+
+        // 4. Simulate ephemeral disk cleanup -> API must NOT report missing local file as playable (prevents black 404 player)
+        fs.unlinkSync(tempMp4Path);
+        const afterWipeJson = (await (await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}`, {
+          headers: { Cookie: cookie },
+        })).json()) as { run: ProductionRun };
+        assert.equal(afterWipeJson.run.assets.localVideoAvailable, false);
+        assert.equal(afterWipeJson.run.assets.localVideoPath, null);
+        const ephemeralMissingPreview = resolveProductionVideoPreview(
+          afterWipeJson.run as never,
+          (id) => `/api/pipeline/runs/${id}/video`,
+        );
+        assert.equal(ephemeralMissingPreview.kind, 'unavailable_ephemeral');
+
+        const missingVidRes = await fetch(`${baseUrl}/api/pipeline/runs/${inProgressRun.id}/video`, {
+          headers: { Cookie: cookie },
+        });
+        assert.equal(missingVidRes.status, 404);
+        assert.match(describeMediaElementError(4, 404, 'Local video file is unavailable'), /unavailable/i);
+        assert.match(describeMediaElementError(4, 401), /401/);
+      } finally {
+        server.close();
+      }
+    });
+
+    await test('Owner approval gate pauses before social posting and supports Approve, Cancel Publishing, Request Changes, and Independent Destination Retry', async () => {
+      resetLocalFiles();
+      const repo = new FileRepository();
+      const store = new ProductionRunStore();
+      const queue = new OrchestrationQueue();
+      let fbCalls = 0;
+      let ytCalls = 0;
+      let ytShouldFail = false;
+
+      const engine = new PipelineEngine({
+        store,
+        queue,
+        repo,
+        backoffBaseMs: 5,
+        plan2d: async ({ prompt }) => makeFake2dManifest(prompt),
+        planCinematic: async ({ prompt }) => makeFakeCinematicManifest(prompt),
+        synthesizeTts: async (line) => ({
+          lineId: line.id,
+          wavBuffer: Buffer.alloc(1600, 1),
+          durationSeconds: 1.5,
+          rmsEnvelope: [0.3],
+          modelUsed: 'gemini-3.8-flash-lite-tts',
+        }),
+        render2dEpisode: async () => ({
+          ok: true,
+          blocked: false,
+          permanent: false,
+          externalRunId: 'gh_gate_1',
+          externalRunUrl: null,
+          localVideoPath: sampleMp4Path,
+          probe: await probeMediaStreams(sampleMp4Path),
+          framesRendered: 120,
+          error: null,
+        }),
+        generateCinematicVideo: async () => {
+          throw new Error('unused');
+        },
+        probeMedia: probeMediaStreams,
+        uploadToCloudinary: async ({ run }) => ({
+          ok: true,
+          assetId: `cld_${run.id}`,
+          publicId: `frameforge/${run.id}`,
+          secureUrl: `https://res.cloudinary.com/demo/video/upload/${run.id}.mp4`,
+          checksumSha256: 'sha256_gate',
+          sizeBytes: fs.statSync(sampleMp4Path).size,
+          error: null,
+        }),
+        publishDestination: async ({ platform }) => {
+          if (platform === 'facebook_page') {
+            fbCalls += 1;
+            return {
+              result: {
+                platform,
+                status: 'published',
+                pageId: 'pg_gate',
+                pageName: 'Gate Page',
+                postId: 'fb_gate_1',
+                postUrl: 'https://www.facebook.com/pg_gate/videos/1',
+                attempts: 1,
+                error: null,
+                publishedAt: new Date().toISOString(),
+              },
+            };
+          }
+          ytCalls += 1;
+          if (ytShouldFail) {
+            return {
+              transient: false,
+              blocked: false,
+              result: {
+                platform: 'youtube',
+                status: 'failed',
+                pageId: null,
+                pageName: 'YouTube Data API v3',
+                postId: null,
+                postUrl: null,
+                attempts: 1,
+                error: 'YouTube upload rejected: quota limit',
+                publishedAt: null,
+              },
+            };
+          }
+          return {
+            result: {
+              platform: 'youtube',
+              status: 'published',
+              pageId: null,
+              pageName: 'YouTube Data API v3',
+              postId: 'yt_gate_1',
+              postUrl: 'https://www.youtube.com/watch?v=yt_gate_1',
+              attempts: 1,
+              error: null,
+              publishedAt: new Date().toISOString(),
+            },
+          };
+        },
+      });
+
+      const app = createApp({ repoOverride: repo, pipelineEngineOverride: engine });
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+          body: JSON.stringify({ email: 'gateadmin@frameforge.test', password: 'StrongPassword123!' }),
+        });
+        assert.equal(setupRes.status, 201);
+        const cookie = setupRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+        const csrf = ((await setupRes.json()) as { csrfToken: string }).csrfToken;
+
+        // 1. Start run with default autoApprovePublishing=false
+        const startRes = await fetch(`${baseUrl}/api/pipeline/runs`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            Cookie: cookie,
+            'X-CSRF-Token': csrf,
+          },
+          body: JSON.stringify({
+            title: 'Approval Gate Test',
+            prompt: 'A clockwork fox calibrates a mountain observatory',
+            mode: '2d_cartoon',
+            durationSeconds: 15,
+            aspectRatio: '16:9',
+            resolution: '640x360',
+            fps: 24,
+            destinations: ['facebook_page', 'youtube'],
+            publishConfig: {
+              title: 'Observatory Fox',
+              privacyStatus: 'private',
+              ownerAuthorized: true,
+            },
+          }),
+        });
+        assert.equal(startRes.status, 201);
+        const run1 = ((await startRes.json()) as { run: ProductionRun }).run;
+
+        const awaiting = await waitForRunCondition(
+          engine,
+          run1.id,
+          (r) => r.status === 'paused' && r.assets.ownerApproval?.status === 'pending_review',
+        );
+        assert.equal(fbCalls, 0, 'Facebook publishing must wait for owner approval');
+        assert.equal(ytCalls, 0, 'YouTube publishing must wait for owner approval');
+        assert.equal(awaiting.assets.publishResults?.facebook_page?.status, 'waiting_approval');
+        assert.equal(awaiting.assets.publishResults?.youtube?.status, 'waiting_approval');
+        assert.equal(awaiting.stages.find((s) => s.id === 'quality_verification')?.status, 'completed');
+        assert.equal(awaiting.stages.find((s) => s.id === 'cloudinary_upload')?.status, 'completed');
+
+        // 2. Request changes -> clears video & restarts cleanly back to pending_review
+        const changeRes = await fetch(`${baseUrl}/api/pipeline/runs/${run1.id}/request-changes`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            Cookie: cookie,
+            'X-CSRF-Token': csrf,
+          },
+          body: JSON.stringify({ note: 'Add brighter twilight stars' }),
+        });
+        assert.equal(changeRes.status, 200);
+        const changedRun = await waitForRunCondition(
+          engine,
+          run1.id,
+          (r) => r.status === 'paused' && r.assets.ownerApproval?.status === 'pending_review',
+        );
+        assert.match(changedRun.prompt, /Add brighter twilight stars/);
+        assert.equal(fbCalls, 0);
+
+        // 3. Force YouTube failure while Facebook succeeds, then approve via HTTP API
+        ytShouldFail = true;
+        const approveRes = await fetch(`${baseUrl}/api/pipeline/runs/${run1.id}/approve`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            Cookie: cookie,
+            'X-CSRF-Token': csrf,
+          },
+          body: JSON.stringify({}),
+        });
+        assert.equal(approveRes.status, 200);
+
+        const partialFail = await waitForRunCondition(engine, run1.id, (r) => r.status === 'failed');
+        assert.equal(fbCalls, 1);
+        assert.equal(ytCalls, 1);
+        assert.equal(partialFail.assets.publishResults?.facebook_page?.status, 'published');
+        assert.equal(partialFail.assets.publishResults?.facebook_page?.postId, 'fb_gate_1');
+        assert.equal(partialFail.assets.publishResults?.youtube?.status, 'failed');
+
+        // 4. Independent YouTube retry via HTTP endpoint preserves Facebook and retries ONLY YouTube
+        ytShouldFail = false;
+        const retryYtRes = await fetch(`${baseUrl}/api/pipeline/runs/${run1.id}/publish/youtube/retry`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            Cookie: cookie,
+            'X-CSRF-Token': csrf,
+          },
+        });
+        assert.equal(retryYtRes.status, 200);
+
+        const completedAfterYtRetry = await waitForRunCondition(
+          engine,
+          run1.id,
+          (r) => r.status === 'completed',
+        );
+        assert.equal(fbCalls, 1, 'Independent YouTube retry must not re-post to Facebook');
+        assert.equal(ytCalls, 2);
+        assert.equal(completedAfterYtRetry.finalReport?.facebookResult?.postId, 'fb_gate_1');
+        assert.equal(completedAfterYtRetry.finalReport?.youtubeResult?.postId, 'yt_gate_1');
+
+        // 5. Second run: owner cancels publishing -> keeps video & skips social posts
+        const startRes2 = await fetch(`${baseUrl}/api/pipeline/runs`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            Cookie: cookie,
+            'X-CSRF-Token': csrf,
+          },
+          body: JSON.stringify({
+            title: 'Cancel Publishing Keeps Video',
+            prompt: 'A quiet lantern boat drifts across a mirror lake',
+            mode: '2d_cartoon',
+            durationSeconds: 15,
+            aspectRatio: '16:9',
+            resolution: '640x360',
+            fps: 24,
+            destinations: ['facebook_page', 'youtube'],
+            publishConfig: {
+              title: 'Lantern Boat',
+              privacyStatus: 'private',
+              ownerAuthorized: true,
+            },
+          }),
+        });
+        assert.equal(startRes2.status, 201);
+        const run2 = ((await startRes2.json()) as { run: ProductionRun }).run;
+
+        await waitForRunCondition(
+          engine,
+          run2.id,
+          (r) => r.status === 'paused' && r.assets.ownerApproval?.status === 'pending_review',
+        );
+
+        const cancelPubRes = await fetch(`${baseUrl}/api/pipeline/runs/${run2.id}/cancel-publishing`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            Cookie: cookie,
+            'X-CSRF-Token': csrf,
+          },
+          body: JSON.stringify({ reason: 'Download locally only' }),
+        });
+        assert.equal(cancelPubRes.status, 200);
+
+        const completedNoSocial = await waitForRunCondition(
+          engine,
+          run2.id,
+          (r) => r.status === 'completed',
+        );
+        assert.equal(fbCalls, 1, 'Cancelled publishing must never invoke Facebook adapter');
+        assert.equal(ytCalls, 2, 'Cancelled publishing must never invoke YouTube adapter');
+        assert.equal(completedNoSocial.assets.ownerApproval?.status, 'publishing_cancelled');
+        assert.equal(completedNoSocial.assets.publishResults?.facebook_page?.status, 'skipped');
+        assert.equal(completedNoSocial.assets.publishResults?.youtube?.status, 'skipped');
+        assert.equal(completedNoSocial.finalReport?.cloudinaryUploaded, true);
+        assert.equal(completedNoSocial.finalReport?.publishedUrls.length, 0);
+      } finally {
+        server.close();
+      }
+    });
+
+    await test('Timeline mapper adapts steps cleanly, computes slow-with-heartbeat vs stuck detection, and formats destination cards', () => {
+      const stages2d = buildStagePlan('2d_cartoon', ['facebook_page', 'youtube'], 30);
+      const baseNow = Date.parse('2026-12-24T10:00:00.000Z');
+      stages2d[0].status = 'completed';
+      stages2d[0].startedAt = '2026-12-24T09:50:00.000Z';
+      stages2d[0].completedAt = '2026-12-24T09:50:01.000Z';
+      stages2d[0].durationMs = 1000;
+      const renderStage = stages2d.find((s) => s.id === 'animation_rendering')!;
+      renderStage.status = 'running';
+      renderStage.startedAt = '2026-12-24T09:50:00.000Z';
+      renderStage.lastActivityAt = '2026-12-24T09:59:50.000Z';
+      renderStage.expectedDurationMs = 180_000;
+      renderStage.progressPercent = null;
+
+      const sampleRun: ProductionRun = {
+        id: 'prod_timeline_test',
+        idempotencyKey: 'idem_timeline',
+        ownerUserId: 'usr_1',
+        title: 'Timeline Diagnostics Run',
+        prompt: 'Verify timeline steps',
+        mode: '2d_cartoon',
+        cinematicProviderId: null,
+        durationSeconds: 30,
+        aspectRatio: '16:9',
+        resolution: '1280x720',
+        fps: 24,
+        status: 'running',
+        currentStageId: 'animation_rendering',
+        linkedJobId: null,
+        publishJobId: null,
+        destinations: ['facebook_page', 'youtube'],
+        publishConfig: {
+          title: 'Timeline Test',
+          description: '',
+          caption: '',
+          hashtags: [],
+          thumbnailUrl: null,
+          privacyStatus: 'private',
+          scheduledPublishTime: null,
+          facebookPageId: null,
+          youtubeTags: [],
+          youtubeCategoryId: '22',
+          youtubePlaylistId: null,
+          ownerAuthorized: true,
+          autoPublishSelected: true,
+          autoApprovePublishing: false,
+        },
+        storyboard: null,
+        stages: stages2d,
+        assets: {
+          videoProbe: {
+            valid: true,
+            width: 1280,
+            height: 720,
+            fps: 24,
+            durationSeconds: 30,
+            videoCodec: 'h264',
+            audioCodec: 'aac',
+            sizeBytes: 1024,
+            error: null,
+          },
+          cloudinary: {
+            uploaded: true,
+            assetId: 'cld_tl',
+            publicId: 'frameforge/tl',
+            secureUrl: 'https://res.cloudinary.com/demo/video/upload/tl.mp4',
+            checksumSha256: 'abc',
+            sizeBytes: 1024,
+            thumbnailUrl: null,
+          },
+          ownerApproval: {
+            status: 'approved',
+            requestedAt: '2026-12-24T09:55:00.000Z',
+            decidedAt: '2026-12-24T09:56:00.000Z',
+            decidedBy: 'usr_1',
+            mode: 'manual',
+            note: null,
+          },
+          publishResults: {
+            facebook_page: {
+              platform: 'facebook_page',
+              status: 'published',
+              pageId: 'pg1',
+              pageName: 'Studio Page',
+              postId: 'fb_99',
+              postUrl: 'https://www.facebook.com/pg1/videos/99',
+              attempts: 1,
+              error: null,
+              publishedAt: '2026-12-24T09:57:00.000Z',
+            },
+            youtube: {
+              platform: 'youtube',
+              status: 'failed',
+              pageId: null,
+              pageName: 'YouTube Data API v3',
+              postId: null,
+              postUrl: null,
+              attempts: 1,
+              error: 'Temporary upload error',
+              publishedAt: null,
+            },
+          },
+        },
+        logs: [],
+        finalReport: null,
+        blockerReason: null,
+        errorMessage: null,
+        estimatedCostUsd: 0,
+        createdAt: '2026-12-24T09:50:00.000Z',
+        updatedAt: '2026-12-24T09:59:50.000Z',
+        startedAt: '2026-12-24T09:50:00.000Z',
+        completedAt: null,
+      };
+
+      const steps = buildHorizontalTimeline(sampleRun as never, baseNow);
+      assert.equal(steps.length, 9, '2D + FB + YT run has all 9 horizontal timeline steps');
+      const renderStep = steps.find((s) => s.key === 'production_render')!;
+      assert.equal(renderStep.progressPercent, null);
+      assert.match(renderStep.progressText, /progress unavailable/i);
+      assert.equal(renderStep.isSlowActive, true, 'Recent 10s heartbeat marks slow active, not stuck');
+      assert.equal(renderStep.isStuck, false);
+
+      // Now simulate stale heartbeat (> 120s) -> marks isStuck=true
+      renderStage.lastActivityAt = '2026-12-24T09:55:00.000Z';
+      const stuckTiming = computeStageTimingHealth([renderStage], baseNow, false);
+      assert.equal(stuckTiming.isStuck, true);
+      assert.ok(stuckTiming.stuckReason);
+
+      // Independent destination cards
+      const cards = buildDestinationCards(sampleRun as never);
+      assert.equal(cards.length, 2);
+      const fbCard = cards.find((c) => c.key === 'facebook')!;
+      const ytCard = cards.find((c) => c.key === 'youtube')!;
+      assert.equal(fbCard.statusLabel, 'Published successfully');
+      assert.equal(fbCard.canRetry, false);
+      assert.equal(ytCard.statusLabel, 'Failed');
+      assert.equal(ytCard.canRetry, true);
+
+      // Storage-only cinematic run only renders 6 stages
+      const cinStages = buildStagePlan('realistic_cinematic', [], 30);
+      const cinRun: ProductionRun = {
+        ...sampleRun,
+        mode: 'realistic_cinematic',
+        destinations: [],
+        stages: cinStages,
+        assets: {},
+      };
+      const cinSteps = buildHorizontalTimeline(cinRun as never, baseNow);
+      assert.equal(cinSteps.length, 6);
+      assert.ok(!cinSteps.some((s) => s.key === 'owner_approval' || s.key === 'facebook_publishing' || s.key === 'youtube_publishing'));
+      assert.equal(cinSteps.find((s) => s.key === 'production_render')?.shortTitle, 'Cinematic Gen');
     });
 
     console.log(`\nAutomated pipeline tests: ${passed} passed`);

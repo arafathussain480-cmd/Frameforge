@@ -26,7 +26,7 @@ export interface NavItem {
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { id: 'studio', label: 'Storyboard Studio', shortLabel: 'Studio', icon: Sparkles },
+  { id: 'studio', label: 'Storyboard Studio', shortLabel: 'Studio', icon: Clapperboard },
   { id: 'productions', label: 'Productions', shortLabel: 'Runs', icon: Film },
   { id: 'overview', label: 'Overview', shortLabel: 'Overview', icon: LayoutDashboard },
   { id: 'modes', label: 'Production Modes', shortLabel: 'Modes', icon: Clapperboard },

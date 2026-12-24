@@ -74,13 +74,30 @@ export function ProductionStudioPage({
   const [pubPlaylistId, setPubPlaylistId] = useState('');
   const [fbPageId, setFbPageId] = useState('');
   const [ownerAuthorized, setOwnerAuthorized] = useState(false);
+  const [autoApprovePublishing, setAutoApprovePublishing] = useState(false);
+  const [sseState, setSseState] = useState<'connecting' | 'live' | 'reconnecting' | 'idle'>('idle');
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
 
-  const activeRunIdRef = useRef<string | null>(null);
-  activeRunIdRef.current = activeRun?.id ?? null;
+  const activeRunIdRef = useRef<string | null>(
+    typeof window !== 'undefined' ? window.sessionStorage.getItem('ff_studio_active_run_id') : null,
+  );
+  if (activeRun?.id) {
+    activeRunIdRef.current = activeRun.id;
+  }
+
+  const selectActiveRun = useCallback((next: ProductionRun | null) => {
+    setActiveRun(next);
+    if (typeof window !== 'undefined') {
+      if (next?.id) {
+        window.sessionStorage.setItem('ff_studio_active_run_id', next.id);
+      } else {
+        window.sessionStorage.removeItem('ff_studio_active_run_id');
+      }
+    }
+  }, []);
 
   const loadStudioState = useCallback(async () => {
     try {
@@ -93,18 +110,22 @@ export function ProductionStudioPage({
       if (caps.facebook.selectedPageId && !fbPageId) {
         setFbPageId(caps.facebook.selectedPageId);
       }
-      if (!activeRunIdRef.current && runsRes.runs.length > 0) {
-        setActiveRun(runsRes.runs[0]);
-      } else if (activeRunIdRef.current) {
+      if (activeRunIdRef.current) {
         const updated = runsRes.runs.find((r) => r.id === activeRunIdRef.current);
-        if (updated) setActiveRun(updated);
+        if (updated) {
+          selectActiveRun(updated);
+        } else if (runsRes.runs.length > 0) {
+          selectActiveRun(runsRes.runs[0]);
+        }
+      } else if (runsRes.runs.length > 0) {
+        selectActiveRun(runsRes.runs[0]);
       }
     } catch {
       // Errors surfaced if user submits or inspects runs.
     } finally {
       setLoadingInit(false);
     }
-  }, [fbPageId]);
+  }, [fbPageId, selectActiveRun]);
 
   useEffect(() => {
     void loadStudioState();
@@ -112,7 +133,10 @@ export function ProductionStudioPage({
 
   // Real-time SSE subscription + safe fallback polling for the inspected run
   useEffect(() => {
-    if (!activeRun) return;
+    if (!activeRun) {
+      setSseState('idle');
+      return;
+    }
     const isTerminal =
       activeRun.status === 'completed' ||
       activeRun.status === 'failed' ||
@@ -120,8 +144,9 @@ export function ProductionStudioPage({
       activeRun.status === 'cancelled';
 
     const unsubscribe = api.subscribeToProductionRun(activeRun.id, {
+      onConnectionState: setSseState,
       onRun: (updated) => {
-        setActiveRun(updated);
+        selectActiveRun(updated);
         setRecentRuns((prev) => {
           const exists = prev.some((r) => r.id === updated.id);
           return exists
@@ -139,7 +164,7 @@ export function ProductionStudioPage({
       void api
         .getProductionRun(activeRun.id)
         .then((res) => {
-          setActiveRun(res.run);
+          selectActiveRun(res.run);
           setRecentRuns((prev) => prev.map((r) => (r.id === res.run.id ? res.run : r)));
         })
         .catch(() => undefined);
@@ -149,7 +174,7 @@ export function ProductionStudioPage({
       unsubscribe();
       window.clearInterval(timer);
     };
-  }, [activeRun?.id, activeRun?.status]);
+  }, [activeRun?.id, activeRun?.status, selectActiveRun]);
 
   const handleAspectRatioChange = (nextRatio: '16:9' | '9:16') => {
     setAspectRatio(nextRatio);
@@ -222,10 +247,11 @@ export function ProductionStudioPage({
           youtubePlaylistId: pubPlaylistId.trim() || null,
           facebookPageId: fbPageId.trim() || null,
           ownerAuthorized: destinations.length > 0 ? ownerAuthorized : false,
+          autoApprovePublishing: destinations.length > 0 ? autoApprovePublishing : false,
         },
       });
 
-      setActiveRun(res.run);
+      selectActiveRun(res.run);
       setRecentRuns((prev) => {
         const filtered = prev.filter((r) => r.id !== res.run.id);
         return [res.run, ...filtered];
@@ -242,13 +268,13 @@ export function ProductionStudioPage({
     }
   };
 
-  const selectedCinematicCapability = capabilities?.cinematicProviders.find(
+  const selectedCinematicCapability = capabilities?.cinematicProviders?.find(
     (p) => p.providerId === cinematicProviderId,
   );
 
-  const fbConnected = Boolean(capabilities?.facebook.connected && !capabilities.facebook.needsReauthorization);
+  const fbConnected = Boolean(capabilities?.facebook?.connected && !capabilities.facebook.needsReauthorization);
   const ytConfigured = Boolean(
-    capabilities?.publishing.providers.find((p) => p.platform === 'youtube')?.configured,
+    capabilities?.publishing?.providers?.find((p) => p.platform === 'youtube')?.configured,
   );
 
   return (
@@ -317,7 +343,7 @@ export function ProductionStudioPage({
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-[#1C2538]">
           <div>
             <h2 className="text-base lg:text-lg font-semibold text-[#F8FAFC] flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[#3B82F6]" aria-hidden="true" />
+              <Clapperboard className="w-4 h-4 text-[#3B82F6]" aria-hidden="true" />
               <span>Automated Production Studio</span>
             </h2>
             <p className="text-xs text-[#94A3B8] mt-0.5">
@@ -730,7 +756,7 @@ export function ProductionStudioPage({
                   />
                 </div>
                 {(destinations.includes('facebook_page') || destinations.includes('facebook_reel')) &&
-                  (capabilities?.facebook.pages.length ?? 0) > 0 && (
+                  (capabilities?.facebook?.pages?.length ?? 0) > 0 && (
                     <div className="space-y-1">
                       <label htmlFor="pub-fb-page" className="block text-xs text-[#94A3B8]">
                         Target Facebook Page
@@ -741,7 +767,7 @@ export function ProductionStudioPage({
                         onChange={(e) => setFbPageId(e.target.value)}
                         className="w-full min-h-[44px] px-3 bg-[#0D121E] border border-[#1E2940] rounded-lg text-xs text-[#F1F5F9]"
                       >
-                        {capabilities?.facebook.pages.map((page) => (
+                        {capabilities?.facebook?.pages?.map((page) => (
                           <option key={page.id} value={page.id}>
                             {page.name} ({page.id})
                           </option>
@@ -774,8 +800,21 @@ export function ProductionStudioPage({
                   className="mt-0.5 h-4 w-4 accent-[#2563EB]"
                 />
                 <span>
-                  I confirm I am the authorized account owner and authorize FrameForge to publish
-                  the verified output automatically to the selected destinations.
+                  I confirm I am the authorized account owner and authorize FrameForge to prepare
+                  social publishing after verification.
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 text-xs text-[#94A3B8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoApprovePublishing}
+                  onChange={(e) => setAutoApprovePublishing(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#2563EB]"
+                />
+                <span>
+                  Auto-approve social publishing immediately after FFprobe verification (leave
+                  unchecked to review the video preview and click Approve before posting).
                 </span>
               </label>
             </div>
@@ -831,12 +870,15 @@ export function ProductionStudioPage({
           <div className="flex gap-2 overflow-x-auto pb-1">
             {recentRuns.slice(0, 6).map((item) => {
               const selected = activeRun?.id === item.id;
-              const meta = jobStatusMeta(item.status);
+              const meta =
+                item.assets.ownerApproval?.status === 'pending_review' && item.status === 'paused'
+                  ? jobStatusMeta('waiting_approval')
+                  : jobStatusMeta(item.status);
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveRun(item)}
+                  onClick={() => selectActiveRun(item)}
                   className={`min-w-[210px] max-w-[260px] text-left p-3 rounded-lg border transition-colors shrink-0 cursor-pointer ${
                     selected
                       ? 'border-[#3B82F6] bg-[#10192D]'
@@ -863,8 +905,9 @@ export function ProductionStudioPage({
         <ProductionDetailsView
           run={activeRun}
           canControl={canOperate}
+          sseState={sseState}
           onRunUpdated={(updated) => {
-            setActiveRun(updated);
+            selectActiveRun(updated);
             setRecentRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
           }}
         />

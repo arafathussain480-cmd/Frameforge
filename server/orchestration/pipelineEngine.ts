@@ -134,12 +134,36 @@ export function resolveDimensions(aspectRatio: '16:9' | '9:16', requestedResolut
     : { resolution: '1280x720', width: 1280, height: 720 };
 }
 
+export function getExpectedStageDurationMs(
+  stageId: PipelineStageId,
+  durationSeconds = 30,
+): number | null {
+  switch (stageId) {
+    case 'owner_approval':
+      return null;
+    case 'animation_rendering':
+    case 'video_generation':
+      return Math.max(180_000, Math.round(durationSeconds * 12_000));
+    case 'story_generation':
+    case 'character_asset_prep':
+    case 'voice_generation':
+    case 'cloudinary_upload':
+    case 'facebook_publishing':
+    case 'youtube_publishing':
+      return 180_000;
+    default:
+      return 90_000;
+  }
+}
+
 export function buildStagePlan(
   mode: ProductionMode,
   destinations: PublishPlatform[],
+  durationSeconds = 30,
 ): PipelineStageState[] {
   const hasFacebook = destinations.includes('facebook_page') || destinations.includes('facebook_reel');
   const hasYouTube = destinations.includes('youtube');
+  const hasSocial = hasFacebook || hasYouTube;
 
   const stage = (
     order: number,
@@ -155,8 +179,10 @@ export function buildStagePlan(
     dependsOn,
     status: 'waiting',
     startedAt: null,
+    lastActivityAt: null,
     completedAt: null,
     durationMs: null,
+    expectedDurationMs: getExpectedStageDurationMs(id, durationSeconds),
     progressPercent: null,
     progressDetail: null,
     activityMessage: 'Waiting for prerequisite stages',
@@ -188,12 +214,23 @@ export function buildStagePlan(
 
     const finalDeps: PipelineStageId[] = ['cloudinary_upload'];
     let order = 14;
+    if (hasSocial) {
+      list.push(
+        stage(order++, 'owner_approval', 'Video Preview & Owner Approval', 'qa_storage', [
+          'cloudinary_upload',
+        ]),
+      );
+    }
     if (hasFacebook) {
-      list.push(stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['cloudinary_upload']));
+      list.push(
+        stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['owner_approval']),
+      );
       finalDeps.push('facebook_publishing');
     }
     if (hasYouTube) {
-      list.push(stage(order++, 'youtube_publishing', 'YouTube Publishing', 'publishing', ['cloudinary_upload']));
+      list.push(
+        stage(order++, 'youtube_publishing', 'YouTube Publishing', 'publishing', ['owner_approval']),
+      );
       finalDeps.push('youtube_publishing');
     }
     list.push(stage(order, 'final_completion', 'Final Completion', 'completion', finalDeps));
@@ -217,12 +254,25 @@ export function buildStagePlan(
 
   const finalDeps: PipelineStageId[] = ['cloudinary_upload'];
   let order = 12;
+  if (hasSocial) {
+    cinematicList.push(
+      stage(order++, 'owner_approval', 'Video Preview & Owner Approval', 'qa_storage', [
+        'cloudinary_upload',
+      ]),
+    );
+  }
   if (hasFacebook) {
-    cinematicList.push(stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['cloudinary_upload']));
+    cinematicList.push(
+      cinematicList.length > 0
+        ? stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['owner_approval'])
+        : stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['cloudinary_upload']),
+    );
     finalDeps.push('facebook_publishing');
   }
   if (hasYouTube) {
-    cinematicList.push(stage(order++, 'youtube_publishing', 'YouTube Publishing', 'publishing', ['cloudinary_upload']));
+    cinematicList.push(
+      stage(order++, 'youtube_publishing', 'YouTube Publishing', 'publishing', ['owner_approval']),
+    );
     finalDeps.push('youtube_publishing');
   }
   cinematicList.push(stage(order, 'final_completion', 'Final Completion', 'completion', finalDeps));
@@ -701,7 +751,7 @@ export class PipelineEngine {
     const now = new Date().toISOString();
     const runId = `prod_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const rawTitle = (input.title ?? '').trim() || prompt.split(/\n|[.!?]/)[0].trim().slice(0, 80) || 'Automated Production';
-    const stages = buildStagePlan(input.mode, destinations);
+    const stages = buildStagePlan(input.mode, destinations, durationSeconds);
 
     const publishConfig: PipelinePublishConfig = {
       title: (input.publishConfig?.title ?? rawTitle).trim().slice(0, 255),
@@ -720,6 +770,7 @@ export class PipelineEngine {
       youtubePlaylistId: input.publishConfig?.youtubePlaylistId ?? null,
       ownerAuthorized: input.publishConfig?.ownerAuthorized === true,
       autoPublishSelected: destinations.some((d) => d !== 'manual_package'),
+      autoApprovePublishing: input.publishConfig?.autoApprovePublishing === true,
     };
 
     const run: ProductionRun = {
@@ -855,6 +906,306 @@ export class PipelineEngine {
     return this.deps.store.save(run, 'stage_update');
   }
 
+  public async approvePublishing(
+    id: string,
+    actorUserId: string,
+    note?: string,
+  ): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'cancelled' || run.status === 'completed') return run;
+    if (!run.assets.videoProbe?.valid || !run.assets.cloudinary?.secureUrl) {
+      throw new StageExecutionError(
+        'Cannot approve publishing until video quality verification and Cloudinary upload succeed.',
+        { blocked: true },
+      );
+    }
+
+    this.abortFlags.delete(id);
+    const now = new Date().toISOString();
+    run.assets.ownerApproval = {
+      status: 'approved',
+      requestedAt: run.assets.ownerApproval?.requestedAt ?? now,
+      decidedAt: now,
+      decidedBy: actorUserId,
+      mode: 'manual',
+      note: note?.trim() ? note.trim().slice(0, 400) : null,
+    };
+    run.publishConfig.ownerAuthorized = true;
+
+    const approvalStage = run.stages.find((s) => s.id === 'owner_approval');
+    if (approvalStage) {
+      approvalStage.status = 'completed';
+      approvalStage.startedAt = approvalStage.startedAt ?? now;
+      approvalStage.completedAt = now;
+      approvalStage.lastActivityAt = now;
+      approvalStage.durationMs = approvalStage.startedAt
+        ? Math.max(1, Date.now() - Date.parse(approvalStage.startedAt))
+        : 1;
+      approvalStage.progressPercent = 100;
+      approvalStage.progressDetail = 'Approved by owner';
+      approvalStage.errorDetails = null;
+      approvalStage.activityMessage = 'Owner reviewed verified MP4 and approved publishing';
+    }
+
+    const nextResults = { ...(run.assets.publishResults ?? {}) };
+    for (const dest of run.destinations) {
+      if (dest === 'manual_package') continue;
+      const cur = nextResults[dest];
+      if (!cur || cur.status === 'waiting_approval' || cur.status === 'pending') {
+        nextResults[dest] = {
+          platform: dest,
+          status: 'ready',
+          pageId: cur?.pageId ?? null,
+          pageName: cur?.pageName ?? null,
+          postId: cur?.postId ?? null,
+          postUrl: cur?.postUrl ?? null,
+          attempts: cur?.attempts ?? 0,
+          error: null,
+          publishedAt: cur?.publishedAt ?? null,
+        };
+      }
+    }
+    run.assets.publishResults = nextResults;
+    run.status = 'queued';
+    run.blockerReason = null;
+    run.errorMessage = null;
+    run.updatedAt = now;
+    appendRunLog(run, 'owner_approval', 'info', 'Owner approved verified MP4 for social publishing.');
+    const saved = await this.deps.store.save(run, 'stage_update');
+    this.enqueueRun(saved.id);
+    return saved;
+  }
+
+  public async cancelPublishing(
+    id: string,
+    actorUserId: string,
+    reason?: string,
+  ): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'cancelled') return run;
+
+    this.abortFlags.delete(id);
+    const now = new Date().toISOString();
+    const message =
+      reason?.trim() || 'Publishing cancelled by owner — verified video preserved on Cloudinary';
+
+    run.assets.ownerApproval = {
+      status: 'publishing_cancelled',
+      requestedAt: run.assets.ownerApproval?.requestedAt ?? now,
+      decidedAt: now,
+      decidedBy: actorUserId,
+      mode: 'manual',
+      note: message.slice(0, 400),
+    };
+
+    const nextResults = { ...(run.assets.publishResults ?? {}) };
+    for (const dest of run.destinations) {
+      if (dest === 'manual_package') continue;
+      const cur = nextResults[dest];
+      if (cur && (cur.status === 'published' || cur.status === 'scheduled')) continue;
+      nextResults[dest] = {
+        platform: dest,
+        status: 'skipped',
+        pageId: cur?.pageId ?? null,
+        pageName: cur?.pageName ?? null,
+        postId: cur?.postId ?? null,
+        postUrl: cur?.postUrl ?? null,
+        attempts: cur?.attempts ?? 0,
+        error: null,
+        publishedAt: null,
+      };
+    }
+    run.assets.publishResults = nextResults;
+
+    for (const stId of ['owner_approval', 'facebook_publishing', 'youtube_publishing'] as const) {
+      const st = run.stages.find((s) => s.id === stId);
+      if (!st) continue;
+      if (st.status === 'completed' && stId !== 'owner_approval') continue;
+      st.status = 'completed';
+      st.startedAt = st.startedAt ?? now;
+      st.completedAt = now;
+      st.lastActivityAt = now;
+      st.durationMs = st.startedAt ? Math.max(1, Date.now() - Date.parse(st.startedAt)) : 1;
+      st.progressPercent = 100;
+      st.progressDetail = 'Publishing skipped by owner';
+      st.errorDetails = null;
+      st.activityMessage = message;
+    }
+
+    const finalStage = run.stages.find((s) => s.id === 'final_completion');
+    if (finalStage && finalStage.status !== 'completed') {
+      finalStage.status = 'waiting';
+      finalStage.errorDetails = null;
+    }
+
+    run.status = 'queued';
+    run.blockerReason = null;
+    run.errorMessage = null;
+    run.updatedAt = now;
+    appendRunLog(run, 'owner_approval', 'info', message);
+    const saved = await this.deps.store.save(run, 'stage_update');
+    this.enqueueRun(saved.id);
+    return saved;
+  }
+
+  public async requestChanges(
+    id: string,
+    actorUserId: string,
+    note?: string,
+  ): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'cancelled') return run;
+
+    this.abortFlags.add(id);
+    this.deps.queue.cancelQueued(id);
+    await new Promise((r) => setTimeout(r, 10));
+    this.abortFlags.delete(id);
+
+    const now = new Date().toISOString();
+    const cleanNote = note?.trim() ? note.trim().slice(0, 600) : 'Owner requested video changes';
+    if (cleanNote && !run.prompt.includes(cleanNote)) {
+      run.prompt = `${run.prompt}\n\nRevision notes: ${cleanNote}`.slice(0, 4000);
+    }
+
+    run.assets.ownerApproval = {
+      status: 'changes_requested',
+      requestedAt: run.assets.ownerApproval?.requestedAt ?? now,
+      decidedAt: now,
+      decidedBy: actorUserId,
+      mode: 'manual',
+      note: cleanNote,
+    };
+    delete run.assets.manifest2d;
+    delete run.assets.manifestCinematic;
+    delete run.assets.voiceAssets;
+    delete run.assets.lipSyncCueCount;
+    delete run.assets.compiledSifCount;
+    delete run.assets.localVideoPath;
+    delete run.assets.videoProbe;
+    delete run.assets.cloudinary;
+    run.assets.publishResults = {};
+    run.storyboard = null;
+    run.finalReport = null;
+    run.linkedJobId = null;
+
+    for (const st of run.stages) {
+      if (st.id === 'prompt_received') continue;
+      st.status = 'waiting';
+      st.startedAt = null;
+      st.lastActivityAt = null;
+      st.completedAt = null;
+      st.durationMs = null;
+      st.progressPercent = null;
+      st.progressDetail = null;
+      st.errorDetails = null;
+      st.outputPreview = null;
+      st.activityMessage = 'Queued for revised production';
+    }
+
+    run.status = 'queued';
+    run.currentStageId = 'story_generation';
+    run.blockerReason = null;
+    run.errorMessage = null;
+    run.completedAt = null;
+    run.updatedAt = now;
+    appendRunLog(run, 'orchestrator', 'info', `Owner requested changes (${cleanNote}); restarting from story & rendering stages.`);
+    const saved = await this.deps.store.save(run, 'stage_update');
+    this.enqueueRun(saved.id);
+    return saved;
+  }
+
+  public async retryPublishPlatform(
+    id: string,
+    platform: 'facebook' | 'youtube',
+  ): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'cancelled') return run;
+    if (!run.assets.videoProbe?.valid || !run.assets.cloudinary?.secureUrl) {
+      throw new StageExecutionError(
+        'Cannot retry social publishing without a verified MP4 and Cloudinary upload.',
+        { blocked: true },
+      );
+    }
+    const approvalStatus = run.assets.ownerApproval?.status;
+    if (approvalStatus !== 'approved' && !run.publishConfig.autoApprovePublishing) {
+      throw new StageExecutionError(
+        'Owner approval is required before retrying publishing.',
+        { blocked: true },
+      );
+    }
+
+    const stageId: PipelineStageId =
+      platform === 'facebook' ? 'facebook_publishing' : 'youtube_publishing';
+    const stage = run.stages.find((s) => s.id === stageId);
+    if (!stage) {
+      throw new StageExecutionError(`Destination ${platform} is not part of this production run.`);
+    }
+
+    this.abortFlags.delete(id);
+    const now = new Date().toISOString();
+    const targetPlatforms: PublishPlatform[] =
+      platform === 'facebook'
+        ? run.destinations.filter((d): d is 'facebook_page' | 'facebook_reel' =>
+            d === 'facebook_page' || d === 'facebook_reel',
+          )
+        : ['youtube'];
+
+    const nextResults = { ...(run.assets.publishResults ?? {}) };
+    for (const plat of targetPlatforms) {
+      const existing = nextResults[plat];
+      if (existing && (existing.status === 'published' || existing.status === 'scheduled')) {
+        continue;
+      }
+      nextResults[plat] = {
+        platform: plat,
+        status: 'retrying',
+        pageId: existing?.pageId ?? null,
+        pageName: existing?.pageName ?? null,
+        postId: existing?.postId ?? null,
+        postUrl: existing?.postUrl ?? null,
+        attempts: existing?.attempts ?? 0,
+        error: null,
+        publishedAt: null,
+      };
+    }
+    run.assets.publishResults = nextResults;
+
+    stage.status = 'waiting';
+    stage.startedAt = null;
+    stage.lastActivityAt = now;
+    stage.completedAt = null;
+    stage.durationMs = null;
+    stage.progressPercent = null;
+    stage.progressDetail = null;
+    stage.errorDetails = null;
+    stage.retryCount += 1;
+    stage.activityMessage = `Queued for independent ${platform} publishing retry`;
+
+    const finalStage = run.stages.find((s) => s.id === 'final_completion');
+    if (finalStage) {
+      finalStage.status = 'waiting';
+      finalStage.completedAt = null;
+      finalStage.durationMs = null;
+      finalStage.errorDetails = null;
+    }
+
+    run.finalReport = null;
+    run.completedAt = null;
+    run.status = 'queued';
+    run.currentStageId = stageId;
+    run.blockerReason = null;
+    run.errorMessage = null;
+    run.updatedAt = now;
+    appendRunLog(run, stageId, 'info', `Independent ${platform} publishing retry requested (preserving other destinations).`);
+    const saved = await this.deps.store.save(run, 'stage_update');
+    this.enqueueRun(saved.id);
+    return saved;
+  }
+
   private enqueueRun(runId: string): void {
     this.deps.queue.enqueue(runId, async () => {
       await this.executeWorkflow(runId);
@@ -893,7 +1244,7 @@ export class PipelineEngine {
 
       const stageById = new Map(run.stages.map((s) => [s.id, s]));
       const readyStages = run.stages.filter((stage) => {
-        if (stage.status === 'completed' || stage.status === 'cancelled') return false;
+        if (stage.status === 'completed' || stage.status === 'cancelled' || stage.status === 'paused') return false;
         if (stage.status === 'failed' || stage.status === 'blocked') return false;
         return stage.dependsOn.every((depId) => stageById.get(depId)?.status === 'completed');
       });
@@ -959,6 +1310,7 @@ export class PipelineEngine {
           }
           const startIso = new Date().toISOString();
           stage.startedAt = stage.startedAt ?? startIso;
+          stage.lastActivityAt = startIso;
           stage.status = 'running';
           stage.errorDetails = null;
           stage.activityMessage = `Executing ${stage.name}...`;
@@ -970,14 +1322,37 @@ export class PipelineEngine {
       );
       if (shouldSkip) return;
 
+      const heartbeatTimer = setInterval(() => {
+        void this.deps.store
+          .mutate(
+            runId,
+            (latest) => {
+              const st = latest.stages.find((s) => s.id === stageId);
+              if (st && st.status === 'running') {
+                st.lastActivityAt = new Date().toISOString();
+                latest.updatedAt = st.lastActivityAt;
+              }
+            },
+            'stage_update',
+          )
+          .catch(() => undefined);
+      }, 15_000);
+      heartbeatTimer.unref?.();
+
       try {
         await this.executeSingleStage(runId, stageId);
+        clearInterval(heartbeatTimer);
         await this.deps.store.mutate(
           runId,
           (after) => {
             const doneStage = after.stages.find((s) => s.id === stageId);
             if (doneStage) {
               const endIso = new Date().toISOString();
+              doneStage.lastActivityAt = endIso;
+              if (doneStage.status === 'paused' || after.status === 'paused') {
+                after.updatedAt = endIso;
+                return;
+              }
               doneStage.status = 'completed';
               doneStage.completedAt = endIso;
               doneStage.durationMs = Math.max(1, Date.now() - startMs);
@@ -990,6 +1365,7 @@ export class PipelineEngine {
         );
         return;
       } catch (err) {
+        clearInterval(heartbeatTimer);
         let shouldRetry = false;
         let retryDelayMs = 0;
 
@@ -1001,16 +1377,18 @@ export class PipelineEngine {
             }
             const failStage = cur.stages.find((s) => s.id === stageId);
             if (!failStage) return;
+            const errIso = new Date().toISOString();
+            failStage.lastActivityAt = errIso;
 
             const classified = classifyTransientError(err);
             if (classified.blocked) {
               failStage.status = 'blocked';
-              failStage.completedAt = new Date().toISOString();
+              failStage.completedAt = errIso;
               failStage.durationMs = Math.max(1, Date.now() - startMs);
               failStage.errorDetails = classified.message;
               failStage.activityMessage = 'Action required before continuing';
               cur.blockerReason = classified.message;
-              cur.updatedAt = new Date().toISOString();
+              cur.updatedAt = errIso;
               appendRunLog(cur, stageId, 'error', `Blocked: ${classified.message}`);
               return;
             }
@@ -1022,18 +1400,18 @@ export class PipelineEngine {
               failStage.errorDetails = classified.message;
               failStage.activityMessage = `Transient error — retrying (#${failStage.retryCount}/${failStage.maxRetries}) in ${Math.round(retryDelayMs / 1000)}s`;
               cur.status = 'retrying';
-              cur.updatedAt = new Date().toISOString();
+              cur.updatedAt = errIso;
               appendRunLog(cur, stageId, 'warn', `${failStage.activityMessage}: ${classified.message}`);
               shouldRetry = true;
               return;
             }
 
             failStage.status = 'failed';
-            failStage.completedAt = new Date().toISOString();
+            failStage.completedAt = errIso;
             failStage.durationMs = Math.max(1, Date.now() - startMs);
             failStage.errorDetails = classified.message;
             failStage.activityMessage = 'Stage failed';
-            cur.updatedAt = new Date().toISOString();
+            cur.updatedAt = errIso;
             appendRunLog(cur, stageId, 'error', `Failed: ${classified.message}`);
           },
           'stage_update',
@@ -1395,6 +1773,7 @@ export class PipelineEngine {
             const st = latest.stages.find((s) => s.id === 'animation_rendering');
             if (st) {
               st.activityMessage = msg;
+              st.lastActivityAt = new Date().toISOString();
               if (extRunId && st.outputPreview === null) {
                 st.outputPreview = {
                   kind: 'url',
@@ -1566,7 +1945,126 @@ export class PipelineEngine {
         return;
       }
 
+      case 'owner_approval': {
+        const qaStage = run.stages.find((s) => s.id === 'quality_verification');
+        if (qaStage?.status !== 'completed' || !run.assets.videoProbe?.valid || !run.assets.cloudinary?.secureUrl) {
+          throw new StageExecutionError(
+            'Verified MP4 and Cloudinary upload must succeed before owner video review.',
+            { blocked: true },
+          );
+        }
+
+        const now = new Date().toISOString();
+        const socialPlatforms = run.destinations.filter(
+          (d): d is 'facebook_page' | 'facebook_reel' | 'youtube' =>
+            d === 'facebook_page' || d === 'facebook_reel' || d === 'youtube',
+        );
+        const existingResults = { ...(run.assets.publishResults ?? {}) };
+
+        if (run.assets.ownerApproval?.status === 'approved') {
+          stage.progressPercent = 100;
+          stage.progressDetail = 'Approved';
+          stage.activityMessage = 'Owner approval already granted';
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+
+        if (run.publishConfig.autoApprovePublishing === true && run.publishConfig.ownerAuthorized === true) {
+          for (const plat of socialPlatforms) {
+            if (!existingResults[plat] || existingResults[plat].status === 'waiting_approval') {
+              existingResults[plat] = {
+                platform: plat,
+                status: 'ready',
+                pageId: existingResults[plat]?.pageId ?? null,
+                pageName: existingResults[plat]?.pageName ?? null,
+                postId: existingResults[plat]?.postId ?? null,
+                postUrl: existingResults[plat]?.postUrl ?? null,
+                attempts: existingResults[plat]?.attempts ?? 0,
+                error: null,
+                publishedAt: existingResults[plat]?.publishedAt ?? null,
+              };
+            }
+          }
+          run.assets.publishResults = existingResults;
+          run.assets.ownerApproval = {
+            status: 'approved',
+            requestedAt: now,
+            decidedAt: now,
+            decidedBy: run.ownerUserId,
+            mode: 'auto_policy',
+            note: 'Auto-approved under explicit authorized publishing policy',
+          };
+          stage.progressPercent = 100;
+          stage.progressDetail = 'Auto-approved by policy';
+          stage.activityMessage = 'Owner auto-approval policy authorized publishing';
+          stage.outputPreview = {
+            kind: 'video',
+            summary: 'Verified MP4 auto-approved for social publishing',
+            url: `/api/pipeline/runs/${encodeURIComponent(run.id)}/video`,
+          };
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+
+        for (const plat of socialPlatforms) {
+          if (!existingResults[plat]) {
+            existingResults[plat] = {
+              platform: plat,
+              status: 'waiting_approval',
+              pageId: null,
+              pageName: null,
+              postId: null,
+              postUrl: null,
+              attempts: 0,
+              error: null,
+              publishedAt: null,
+            };
+          }
+        }
+        run.assets.publishResults = existingResults;
+        run.assets.ownerApproval = {
+          status: 'pending_review',
+          requestedAt: run.assets.ownerApproval?.requestedAt ?? now,
+          decidedAt: null,
+          decidedBy: null,
+          mode: null,
+          note: null,
+        };
+        stage.status = 'paused';
+        stage.lastActivityAt = now;
+        stage.progressPercent = 50;
+        stage.progressDetail = 'Waiting for owner review';
+        stage.activityMessage = 'Verified MP4 ready — waiting for owner video review & publishing approval';
+        stage.outputPreview = {
+          kind: 'video',
+          summary: 'Verified MP4 ready for owner preview & approval',
+          url: `/api/pipeline/runs/${encodeURIComponent(run.id)}/video`,
+        };
+        run.status = 'paused';
+        run.currentStageId = 'owner_approval';
+        run.updatedAt = now;
+        appendRunLog(
+          run,
+          'owner_approval',
+          'info',
+          'Verified MP4 uploaded to Cloudinary. Waiting for owner video approval before publishing.',
+        );
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
       case 'facebook_publishing': {
+        if (run.assets.ownerApproval?.status === 'publishing_cancelled') {
+          stage.progressPercent = 100;
+          stage.activityMessage = 'Facebook publishing skipped (cancelled by owner)';
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+        if (run.assets.ownerApproval?.status !== 'approved' && !run.publishConfig.autoApprovePublishing) {
+          throw new StageExecutionError('Owner video approval is required before Facebook publishing.', {
+            blocked: true,
+          });
+        }
         const fbPlatforms = run.destinations.filter(
           (d): d is 'facebook_page' | 'facebook_reel' => d === 'facebook_page' || d === 'facebook_reel',
         );
@@ -1577,11 +2075,37 @@ export class PipelineEngine {
 
         for (const platform of fbPlatforms) {
           const prev = existingResults[platform];
-          if (prev && (prev.status === 'published' || prev.status === 'scheduled')) {
+          if (prev && (prev.status === 'published' || prev.status === 'scheduled' || prev.status === 'skipped')) {
             items.push({ label: platform, value: `${prev.status} (idempotent preserved)` });
             if (prev.postUrl) anyUrl = prev.postUrl;
             continue;
           }
+          await this.deps.store.mutate(
+            runId,
+            (latest) => {
+              const cur = latest.assets.publishResults?.[platform];
+              latest.assets.publishResults = {
+                ...(latest.assets.publishResults ?? {}),
+                [platform]: {
+                  platform,
+                  status: 'uploading',
+                  pageId: cur?.pageId ?? null,
+                  pageName: cur?.pageName ?? null,
+                  postId: cur?.postId ?? null,
+                  postUrl: cur?.postUrl ?? null,
+                  attempts: (cur?.attempts ?? 0) + 1,
+                  error: null,
+                  publishedAt: null,
+                },
+              };
+              const st = latest.stages.find((s) => s.id === 'facebook_publishing');
+              if (st) {
+                st.lastActivityAt = new Date().toISOString();
+                st.activityMessage = `Uploading video to ${platform === 'facebook_reel' ? 'Facebook Reel' : 'Facebook Page'}...`;
+              }
+            },
+            'stage_update',
+          );
           const idemKey = `prod_${run.id}_${platform}`;
           const { result, blocked, transient } = await this.deps.publishDestination({
             run,
@@ -1618,6 +2142,7 @@ export class PipelineEngine {
             const st = latest.stages.find((s) => s.id === 'facebook_publishing');
             if (st) {
               st.progressPercent = 100;
+              st.lastActivityAt = new Date().toISOString();
               st.activityMessage = `Published to ${fbPlatforms.join(', ')}`;
               st.outputPreview = {
                 kind: 'url',
@@ -1633,16 +2158,31 @@ export class PipelineEngine {
       }
 
       case 'youtube_publishing': {
+        if (run.assets.ownerApproval?.status === 'publishing_cancelled') {
+          stage.progressPercent = 100;
+          stage.activityMessage = 'YouTube publishing skipped (cancelled by owner)';
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+        if (run.assets.ownerApproval?.status !== 'approved' && !run.publishConfig.autoApprovePublishing) {
+          throw new StageExecutionError('Owner video approval is required before YouTube publishing.', {
+            blocked: true,
+          });
+        }
         const existingResults = run.assets.publishResults ?? {};
         const prev = existingResults.youtube;
-        if (prev && (prev.status === 'published' || prev.status === 'scheduled')) {
+        if (prev && (prev.status === 'published' || prev.status === 'scheduled' || prev.status === 'skipped')) {
           await this.deps.store.mutate(
             runId,
             (latest) => {
               const st = latest.stages.find((s) => s.id === 'youtube_publishing');
               if (st) {
                 st.progressPercent = 100;
-                st.activityMessage = 'YouTube video already published (duplicate prevented)';
+                st.lastActivityAt = new Date().toISOString();
+                st.activityMessage =
+                  prev.status === 'skipped'
+                    ? 'YouTube publishing skipped (cancelled by owner)'
+                    : 'YouTube video already published (duplicate prevented)';
                 st.outputPreview = {
                   kind: 'url',
                   summary: prev.postUrl ?? prev.postId ?? 'YouTube published',
@@ -1654,6 +2194,32 @@ export class PipelineEngine {
           );
           return;
         }
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            const cur = latest.assets.publishResults?.youtube;
+            latest.assets.publishResults = {
+              ...(latest.assets.publishResults ?? {}),
+              youtube: {
+                platform: 'youtube',
+                status: 'uploading',
+                pageId: null,
+                pageName: 'YouTube Data API v3',
+                postId: cur?.postId ?? null,
+                postUrl: cur?.postUrl ?? null,
+                attempts: (cur?.attempts ?? 0) + 1,
+                error: null,
+                publishedAt: null,
+              },
+            };
+            const st = latest.stages.find((s) => s.id === 'youtube_publishing');
+            if (st) {
+              st.lastActivityAt = new Date().toISOString();
+              st.activityMessage = 'Uploading video to YouTube Data API v3...';
+            }
+          },
+          'stage_update',
+        );
         const idemKey = `prod_${run.id}_youtube`;
         const { result, blocked, transient } = await this.deps.publishDestination({
           run,
@@ -1667,17 +2233,16 @@ export class PipelineEngine {
               ...(latest.assets.publishResults ?? {}),
               youtube: result,
             };
-            if (result.status !== 'failed') {
-              const st = latest.stages.find((s) => s.id === 'youtube_publishing');
-              if (st) {
-                st.progressPercent = 100;
-                st.activityMessage = `YouTube upload ${result.status}`;
-                st.outputPreview = {
-                  kind: 'url',
-                  summary: result.postUrl ?? `YouTube video ${result.postId}`,
-                  url: result.postUrl,
-                };
-              }
+            const st = latest.stages.find((s) => s.id === 'youtube_publishing');
+            if (st && result.status !== 'failed') {
+              st.progressPercent = 100;
+              st.lastActivityAt = new Date().toISOString();
+              st.activityMessage = `YouTube upload ${result.status}`;
+              st.outputPreview = {
+                kind: 'url',
+                summary: result.postUrl ?? `YouTube video ${result.postId}`,
+                url: result.postUrl,
+              };
             }
           },
           'stage_update',
@@ -1766,10 +2331,19 @@ export const defaultPipelineEngine = new PipelineEngine();
 
 export function resolveRunVideoPath(run: ProductionRun): string | null {
   if (!run.assets.localVideoPath) return null;
-  const resolved = path.resolve(run.assets.localVideoPath);
   const allowedBase = path.resolve(ARTIFACTS_DIR);
-  if (resolved.startsWith(allowedBase + path.sep) && fs.existsSync(resolved)) {
-    return resolved;
+  const candidates = [
+    path.resolve(run.assets.localVideoPath),
+    path.resolve(allowedBase, path.basename(run.assets.localVideoPath)),
+  ];
+  for (const candidate of candidates) {
+    if (
+      candidate.startsWith(allowedBase + path.sep) &&
+      fs.existsSync(candidate) &&
+      fs.statSync(candidate).isFile()
+    ) {
+      return candidate;
+    }
   }
   return null;
 }

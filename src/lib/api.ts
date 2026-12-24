@@ -381,18 +381,62 @@ export const api = {
     requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',
     }),
+  approveProductionRun: (id: string, note?: string) =>
+    requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+  cancelPublishing: (id: string, reason?: string) =>
+    requestJson<{ run: ProductionRun }>(
+      `/api/pipeline/runs/${encodeURIComponent(id)}/cancel-publishing`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      },
+    ),
+  requestProductionChanges: (id: string, note?: string) =>
+    requestJson<{ run: ProductionRun }>(
+      `/api/pipeline/runs/${encodeURIComponent(id)}/request-changes`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ note }),
+      },
+    ),
+  retryPublishPlatform: (id: string, platform: 'facebook' | 'youtube') =>
+    requestJson<{ run: ProductionRun }>(
+      `/api/pipeline/runs/${encodeURIComponent(id)}/publish/${encodeURIComponent(platform)}/retry`,
+      {
+        method: 'POST',
+      },
+    ),
   getProductionVideoUrl: (id: string) => `/api/pipeline/runs/${encodeURIComponent(id)}/video`,
   subscribeToProductionRun: (
     id: string,
     handlers: {
       onRun: (run: ProductionRun) => void;
       onError?: () => void;
+      onConnectionState?: (state: 'connecting' | 'live' | 'reconnecting') => void;
     },
   ): (() => void) => {
+    let closed = false;
+    let hadError = false;
+    handlers.onConnectionState?.('connecting');
+
     const source = new EventSource(`/api/pipeline/runs/${encodeURIComponent(id)}/events`, {
       withCredentials: true,
     });
     const handleEvent = (evt: MessageEvent) => {
+      if (closed) return;
+      if (hadError) {
+        hadError = false;
+        void api
+          .getProductionRun(id)
+          .then((res) => {
+            if (!closed) handlers.onRun(res.run);
+          })
+          .catch(() => undefined);
+      }
+      handlers.onConnectionState?.('live');
       try {
         const parsed = JSON.parse(evt.data) as { run?: ProductionRun };
         if (parsed?.run) {
@@ -402,14 +446,31 @@ export const api = {
         // Ignore malformed frame.
       }
     };
+    source.onopen = () => {
+      if (closed) return;
+      if (hadError) {
+        hadError = false;
+        void api
+          .getProductionRun(id)
+          .then((res) => {
+            if (!closed) handlers.onRun(res.run);
+          })
+          .catch(() => undefined);
+      }
+      handlers.onConnectionState?.('live');
+    };
     source.addEventListener('snapshot', handleEvent as EventListener);
     source.addEventListener('stage_update', handleEvent as EventListener);
     source.addEventListener('run_update', handleEvent as EventListener);
     source.addEventListener('log', handleEvent as EventListener);
     source.onerror = () => {
+      if (closed) return;
+      hadError = true;
+      handlers.onConnectionState?.('reconnecting');
       handlers.onError?.();
     };
     return () => {
+      closed = true;
       source.close();
     };
   },
