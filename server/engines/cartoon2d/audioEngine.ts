@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { GoogleGenAI } from '@google/genai';
 import { extractWavRmsEnvelope } from './lipSync.ts';
-import type { CharacterDesign, DialogueLine, MusicCue, VoiceId } from './types.ts';
+import type { CharacterDesign, DialogueLine, EpisodeManifest, MusicCue, VoiceId } from './types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,32 +20,192 @@ const audioAi = new GoogleGenAI({
   },
 });
 
+export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+
 export interface SynthesizedLineResult {
   lineId: string;
   wavBuffer: Buffer;
   durationSeconds: number;
   rmsEnvelope: number[];
-  modelUsed: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+  modelUsed: TtsModelId;
 }
 
-function getWavDurationSeconds(wavBuffer: Buffer): number {
-  if (wavBuffer.length < 44) return 0;
+export interface CachedDialogueAudioResult extends SynthesizedLineResult {
+  cacheKey: string;
+  wavPath: string;
+  cacheHit: boolean;
+  voiceId: VoiceId;
+}
+
+export interface WavQualityMetrics {
+  durationSeconds: number;
+  peakAmplitude: number;
+  clippedSamples: number;
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  rmsAmplitude: number;
+}
+
+export interface PreparedDialogueClip {
+  lineId: string;
+  sceneId: string;
+  speakerId: string;
+  voiceId: VoiceId;
+  filePath: string;
+  startOffsetSeconds: number;
+  estimatedDurationSeconds: number;
+  actualDurationSeconds: number;
+  durationDriftSeconds: number;
+  cacheHit: boolean;
+  cacheKey: string;
+}
+
+export interface PreparedSfxCue {
+  tag: NonNullable<MusicCue['sfxTag']>;
+  filePath: string;
+  startOffsetSeconds: number;
+  volume: number;
+}
+
+export interface EpisodeAudioPlan {
+  ttsStatus: 'ready' | 'partial' | 'blocked_missing_credentials' | 'no_dialogue';
+  ttsModel: TtsModelId;
+  blockerReason: string | null;
+  dialogueLineCount: number;
+  synthesizedCount: number;
+  cacheHitCount: number;
+  failedLineCount: number;
+  preservedLipSyncCueCount: number;
+  sfxCueCount: number;
+  maxSyncDriftSeconds: number;
+  scenes: Array<{
+    sceneId: string;
+    durationSeconds: number;
+    musicMood: MusicCue['mood'];
+    dialogueClips: PreparedDialogueClip[];
+    sfxCues: PreparedSfxCue[];
+  }>;
+  errors: string[];
+}
+
+export function getWavDurationSeconds(wavBuffer: Buffer): number {
+  return inspectWavBuffer(wavBuffer).durationSeconds;
+}
+
+/**
+ * Pure-Node RIFF PCM WAV inspector returning duration, peak amplitude, RMS energy,
+ * and count of full-scale clipped samples (|sample| >= 32767).
+ */
+export function inspectWavBuffer(wavBuffer: Buffer): WavQualityMetrics {
+  if (wavBuffer.length < 44 || wavBuffer.subarray(0, 4).toString('ascii') !== 'RIFF') {
+    return {
+      durationSeconds: 0,
+      peakAmplitude: 0,
+      clippedSamples: 0,
+      sampleRate: 0,
+      channels: 0,
+      bitsPerSample: 0,
+      rmsAmplitude: 0,
+    };
+  }
+
   let offset = 12;
   let byteRate = 48000;
+  let sampleRate = 24000;
+  let channels = 1;
+  let bitsPerSample = 16;
+  let dataStart = -1;
   let dataSize = 0;
+
   while (offset + 8 <= wavBuffer.length) {
     const id = wavBuffer.subarray(offset, offset + 4).toString('ascii');
     const size = wavBuffer.readUInt32LE(offset + 4);
     const body = offset + 8;
     if (id === 'fmt ' && size >= 16 && body + 16 <= wavBuffer.length) {
+      channels = wavBuffer.readUInt16LE(body + 2);
+      sampleRate = wavBuffer.readUInt32LE(body + 4);
       byteRate = wavBuffer.readUInt32LE(body + 8);
+      bitsPerSample = wavBuffer.readUInt16LE(body + 14);
     } else if (id === 'data') {
+      dataStart = body;
       dataSize = Math.min(size, wavBuffer.length - body);
       break;
     }
     offset = body + size + (size % 2);
   }
-  return byteRate > 0 ? Number((dataSize / byteRate).toFixed(3)) : 0;
+
+  const durationSeconds = byteRate > 0 ? Number((dataSize / byteRate).toFixed(3)) : 0;
+  if (dataStart < 0 || dataSize <= 0 || bitsPerSample !== 16) {
+    return { durationSeconds, peakAmplitude: 0, clippedSamples: 0, sampleRate, channels, bitsPerSample, rmsAmplitude: 0 };
+  }
+
+  const sampleCount = Math.floor(dataSize / 2);
+  let peakInt = 0;
+  let clippedSamples = 0;
+  let sumSq = 0;
+
+  for (let i = 0; i < sampleCount; i += 1) {
+    const val = wavBuffer.readInt16LE(dataStart + i * 2);
+    const abs = Math.abs(val);
+    if (abs > peakInt) peakInt = abs;
+    if (abs >= 32767) clippedSamples += 1;
+    const norm = val / 32768;
+    sumSq += norm * norm;
+  }
+
+  return {
+    durationSeconds,
+    peakAmplitude: Number((peakInt / 32768).toFixed(4)),
+    clippedSamples,
+    sampleRate,
+    channels,
+    bitsPerSample,
+    rmsAmplitude: sampleCount > 0 ? Number(Math.sqrt(sumSq / sampleCount).toFixed(4)) : 0,
+  };
+}
+
+export function inspectWavFile(filePath: string): WavQualityMetrics {
+  if (!fs.existsSync(filePath)) {
+    return inspectWavBuffer(Buffer.alloc(0));
+  }
+  return inspectWavBuffer(fs.readFileSync(filePath));
+}
+
+export function isTtsConfigured(): boolean {
+  return Boolean((process.env.GEMINI_API_KEY ?? '').trim());
+}
+
+/**
+ * Deterministic SHA-256 cache key so identical dialogue text + voice + emotion + model
+ * is synthesized only once and reused across retries or scenes.
+ */
+export function computeTtsCacheKey(params: {
+  text: string;
+  voiceId: VoiceId;
+  style: string;
+  modelUsed: TtsModelId;
+}): string {
+  const payload = JSON.stringify({
+    v: 1,
+    model: params.modelUsed,
+    voice: params.voiceId,
+    style: params.style.trim(),
+    text: params.text.trim(),
+  });
+  return crypto.createHash('sha256').update(payload, 'utf-8').digest('hex').slice(0, 32);
+}
+
+function writeAtomic(targetPath: string, data: Buffer | string): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, data);
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function isRetryableTtsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(429|500|502|503|504|ETIMEDOUT|ECONNRESET|timeout)\b/i.test(msg);
 }
 
 /**
@@ -54,9 +215,9 @@ function getWavDurationSeconds(wavBuffer: Buffer): number {
 export async function synthesizeDialogueLine(
   line: DialogueLine,
   character?: CharacterDesign,
-  options: { expressive?: boolean } = {},
+  options: { expressive?: boolean; maxRetries?: number } = {},
 ): Promise<SynthesizedLineResult> {
-  if (!(process.env.GEMINI_API_KEY ?? '').trim()) {
+  if (!isTtsConfigured()) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
@@ -64,48 +225,156 @@ export async function synthesizeDialogueLine(
   const style = character?.voiceStyle
     ? `${character.voiceStyle}; emotion: ${line.emotion}`
     : `Clear animated narrator; emotion: ${line.emotion}`;
-  const modelUsed = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  const modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  const maxRetries = Math.min(3, Math.max(1, options.maxRetries ?? 3));
 
-  const interaction = await audioAi.interactions.create({
-    model: modelUsed,
-    input: [
-      {
-        type: 'text',
-        text: line.text,
-        annotations: [
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+    try {
+      const interaction = await audioAi.interactions.create({
+        model: modelUsed,
+        input: [
           {
-            type: 'speech_metadata',
-            style,
+            type: 'text',
+            text: line.text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style,
+              },
+            ],
           },
         ],
-      },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: 'en-US',
-          voice,
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice,
+            },
+          ],
         },
-      ],
-    },
-    store: false,
-  });
+        store: false,
+      });
 
-  const audio = interaction.output_audio;
-  if (!audio?.data) {
-    throw new Error(`TTS model (${modelUsed}) returned no audio data.`);
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        throw new Error(`TTS model (${modelUsed}) returned no audio data.`);
+      }
+      const wavBuffer = Buffer.from(audio.data, 'base64');
+      const durationSeconds = getWavDurationSeconds(wavBuffer);
+      const rmsEnvelope = extractWavRmsEnvelope(wavBuffer, 24);
+
+      return {
+        lineId: line.id,
+        wavBuffer,
+        durationSeconds: durationSeconds > 0 ? durationSeconds : line.estimatedDurationSeconds,
+        rmsEnvelope,
+        modelUsed,
+      };
+    } catch (err) {
+      lastError = err;
+      if (!isRetryableTtsError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      const delayMs = 800 * Math.pow(2, attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
   }
-  const wavBuffer = Buffer.from(audio.data, 'base64');
-  const durationSeconds = getWavDurationSeconds(wavBuffer);
-  const rmsEnvelope = extractWavRmsEnvelope(wavBuffer, 24);
+
+  throw lastError ?? new Error('TTS synthesis failed.');
+}
+
+/**
+ * Synthesizes a dialogue line with persistent disk caching keyed by voice, style,
+ * model, and text hash so identical clips are never billed/generated twice.
+ */
+export async function synthesizeDialogueLineWithCache(
+  line: DialogueLine,
+  character: CharacterDesign | undefined,
+  cacheDir: string,
+  options: {
+    expressive?: boolean;
+    synthesizer?: typeof synthesizeDialogueLine;
+  } = {},
+): Promise<CachedDialogueAudioResult> {
+  const voiceId: VoiceId = character?.voiceId ?? 'Kore';
+  const style = character?.voiceStyle
+    ? `${character.voiceStyle}; emotion: ${line.emotion}`
+    : `Clear animated narrator; emotion: ${line.emotion}`;
+  const modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  const cacheKey = computeTtsCacheKey({ text: line.text, voiceId, style, modelUsed });
+  const wavPath = path.join(cacheDir, 'tts', `${cacheKey}.wav`);
+  const metaPath = path.join(cacheDir, 'tts', `${cacheKey}.json`);
+
+  // Check explicit pre-rendered file path first.
+  if (line.audioFilePath && fs.existsSync(line.audioFilePath)) {
+    const wavBuffer = fs.readFileSync(line.audioFilePath);
+    const metrics = inspectWavBuffer(wavBuffer);
+    if (metrics.durationSeconds > 0) {
+      return {
+        lineId: line.id,
+        wavBuffer,
+        durationSeconds: metrics.durationSeconds,
+        rmsEnvelope: extractWavRmsEnvelope(wavBuffer, 24),
+        modelUsed,
+        cacheKey,
+        wavPath: line.audioFilePath,
+        cacheHit: true,
+        voiceId,
+      };
+    }
+  }
+
+  // Check deterministic content-addressed TTS cache.
+  if (fs.existsSync(wavPath)) {
+    const wavBuffer = fs.readFileSync(wavPath);
+    const metrics = inspectWavBuffer(wavBuffer);
+    if (metrics.durationSeconds > 0) {
+      let cachedRms: number[] | null = null;
+      if (fs.existsSync(metaPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as { rmsEnvelope?: number[] };
+          if (Array.isArray(parsed.rmsEnvelope)) cachedRms = parsed.rmsEnvelope;
+        } catch {
+          cachedRms = null;
+        }
+      }
+      return {
+        lineId: line.id,
+        wavBuffer,
+        durationSeconds: metrics.durationSeconds,
+        rmsEnvelope: cachedRms ?? extractWavRmsEnvelope(wavBuffer, 24),
+        modelUsed,
+        cacheKey,
+        wavPath,
+        cacheHit: true,
+        voiceId,
+      };
+    }
+  }
+
+  const synthFn = options.synthesizer ?? synthesizeDialogueLine;
+  const result = await synthFn(line, character, { expressive: options.expressive });
+  writeAtomic(wavPath, result.wavBuffer);
+  writeAtomic(
+    metaPath,
+    JSON.stringify({
+      cacheKey,
+      voiceId,
+      modelUsed: result.modelUsed,
+      durationSeconds: result.durationSeconds,
+      rmsEnvelope: result.rmsEnvelope,
+      createdAt: new Date().toISOString(),
+    }),
+  );
 
   return {
-    lineId: line.id,
-    wavBuffer,
-    durationSeconds: durationSeconds > 0 ? durationSeconds : line.estimatedDurationSeconds,
-    rmsEnvelope,
-    modelUsed,
+    ...result,
+    cacheKey,
+    wavPath,
+    cacheHit: false,
+    voiceId,
   };
 }
 
@@ -137,6 +406,7 @@ export async function generateProceduralMusicBed(
   mood: MusicCue['mood'],
   volume = 0.08,
 ): Promise<void> {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const safeDur = Math.max(0.5, durationSeconds);
   const [f1, f2, f3] = moodFrequencies(mood);
   const fadeOutStart = Math.max(0, safeDur - Math.min(1.0, safeDur * 0.2));
@@ -164,16 +434,21 @@ export async function generateProceduralMusicBed(
 
 /**
  * Generates a short procedural sound effect cue via FFmpeg (zero external cost).
+ * Supports all 7 MusicCue sfxTag values: whoosh, pop, ding, chime, footsteps, thunder, applause.
  */
 export async function generateProceduralSfx(
   outputPath: string,
   tag: NonNullable<MusicCue['sfxTag']>,
 ): Promise<void> {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   let expr = '0.4*sin(2*PI*880*t)*exp(-6*t)';
   let dur = 0.35;
+  let filter = 'highpass=f=60';
+
   if (tag === 'whoosh') {
     expr = '0.35*(2*random(0)-1)*sin(PI*t/0.4)';
     dur = 0.4;
+    filter = 'bandpass=f=650:width_type=h:w=900';
   } else if (tag === 'pop') {
     expr = '0.5*sin(2*PI*(320+900*t)*t)*exp(-14*t)';
     dur = 0.18;
@@ -183,9 +458,15 @@ export async function generateProceduralSfx(
   } else if (tag === 'footsteps') {
     expr = '0.45*sin(2*PI*110*t)*exp(-22*mod(t,0.35))';
     dur = 1.0;
+    filter = 'lowpass=f=450';
   } else if (tag === 'thunder') {
     expr = '0.4*(2*random(0)-1)*exp(-1.5*t)';
     dur = 1.6;
+    filter = 'lowpass=f=280';
+  } else if (tag === 'applause') {
+    expr = '0.38*(2*random(0)-1)*pow(sin(PI*t/1.8),0.6)*(0.4+0.6*abs(sin(2*PI*11*t)))';
+    dur = 1.8;
+    filter = 'bandpass=f=1800:width_type=h:w=1600';
   }
 
   await execFileAsync(
@@ -197,7 +478,7 @@ export async function generateProceduralSfx(
       '-i',
       `aevalsrc='${expr}':s=24000:d=${dur}`,
       '-af',
-      tag === 'thunder' ? 'lowpass=f=280' : 'highpass=f=60',
+      filter,
       '-c:a',
       'pcm_s16le',
       '-ac',
@@ -209,8 +490,149 @@ export async function generateProceduralSfx(
 }
 
 /**
- * Mixes a scene's music bed, timed dialogue WAVs, and optional SFX into one
- * loudness-normalized stereo WAV locked precisely to sceneDurationSeconds.
+ * Generates or reuses a cached procedural SFX WAV file so identical tags are built once per job.
+ */
+export async function getOrCreateCachedSfx(
+  cacheDir: string,
+  tag: NonNullable<MusicCue['sfxTag']>,
+): Promise<string> {
+  const sfxPath = path.join(cacheDir, 'sfx', `${tag}.wav`);
+  if (fs.existsSync(sfxPath) && inspectWavFile(sfxPath).durationSeconds > 0.05) {
+    return sfxPath;
+  }
+  await generateProceduralSfx(sfxPath, tag);
+  return sfxPath;
+}
+
+/**
+ * Prepares cached dialogue TTS WAVs and procedural SFX WAVs for every scene in a manifest.
+ * Preserves existing lipSyncCues intact and never exposes credentials or fabricates speech audio.
+ */
+export async function prepareEpisodeAudioAssets(
+  manifest: EpisodeManifest,
+  options: {
+    cacheDir: string;
+    expressive?: boolean;
+    requireTts?: boolean;
+    synthesizer?: typeof synthesizeDialogueLine;
+  },
+): Promise<EpisodeAudioPlan> {
+  const charById = new Map(manifest.characters.map((c) => [c.id, c]));
+  const totalDialogueLines = manifest.scenes.reduce((sum, s) => sum + (s.dialogue?.length ?? 0), 0);
+  const preservedLipSyncCueCount = manifest.scenes.reduce((sum, s) => sum + (s.lipSyncCues?.length ?? 0), 0);
+  const ttsModel: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  const hasKeyOrMock = Boolean(options.synthesizer) || isTtsConfigured();
+
+  let synthesizedCount = 0;
+  let cacheHitCount = 0;
+  let failedLineCount = 0;
+  let sfxCueCount = 0;
+  let maxSyncDriftSeconds = 0;
+  let blockedMissingCreds = false;
+  const errors: string[] = [];
+  const planScenes: EpisodeAudioPlan['scenes'] = [];
+
+  for (const scene of manifest.scenes) {
+    const musicMood: MusicCue['mood'] = scene.musicCues?.[0]?.mood ?? 'calm';
+    const sfxCues: PreparedSfxCue[] = [];
+    for (const cue of scene.musicCues ?? []) {
+      if (!cue.sfxTag) continue;
+      const sfxPath = await getOrCreateCachedSfx(options.cacheDir, cue.sfxTag);
+      sfxCues.push({
+        tag: cue.sfxTag,
+        filePath: sfxPath,
+        startOffsetSeconds: Math.max(0, cue.startOffsetSeconds ?? 0),
+        volume: Math.min(0.45, Math.max(0.15, (cue.intensity ?? 0.4) * 0.65)),
+      });
+      sfxCueCount += 1;
+    }
+
+    const dialogueClips: PreparedDialogueClip[] = [];
+    for (const line of scene.dialogue ?? []) {
+      const character = charById.get(line.speakerId);
+      const hasLocalOverride = Boolean(line.audioFilePath && fs.existsSync(line.audioFilePath));
+      if (!hasKeyOrMock && !hasLocalOverride) {
+        blockedMissingCreds = true;
+        failedLineCount += 1;
+        continue;
+      }
+
+      try {
+        const res = await synthesizeDialogueLineWithCache(line, character, options.cacheDir, {
+          expressive: options.expressive,
+          synthesizer: options.synthesizer,
+        });
+        if (res.cacheHit) cacheHitCount += 1;
+        else synthesizedCount += 1;
+
+        const drift = Number(Math.abs(res.durationSeconds - line.estimatedDurationSeconds).toFixed(3));
+        if (drift > maxSyncDriftSeconds) maxSyncDriftSeconds = drift;
+
+        dialogueClips.push({
+          lineId: line.id,
+          sceneId: scene.id,
+          speakerId: line.speakerId,
+          voiceId: res.voiceId,
+          filePath: res.wavPath,
+          startOffsetSeconds: line.startOffsetSeconds,
+          estimatedDurationSeconds: line.estimatedDurationSeconds,
+          actualDurationSeconds: res.durationSeconds,
+          durationDriftSeconds: drift,
+          cacheHit: res.cacheHit,
+          cacheKey: res.cacheKey,
+        });
+      } catch (err) {
+        failedLineCount += 1;
+        const msg = err instanceof Error ? err.message : 'TTS generation failed.';
+        // Never leak keys in error summaries.
+        errors.push(`${scene.id}/${line.id}: ${msg.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')}`);
+        if (options.requireTts) {
+          throw new Error(`Required TTS synthesis failed at ${scene.id}/${line.id}: ${msg}`);
+        }
+      }
+    }
+
+    planScenes.push({
+      sceneId: scene.id,
+      durationSeconds: scene.durationSeconds,
+      musicMood,
+      dialogueClips,
+      sfxCues,
+    });
+  }
+
+  let ttsStatus: EpisodeAudioPlan['ttsStatus'] = 'ready';
+  let blockerReason: string | null = null;
+  if (totalDialogueLines === 0) {
+    ttsStatus = 'no_dialogue';
+  } else if (blockedMissingCreds && synthesizedCount === 0 && cacheHitCount === 0) {
+    ttsStatus = 'blocked_missing_credentials';
+    blockerReason = 'GEMINI_API_KEY is not configured. Procedural music and SFX are ready, but dialogue TTS WAV generation is blocked until credentials are provided.';
+    errors.push(blockerReason);
+  } else if (failedLineCount > 0) {
+    ttsStatus = 'partial';
+    blockerReason = `${failedLineCount} of ${totalDialogueLines} dialogue line(s) could not be synthesized.`;
+  }
+
+  return {
+    ttsStatus,
+    ttsModel,
+    blockerReason,
+    dialogueLineCount: totalDialogueLines,
+    synthesizedCount,
+    cacheHitCount,
+    failedLineCount,
+    preservedLipSyncCueCount,
+    sfxCueCount,
+    maxSyncDriftSeconds,
+    scenes: planScenes,
+    errors,
+  };
+}
+
+/**
+ * Mixes a scene's procedural music bed, timed dialogue WAVs, and optional SFX cues into one
+ * anti-clipped stereo WAV locked precisely to sceneDurationSeconds.
  */
 export async function mixSceneAudioTrack(params: {
   workDir: string;
@@ -218,11 +640,17 @@ export async function mixSceneAudioTrack(params: {
   sceneDurationSeconds: number;
   musicMood: MusicCue['mood'];
   sfxTag?: MusicCue['sfxTag'];
-  dialogueClips: Array<{ filePath: string; startOffsetSeconds: number }>;
-}): Promise<void> {
+  sfxCues?: Array<{ filePath?: string; tag?: NonNullable<MusicCue['sfxTag']>; startOffsetSeconds?: number; volume?: number }>;
+  dialogueClips: Array<{ filePath: string; startOffsetSeconds: number; volume?: number }>;
+  musicVolume?: number;
+}): Promise<WavQualityMetrics> {
   fs.mkdirSync(params.workDir, { recursive: true });
+  fs.mkdirSync(path.dirname(params.outputWavPath), { recursive: true });
+
+  const hasDialogue = params.dialogueClips.some((c) => fs.existsSync(c.filePath));
+  const bedVolume = params.musicVolume ?? (hasDialogue ? 0.065 : 0.09);
   const bedPath = path.join(params.workDir, 'music_bed.wav');
-  await generateProceduralMusicBed(bedPath, params.sceneDurationSeconds, params.musicMood, 0.08);
+  await generateProceduralMusicBed(bedPath, params.sceneDurationSeconds, params.musicMood, bedVolume);
 
   const inputs: string[] = ['-i', bedPath];
   const filters: string[] = ['[0:a]aformat=sample_rates=48000:channel_layouts=stereo[bed]'];
@@ -233,25 +661,41 @@ export async function mixSceneAudioTrack(params: {
     if (!fs.existsSync(clip.filePath)) continue;
     inputs.push('-i', clip.filePath);
     const delayMs = Math.max(0, Math.round(clip.startOffsetSeconds * 1000));
+    const vol = Math.min(1.5, Math.max(0.2, clip.volume ?? 1.0));
     const lbl = `[d${idx}]`;
-    filters.push(`[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${delayMs}|${delayMs},volume=1.15${lbl}`);
+    filters.push(`[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${delayMs}|${delayMs},volume=${vol.toFixed(3)}${lbl}`);
     mixLabels.push(lbl);
     idx += 1;
   }
 
-  if (params.sfxTag) {
-    const sfxPath = path.join(params.workDir, `sfx_${params.sfxTag}.wav`);
-    await generateProceduralSfx(sfxPath, params.sfxTag);
-    inputs.push('-i', sfxPath);
+  // Merge legacy single sfxTag + new multi-cue sfxCues array.
+  const combinedSfx: Array<{ filePath?: string; tag?: NonNullable<MusicCue['sfxTag']>; startOffsetSeconds?: number; volume?: number }> = [
+    ...(params.sfxCues ?? []),
+  ];
+  if (params.sfxTag && combinedSfx.length === 0) {
+    combinedSfx.push({ tag: params.sfxTag, startOffsetSeconds: 0, volume: 0.28 });
+  }
+
+  for (const sfx of combinedSfx) {
+    let sfxFile = sfx.filePath;
+    if (!sfxFile && sfx.tag) {
+      sfxFile = path.join(params.workDir, `sfx_${sfx.tag}.wav`);
+      await generateProceduralSfx(sfxFile, sfx.tag);
+    }
+    if (!sfxFile || !fs.existsSync(sfxFile)) continue;
+    inputs.push('-i', sfxFile);
+    const delayMs = Math.max(0, Math.round((sfx.startOffsetSeconds ?? 0) * 1000));
+    const vol = Math.min(0.6, Math.max(0.05, sfx.volume ?? 0.28));
     const lbl = `[sfx${idx}]`;
-    filters.push(`[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.35${lbl}`);
+    filters.push(`[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${delayMs}|${delayMs},volume=${vol.toFixed(3)}${lbl}`);
     mixLabels.push(lbl);
     idx += 1;
   }
 
   const durStr = params.sceneDurationSeconds.toFixed(3);
+  // Anti-clipping peak limiter (-1.0 dBFS ceiling, no auto-makeup boost) + exact duration trim/pad for locked A/V sync.
   filters.push(
-    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,atrim=0:${durStr},apad=whole_dur=${durStr}[outa]`,
+    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.89:attack=2:release=50:level=disabled,atrim=0:${durStr},apad=whole_dur=${durStr}[outa]`,
   );
 
   await execFileAsync(
@@ -273,4 +717,6 @@ export async function mixSceneAudioTrack(params: {
     ],
     { timeout: 60_000 },
   );
+
+  return inspectWavFile(params.outputWavPath);
 }

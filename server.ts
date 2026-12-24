@@ -408,6 +408,7 @@ const VALID_ROLES = new Set<UserRole>(['admin', 'operator', 'viewer']);
 
 export interface CreateAppOptions {
   cloudflareAdapterOverride?: CloudflareWorkerAdapter;
+  cloudinaryAdapterOverride?: CloudinaryStorageAdapter;
   repoOverride?: StateRepository;
   loginMaxAttempts?: number;
   loginWindowMs?: number;
@@ -418,6 +419,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const repo = options.repoOverride ?? getRepository();
   const requireAuth = createRequireAuth(repo);
   const activeCloudflareAdapter = options.cloudflareAdapterOverride ?? cloudflareAdapter;
+  const activeCloudinaryAdapter = options.cloudinaryAdapterOverride ?? new CloudinaryStorageAdapter();
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
 
   const safeAudit = async (
@@ -2267,6 +2269,33 @@ export function createApp(options: CreateAppOptions = {}) {
       note: 'Media binaries are stored in external object storage, never in PostgreSQL. User assets are never automatically deleted.',
     });
   });
+
+  app.post('/api/storage/cloudinary/smoke-test', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    // Strictly read configuration from server-side environment variables; ignore any request body fields.
+    const report = await activeCloudinaryAdapter.runSmokeTest();
+    await safeAudit(req, 'storage.cloudinary.smoke_test', {
+      targetType: 'storage_provider',
+      targetId: 'cloudinary',
+      metadata: {
+        ok: report.ok,
+        allEnvVarsConfigured: report.configuration.allEnvVarsConfigured,
+        uploadOk: report.upload.ok,
+        retrievalOk: report.retrieval.ok,
+        checksumMatched: report.retrieval.checksumMatched,
+        cleanupOk: report.cleanup.ok,
+        cleanupDeleted: report.cleanup.deleted,
+      },
+    });
+    if (!report.configuration.allEnvVarsConfigured) {
+      res.status(409).json(report);
+      return;
+    }
+    if (!report.ok) {
+      res.status(502).json(report);
+      return;
+    }
+    res.status(200).json(report);
+  }));
 
   app.get('/api/capacity/estimate', requireAuth, (req: Request, res: Response) => {
     const report = calculateMonthlyCapacity({

@@ -8,10 +8,88 @@ import type {
   StorageUploadResult,
 } from './types.ts';
 
+export const SMOKE_TEST_FOLDER_PREFIX = 'frameforge/smoke-test/';
+
 function cloudinaryResourceType(contentType: string): 'video' | 'raw' | 'image' {
   if (contentType.startsWith('video/') || contentType.startsWith('audio/')) return 'video';
   if (contentType.startsWith('image/')) return 'image';
   return 'raw';
+}
+
+function stripUrlQueryAndCredentials(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function redactSecretStrings(message: string, secrets: string[]): string {
+  let out = message;
+  for (const s of secrets) {
+    if (s && s.length >= 4) {
+      out = out.split(s).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+export interface CloudinaryDeleteResult {
+  ok: boolean;
+  deleted: boolean;
+  publicId: string;
+  result: string | null;
+  attempts: number;
+  message: string;
+}
+
+export interface CloudinarySmokeTestResult {
+  ok: boolean;
+  checkedAt: string;
+  configuration: {
+    mediaStorageProviderPresent: boolean;
+    mediaStorageProviderIsCloudinary: boolean;
+    cloudinaryCloudNamePresent: boolean;
+    cloudinaryApiKeyPresent: boolean;
+    cloudinaryApiSecretPresent: boolean;
+    allEnvVarsConfigured: boolean;
+    nonCloudinaryStorageDisabled: boolean;
+  };
+  upload: {
+    attempted: boolean;
+    ok: boolean;
+    folder: string;
+    publicId: string | null;
+    assetId: string | null;
+    secureUrl: string | null;
+    sizeBytes: number;
+    originalSha256: string | null;
+    attempts: number;
+    message: string;
+  };
+  retrieval: {
+    attempted: boolean;
+    ok: boolean;
+    sizeBytes: number;
+    downloadedSha256: string | null;
+    checksumMatched: boolean;
+    message: string;
+  };
+  cleanup: {
+    attempted: boolean;
+    ok: boolean;
+    deleted: boolean;
+    publicId: string | null;
+    attempts: number;
+    message: string;
+  };
 }
 
 export class CloudinaryStorageAdapter implements MediaStorageAdapter {
@@ -25,6 +103,7 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
 
   private readEnv() {
     return {
+      mediaStorageProvider: (process.env.MEDIA_STORAGE_PROVIDER ?? '').trim(),
       cloudName: (process.env.CLOUDINARY_CLOUD_NAME ?? '').trim(),
       apiKey: (process.env.CLOUDINARY_API_KEY ?? '').trim(),
       apiSecret: (process.env.CLOUDINARY_API_SECRET ?? '').trim(),
@@ -56,6 +135,7 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
         ok: false,
         provider: 'cloudinary',
         key: safeKey,
+        assetId: null,
         sizeBytes: input.data.length,
         checksumSha256: checksum,
         etag: null,
@@ -68,7 +148,7 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
 
     const env = this.readEnv();
     const resourceType = cloudinaryResourceType(input.contentType);
-    const publicId = safeKey.replace(/\.[a-zA-Z0-9]+$/, '');
+    const publicId = resourceType === 'raw' ? safeKey : safeKey.replace(/\.[a-zA-Z0-9]+$/, '');
     const timestamp = Math.floor(Date.now() / 1000).toString();
     const signPayload = `overwrite=false&public_id=${publicId}&timestamp=${timestamp}${env.apiSecret}`;
     const signature = crypto.createHash('sha1').update(signPayload, 'utf-8').digest('hex');
@@ -90,6 +170,8 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
           signal: AbortSignal.timeout(60_000),
         });
         const body = (await res.json().catch(() => ({}))) as {
+          asset_id?: string;
+          public_id?: string;
           secure_url?: string;
           etag?: string;
           bytes?: number;
@@ -100,30 +182,38 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
       { maxAttempts: 3, shouldRetry: (r) => !r.ok && r.status >= 500 },
     );
 
-    if (!result.ok || !result.body.secure_url) {
+    const sanitizedSecureUrl = stripUrlQueryAndCredentials(result.body.secure_url);
+    if (!result.ok || !sanitizedSecureUrl) {
+      const safeErrMsg = redactSecretStrings(
+        result.body.error?.message ?? 'missing secure_url',
+        [env.apiSecret, env.apiKey],
+      );
       return {
         ok: false,
         provider: 'cloudinary',
         key: safeKey,
+        assetId: null,
         sizeBytes: input.data.length,
         checksumSha256: checksum,
         etag: null,
         publicUrl: null,
         verified: false,
         attempts,
-        message: `Cloudinary upload failed (HTTP ${result.status}): ${result.body.error?.message ?? 'missing secure_url'}.`,
+        message: `Cloudinary upload failed (HTTP ${result.status}): ${safeErrMsg}.`,
       };
     }
 
+    const returnedPublicId = result.body.public_id ? sanitizeStorageKey(result.body.public_id) : publicId;
     const sizeOk = result.body.bytes === undefined || result.body.bytes === input.data.length;
     return {
       ok: sizeOk,
       provider: 'cloudinary',
-      key: publicId,
+      key: returnedPublicId,
+      assetId: result.body.asset_id ?? null,
       sizeBytes: result.body.bytes ?? input.data.length,
       checksumSha256: checksum,
       etag: result.body.etag ?? null,
-      publicUrl: result.body.secure_url,
+      publicUrl: sanitizedSecureUrl,
       verified: sizeOk,
       attempts,
       message: sizeOk
@@ -149,9 +239,47 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
       };
     }
     const env = this.readEnv();
-    const url = /^https:\/\//i.test(key)
-      ? key
-      : `https://res.cloudinary.com/${encodeURIComponent(env.cloudName)}/video/upload/${safeKey}`;
+
+    let url: string;
+    if (/^https?:\/\//i.test(key)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(key);
+      } catch {
+        return {
+          ok: false,
+          provider: 'cloudinary',
+          key: safeKey,
+          data: null,
+          sizeBytes: 0,
+          checksumSha256: null,
+          checksumMatched: null,
+          contentType: null,
+          message: 'Invalid Cloudinary download URL.',
+        };
+      }
+      if (
+        parsed.protocol !== 'https:'
+        || parsed.hostname !== 'res.cloudinary.com'
+        || !parsed.pathname.startsWith(`/${encodeURIComponent(env.cloudName)}/`)
+      ) {
+        return {
+          ok: false,
+          provider: 'cloudinary',
+          key: safeKey,
+          data: null,
+          sizeBytes: 0,
+          checksumSha256: null,
+          checksumMatched: null,
+          contentType: null,
+          message: 'Blocked unexpected Cloudinary download host or cloud prefix.',
+        };
+      }
+      url = parsed.toString();
+    } else {
+      url = `https://res.cloudinary.com/${encodeURIComponent(env.cloudName)}/video/upload/${safeKey}`;
+    }
+
     const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(60_000) });
     if (!res.ok) {
       return {
@@ -194,6 +322,317 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
       sizeBytes: dl.sizeBytes,
       checksumMatched: dl.checksumMatched,
       message: dl.ok && sizeOk ? 'Cloudinary asset verified.' : dl.message,
+    };
+  }
+
+  /**
+   * Narrowly scoped cleanup helper that ONLY deletes temporary assets inside
+   * `frameforge/smoke-test/`. Refuses to delete any production or user media path.
+   */
+  public async deleteSmokeTestAsset(params: {
+    publicId: string;
+    resourceType?: 'raw' | 'image' | 'video';
+  }): Promise<CloudinaryDeleteResult> {
+    if (params.publicId.includes('..') || params.publicId.includes('\\')) {
+      return {
+        ok: false,
+        deleted: false,
+        publicId: '',
+        result: null,
+        attempts: 0,
+        message: `Refusing deletion: temporary cleanup is restricted to "${SMOKE_TEST_FOLDER_PREFIX}".`,
+      };
+    }
+    const safePublicId = sanitizeStorageKey(params.publicId);
+    if (!safePublicId.startsWith(SMOKE_TEST_FOLDER_PREFIX) || safePublicId.length <= SMOKE_TEST_FOLDER_PREFIX.length) {
+      return {
+        ok: false,
+        deleted: false,
+        publicId: safePublicId,
+        result: null,
+        attempts: 0,
+        message: `Refusing deletion: temporary cleanup is restricted to "${SMOKE_TEST_FOLDER_PREFIX}".`,
+      };
+    }
+
+    const cfg = this.getConfiguration();
+    if (!cfg.configured) {
+      return {
+        ok: false,
+        deleted: false,
+        publicId: safePublicId,
+        result: null,
+        attempts: 0,
+        message: `Cloudinary not configured. Missing server env vars: ${cfg.missingEnvVars.join(', ')}.`,
+      };
+    }
+
+    const env = this.readEnv();
+    const resourceType = params.resourceType ?? 'raw';
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signPayload = `invalidate=true&public_id=${safePublicId}&timestamp=${timestamp}${env.apiSecret}`;
+    const signature = crypto.createHash('sha1').update(signPayload, 'utf-8').digest('hex');
+
+    const { result, attempts } = await withRetry(
+      async () => {
+        const form = new FormData();
+        form.append('public_id', safePublicId);
+        form.append('invalidate', 'true');
+        form.append('timestamp', timestamp);
+        form.append('api_key', env.apiKey);
+        form.append('signature', signature);
+
+        const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(env.cloudName)}/${resourceType}/destroy`;
+        const res = await this.fetchImpl(endpoint, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(30_000),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          result?: string;
+          error?: { message?: string };
+        };
+        return { ok: res.ok, status: res.status, body };
+      },
+      { maxAttempts: 2, shouldRetry: (r) => !r.ok && r.status >= 500 },
+    );
+
+    const deleted = result.ok && result.body.result === 'ok';
+    const safeErrMsg = result.body.error?.message
+      ? redactSecretStrings(result.body.error.message, [env.apiSecret, env.apiKey])
+      : null;
+    return {
+      ok: deleted,
+      deleted,
+      publicId: safePublicId,
+      result: result.body.result ?? null,
+      attempts,
+      message: deleted
+        ? 'Temporary smoke-test asset deleted from Cloudinary.'
+        : `Cloudinary cleanup failed (HTTP ${result.status}): ${safeErrMsg ?? result.body.result ?? 'unexpected destroy result'}.`,
+    };
+  }
+
+  /**
+   * Executes a self-contained upload -> download -> SHA-256 verification -> cleanup cycle
+   * in the isolated `frameforge/smoke-test/` folder using server-side env vars only.
+   */
+  public async runSmokeTest(): Promise<CloudinarySmokeTestResult> {
+    const checkedAt = new Date().toISOString();
+    const env = this.readEnv();
+
+    const configuration = {
+      mediaStorageProviderPresent: Boolean(env.mediaStorageProvider),
+      mediaStorageProviderIsCloudinary: env.mediaStorageProvider.toLowerCase() === 'cloudinary',
+      cloudinaryCloudNamePresent: Boolean(env.cloudName),
+      cloudinaryApiKeyPresent: Boolean(env.apiKey),
+      cloudinaryApiSecretPresent: Boolean(env.apiSecret),
+      allEnvVarsConfigured:
+        env.mediaStorageProvider.toLowerCase() === 'cloudinary'
+        && Boolean(env.cloudName)
+        && Boolean(env.apiKey)
+        && Boolean(env.apiSecret),
+      nonCloudinaryStorageDisabled: true,
+    };
+
+    if (!configuration.allEnvVarsConfigured) {
+      return {
+        ok: false,
+        checkedAt,
+        configuration,
+        upload: {
+          attempted: false,
+          ok: false,
+          folder: SMOKE_TEST_FOLDER_PREFIX,
+          publicId: null,
+          assetId: null,
+          secureUrl: null,
+          sizeBytes: 0,
+          originalSha256: null,
+          attempts: 0,
+          message: 'Cloudinary smoke test aborted: required server environment variables are missing or MEDIA_STORAGE_PROVIDER is not "cloudinary".',
+        },
+        retrieval: {
+          attempted: false,
+          ok: false,
+          sizeBytes: 0,
+          downloadedSha256: null,
+          checksumMatched: false,
+          message: 'Skipped because upload did not run.',
+        },
+        cleanup: {
+          attempted: false,
+          ok: false,
+          deleted: false,
+          publicId: null,
+          attempts: 0,
+          message: 'Skipped because upload did not run.',
+        },
+      };
+    }
+
+    const smokeId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+    const key = `${SMOKE_TEST_FOLDER_PREFIX}smoke-${smokeId}.txt`;
+    const payload = Buffer.from(`frameforge-cloudinary-smoke:${smokeId}:${checkedAt}`, 'utf-8');
+    const originalSha256 = computeSha256Hex(payload);
+
+    let uploadRes: StorageUploadResult;
+    try {
+      uploadRes = await this.upload({
+        key,
+        data: payload,
+        contentType: 'text/plain',
+        expectedSha256: originalSha256,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        checkedAt,
+        configuration,
+        upload: {
+          attempted: true,
+          ok: false,
+          folder: SMOKE_TEST_FOLDER_PREFIX,
+          publicId: null,
+          assetId: null,
+          secureUrl: null,
+          sizeBytes: payload.length,
+          originalSha256,
+          attempts: 1,
+          message: redactSecretStrings(
+            err instanceof Error ? err.message : 'Cloudinary upload request failed.',
+            [env.apiSecret, env.apiKey],
+          ),
+        },
+        retrieval: {
+          attempted: false,
+          ok: false,
+          sizeBytes: 0,
+          downloadedSha256: null,
+          checksumMatched: false,
+          message: 'Skipped because upload failed.',
+        },
+        cleanup: {
+          attempted: false,
+          ok: false,
+          deleted: false,
+          publicId: null,
+          attempts: 0,
+          message: 'Skipped because upload failed.',
+        },
+      };
+    }
+
+    const uploadSummary = {
+      attempted: true,
+      ok: uploadRes.ok && Boolean(uploadRes.publicUrl),
+      folder: SMOKE_TEST_FOLDER_PREFIX,
+      publicId: uploadRes.key || null,
+      assetId: uploadRes.assetId ?? null,
+      secureUrl: stripUrlQueryAndCredentials(uploadRes.publicUrl),
+      sizeBytes: uploadRes.sizeBytes,
+      originalSha256,
+      attempts: uploadRes.attempts,
+      message: uploadRes.message,
+    };
+
+    if (!uploadRes.ok || !uploadRes.publicUrl) {
+      return {
+        ok: false,
+        checkedAt,
+        configuration,
+        upload: uploadSummary,
+        retrieval: {
+          attempted: false,
+          ok: false,
+          sizeBytes: 0,
+          downloadedSha256: null,
+          checksumMatched: false,
+          message: 'Skipped because upload failed.',
+        },
+        cleanup: {
+          attempted: false,
+          ok: false,
+          deleted: false,
+          publicId: null,
+          attempts: 0,
+          message: 'Skipped because upload failed.',
+        },
+      };
+    }
+
+    let retrievalSummary: CloudinarySmokeTestResult['retrieval'];
+    try {
+      const dlRes = await this.download(uploadRes.publicUrl, originalSha256);
+      const checksumMatched = dlRes.checksumMatched === true && dlRes.checksumSha256 === originalSha256;
+      const retrievalOk = dlRes.ok && checksumMatched && dlRes.sizeBytes === payload.length;
+      retrievalSummary = {
+        attempted: true,
+        ok: retrievalOk,
+        sizeBytes: dlRes.sizeBytes,
+        downloadedSha256: dlRes.checksumSha256,
+        checksumMatched,
+        message: retrievalOk
+          ? 'Downloaded asset and verified SHA-256 checksum.'
+          : dlRes.message,
+      };
+    } catch (err) {
+      retrievalSummary = {
+        attempted: true,
+        ok: false,
+        sizeBytes: 0,
+        downloadedSha256: null,
+        checksumMatched: false,
+        message: redactSecretStrings(
+          err instanceof Error ? err.message : 'Cloudinary retrieval request failed.',
+          [env.apiSecret, env.apiKey],
+        ),
+      };
+    }
+
+    // Always attempt cleanup of the temporary smoke-test object even if retrieval/checksum failed.
+    let cleanupRes: CloudinaryDeleteResult;
+    try {
+      cleanupRes = await this.deleteSmokeTestAsset({
+        publicId: uploadRes.key,
+        resourceType: 'raw',
+      });
+    } catch (err) {
+      cleanupRes = {
+        ok: false,
+        deleted: false,
+        publicId: uploadRes.key,
+        result: null,
+        attempts: 1,
+        message: redactSecretStrings(
+          err instanceof Error ? err.message : 'Cloudinary cleanup request failed.',
+          [env.apiSecret, env.apiKey],
+        ),
+      };
+    }
+
+    const cleanupSummary = {
+      attempted: true,
+      ok: cleanupRes.ok,
+      deleted: cleanupRes.deleted,
+      publicId: cleanupRes.publicId,
+      attempts: cleanupRes.attempts,
+      message: cleanupRes.message,
+    };
+
+    const overallOk =
+      configuration.allEnvVarsConfigured
+      && uploadSummary.ok
+      && retrievalSummary.ok
+      && cleanupSummary.ok;
+
+    return {
+      ok: overallOk,
+      checkedAt,
+      configuration,
+      upload: uploadSummary,
+      retrieval: retrievalSummary,
+      cleanup: cleanupSummary,
     };
   }
 }

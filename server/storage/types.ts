@@ -11,6 +11,7 @@ export interface StorageUploadResult {
   ok: boolean;
   provider: StorageProviderId;
   key: string;
+  assetId?: string | null;
   sizeBytes: number;
   checksumSha256: string;
   etag: string | null;

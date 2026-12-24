@@ -11,6 +11,10 @@ on:
         description: "Optional HTTPS URL to an episode manifest JSON (omit to use default 2-scene verification manifest)"
         required: false
         default: ""
+      require_tts:
+        description: "If 'true', fail if dialogue exists and GEMINI_API_KEY secret is missing"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -150,7 +154,20 @@ jobs:
           JSON
           fi
 
-      - name: Render episode via Synfig CLI & FFmpeg
+      - name: Restore reusable TTS/SFX audio cache
+        uses: actions/cache@v4
+        with:
+          path: out/audio-cache
+          key: frameforge-audio-${{ hashFiles('manifests/**') }}-${{ inputs.job_id }}
+          restore-keys: |
+            frameforge-audio-${{ hashFiles('manifests/**') }}-
+            frameforge-audio-
+
+      - name: Render episode via Synfig CLI, Audio Engine & FFmpeg
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REQUIRE_TTS: ${{ inputs.require_tts }}
+          AUDIO_CACHE_DIR: out/audio-cache
         run: |
           chmod +x worker/render_episode.sh
           xvfb-run -a bash worker/render_episode.sh out/manifest.json out
@@ -164,5 +181,6 @@ jobs:
           path: |
             out/episode.mp4
             out/episode-report.json
+            out/audio-plan.json
             out/worker.log
           if-no-files-found: warn

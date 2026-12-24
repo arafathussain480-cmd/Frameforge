@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# FrameForge 2D Cartoon Episode Render Worker (Synfig CLI + FFmpeg)
+# FrameForge 2D Cartoon Episode Render Worker (Synfig CLI + FFmpeg + Audio Engine)
 # Usage: bash worker/render_episode.sh <manifest.json> [out_dir]
-# Renders each scene .sif via Synfig CLI, verifies motion hashes per scene,
-# mixes procedural music bed (+ optional pre-rendered dialogue WAVs), assembles
-# episode.mp4 with transitions, and writes episode-report.json.
+# Env vars:
+#   AUDIO_CACHE_DIR - Optional directory for reusable TTS/SFX WAV cache (default: <out_dir>/audio-cache)
+#   REQUIRE_TTS     - If "true", fail cleanly when dialogue exists and GEMINI_API_KEY is missing.
+# Renders each scene .sif via Synfig CLI (preserving embedded lipSyncCues), verifies motion hashes
+# per scene, prepares cached dialogue TTS WAVs + procedural SFX + music bed with anti-clipping
+# limiting, assembles episode.mp4 with transitions, and writes episode-report.json.
 
 MANIFEST_PATH="${1:-}"
 OUT_DIR="${2:-out}"
+AUDIO_CACHE_DIR="${AUDIO_CACHE_DIR:-$OUT_DIR/audio-cache}"
+REQUIRE_TTS="${REQUIRE_TTS:-false}"
 
 if [[ -z "$MANIFEST_PATH" || ! -f "$MANIFEST_PATH" ]]; then
   echo "ERROR: Episode manifest JSON not found: $MANIFEST_PATH" >&2
   exit 2
 fi
 
-mkdir -p "$OUT_DIR/scenes"
+mkdir -p "$OUT_DIR/scenes" "$AUDIO_CACHE_DIR"
 LOG_FILE="$OUT_DIR/worker.log"
 REPORT_FILE="$OUT_DIR/episode-report.json"
 FINAL_MP4="$OUT_DIR/episode.mp4"
@@ -41,7 +46,9 @@ import path from 'node:path';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
 const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
 const outDir = process.argv[2];
+let totalLipSync = 0;
 for (const scene of manifest.scenes) {
+  totalLipSync += Array.isArray(scene.lipSyncCues) ? scene.lipSyncCues.length : 0;
   const xml = compileSceneToSynfigXml(scene, manifest.characters, {
     width: manifest.width || 1280,
     height: manifest.height || 720,
@@ -61,7 +68,7 @@ fs.writeFileSync(path.join(outDir, 'scene-list.json'), JSON.stringify(manifest.s
   height: manifest.height || 720,
   fps: manifest.fps || 24,
 }))), 'utf-8');
-console.log('Compiled ' + manifest.scenes.length + ' Synfig scene(s).');
+console.log('Compiled ' + manifest.scenes.length + ' Synfig scene(s) with ' + totalLipSync + ' preserved lipSyncCue(s).');
 " "$MANIFEST_PATH" "$OUT_DIR" >>"$LOG_FILE" 2>&1
 
 WIDTH="$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m.width||1280);" "$MANIFEST_PATH")"
@@ -77,7 +84,7 @@ for SCENE_ID in $SCENE_IDS; do
   DUR="$(node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(l.find(x=>x.id===process.argv[2]).durationSeconds);" "$OUT_DIR/scene-list.json" "$SCENE_ID")"
   END_FRAME="$(node -e "console.log(Math.max(12, Math.round(Number(process.argv[1])*Number(process.argv[2]))-1));" "$DUR" "$FPS")"
 
-  log "Rendering $SCENE_ID ($END_FRAME frames @ ${FPS}fps, ${WIDTH}x${HEIGHT})..."
+  log "Rendering $SCENE_ID ($END_FRAME end-frame @ ${FPS}fps, ${WIDTH}x${HEIGHT})..."
   synfig -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
     -o "$FRAMES_DIR/frame.png" "$SCENE_DIR/scene.sif" >>"$LOG_FILE" 2>&1
 
@@ -109,55 +116,117 @@ for SCENE_ID in $SCENE_IDS; do
   log "Scene $SCENE_ID encoded."
 done
 
-log "Assembling final episode MP4 with audio & transitions..."
+log "Preparing cached dialogue TTS + procedural SFX and assembling final episode MP4..."
 node --import tsx -e "
 import fs from 'node:fs';
 import path from 'node:path';
-import { mixSceneAudioTrack } from './server/engines/cartoon2d/audioEngine.ts';
+import { mixSceneAudioTrack, prepareEpisodeAudioAssets } from './server/engines/cartoon2d/audioEngine.ts';
 import { assembleEpisodeMp4, validateFinalEpisodeQuality } from './server/engines/cartoon2d/episodeAssembler.ts';
-const outDir = process.argv[1];
-const sceneList = JSON.parse(fs.readFileSync(path.join(outDir, 'scene-list.json'), 'utf-8'));
-const segments = [];
-for (const s of sceneList) {
-  const sceneDir = path.join(outDir, 'scenes', s.id);
-  const wavPath = path.join(sceneDir, 'audio.wav');
-  await mixSceneAudioTrack({
-    workDir: path.join(sceneDir, 'audio_work'),
-    outputWavPath: wavPath,
-    sceneDurationSeconds: s.durationSeconds,
-    musicMood: s.mood || 'calm',
-    dialogueClips: [],
+
+(async () => {
+  const manifestPath = process.argv[1];
+  const outDir = process.argv[2];
+  const cacheDir = process.argv[3];
+  const requireTts = process.argv[4] === 'true';
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+  const sceneList = JSON.parse(fs.readFileSync(path.join(outDir, 'scene-list.json'), 'utf-8'));
+
+  const audioPlan = await prepareEpisodeAudioAssets(manifest, {
+    cacheDir,
+    requireTts,
   });
-  segments.push({
-    videoPath: path.join(sceneDir, 'scene.mp4'),
-    audioPath: wavPath,
-    durationSeconds: s.durationSeconds,
-    transitionOut: s.transitionOut || 'fade',
-    transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
+  fs.writeFileSync(path.join(outDir, 'audio-plan.json'), JSON.stringify(audioPlan, null, 2));
+
+  if (requireTts && audioPlan.ttsStatus !== 'ready' && audioPlan.ttsStatus !== 'no_dialogue') {
+    console.error('Required TTS audio unavailable:', audioPlan.blockerReason || audioPlan.ttsStatus);
+    process.exit(1);
+  }
+
+  let maxPeakAmplitude = 0;
+  let totalClippedSamples = 0;
+  const segments = [];
+
+  for (const s of sceneList) {
+    const sceneDir = path.join(outDir, 'scenes', s.id);
+    const wavPath = path.join(sceneDir, 'audio.wav');
+    const planScene = audioPlan.scenes.find((p) => p.sceneId === s.id);
+
+    const mixMetrics = await mixSceneAudioTrack({
+      workDir: path.join(sceneDir, 'audio_work'),
+      outputWavPath: wavPath,
+      sceneDurationSeconds: s.durationSeconds,
+      musicMood: planScene?.musicMood || s.mood || 'calm',
+      sfxCues: planScene?.sfxCues || [],
+      dialogueClips: (planScene?.dialogueClips || []).map((c) => ({
+        filePath: c.filePath,
+        startOffsetSeconds: c.startOffsetSeconds,
+      })),
+    });
+
+    if (mixMetrics.peakAmplitude > maxPeakAmplitude) maxPeakAmplitude = mixMetrics.peakAmplitude;
+    totalClippedSamples += mixMetrics.clippedSamples;
+
+    segments.push({
+      videoPath: path.join(sceneDir, 'scene.mp4'),
+      audioPath: wavPath,
+      durationSeconds: s.durationSeconds,
+      transitionOut: s.transitionOut || 'fade',
+      transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
+    });
+  }
+
+  const finalPath = path.join(outDir, 'episode.mp4');
+  await assembleEpisodeMp4({
+    segments,
+    outputMp4Path: finalPath,
+    width: sceneList[0]?.width || 1280,
+    height: sceneList[0]?.height || 720,
+    fps: sceneList[0]?.fps || 24,
   });
-}
-const finalPath = path.join(outDir, 'episode.mp4');
-await assembleEpisodeMp4({
-  segments,
-  outputMp4Path: finalPath,
-  width: sceneList[0]?.width || 1280,
-  height: sceneList[0]?.height || 720,
-  fps: sceneList[0]?.fps || 24,
-});
-const qa = await validateFinalEpisodeQuality(finalPath, { requireAudio: true });
-fs.writeFileSync(path.join(outDir, 'episode-report.json'), JSON.stringify({
-  schemaVersion: 2,
-  generatedAt: new Date().toISOString(),
-  action: 'render-2d-episode',
-  status: qa.valid ? 'completed' : 'failed',
-  error: qa.errors.join('; ') || null,
-  qualityReport: qa,
-}, null, 2));
-if (!qa.valid) {
-  console.error('Episode QA failed:', qa.errors);
+
+  const qa = await validateFinalEpisodeQuality(finalPath, { requireAudio: true });
+  fs.writeFileSync(path.join(outDir, 'episode-report.json'), JSON.stringify({
+    schemaVersion: 3,
+    generatedAt: new Date().toISOString(),
+    action: 'render-2d-episode',
+    status: qa.valid ? 'completed' : 'failed',
+    error: qa.errors.join('; ') || null,
+    qualityReport: qa,
+    audioSummary: {
+      ttsStatus: audioPlan.ttsStatus,
+      ttsModel: audioPlan.ttsModel,
+      blockerReason: audioPlan.blockerReason,
+      dialogueLineCount: audioPlan.dialogueLineCount,
+      synthesizedCount: audioPlan.synthesizedCount,
+      cacheHitCount: audioPlan.cacheHitCount,
+      failedLineCount: audioPlan.failedLineCount,
+      preservedLipSyncCueCount: audioPlan.preservedLipSyncCueCount,
+      sfxCueCount: audioPlan.sfxCueCount,
+      maxSyncDriftSeconds: audioPlan.maxSyncDriftSeconds,
+      maxPeakAmplitude,
+      totalClippedSamples,
+    },
+  }, null, 2));
+
+  if (!qa.valid) {
+    console.error('Episode QA failed:', qa.errors);
+    process.exit(1);
+  }
+  console.log(
+    'Episode QA passed:',
+    qa.width + 'x' + qa.height,
+    qa.videoDurationSeconds + 's',
+    qa.sizeBytes + 'B',
+    'tts=' + audioPlan.ttsStatus,
+    'sfx=' + audioPlan.sfxCueCount,
+    'lipSync=' + audioPlan.preservedLipSyncCueCount,
+    'clipped=' + totalClippedSamples
+  );
+})().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
-}
-console.log('Episode QA passed:', qa.width + 'x' + qa.height, qa.videoDurationSeconds + 's', qa.sizeBytes + 'B');
-" "$OUT_DIR" >>"$LOG_FILE" 2>&1
+});
+" "$MANIFEST_PATH" "$OUT_DIR" "$AUDIO_CACHE_DIR" "$REQUIRE_TTS" >>"$LOG_FILE" 2>&1
 
 log "Episode render complete: $FINAL_MP4"
