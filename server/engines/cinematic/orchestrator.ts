@@ -8,15 +8,52 @@ import type {
   CinematicShotPlan,
 } from './types.ts';
 
+function normalizeGeminiKey(raw?: string): string {
+  let cleaned = (raw ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+function redactKey(message: string, apiKey: string): string {
+  let out = message;
+  if (apiKey && apiKey.length >= 8) {
+    out = out.split(apiKey).join('[REDACTED]');
+  }
+  return out.replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, '[REDACTED]');
+}
+
+let cachedAiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
 // Shared server-side Gemini client for free-tier-eligible cinematic shot planning (text only).
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+let ai = new GoogleGenAI({
+  apiKey: cachedAiKey || undefined,
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
     },
   },
 });
+
+function getAiClient(): GoogleGenAI {
+  const currentKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
+  if (currentKey !== cachedAiKey) {
+    cachedAiKey = currentKey;
+    ai = new GoogleGenAI({
+      apiKey: currentKey || undefined,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return ai;
+}
 
 const CINEMATIC_PLAN_SCHEMA = {
   type: 'object',
@@ -74,7 +111,8 @@ export async function planCinematicProject(input: {
   targetDurationSeconds?: number;
   settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
 }): Promise<CinematicProjectManifest> {
-  if (!(process.env.GEMINI_API_KEY ?? '').trim()) {
+  const apiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
+  if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
@@ -88,25 +126,31 @@ export async function planCinematicProject(input: {
   const maxShotSec = capability.maxClipDurationSeconds;
   const shotCount = Math.max(1, Math.min(20, Math.ceil(targetSec / Math.max(3, maxShotSec))));
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
-    system_instruction: [
-      'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
-      'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
-      `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
-    ].join(' '),
-    input: [
-      `Concept: ${input.prompt.trim().slice(0, 1200)}`,
-      `Aspect ratio: ${input.aspectRatio ?? '16:9'}`,
-      `Target duration: ${targetSec}s across ~${shotCount} shots.`,
-    ].join('\n'),
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: CINEMATIC_PLAN_SCHEMA,
-    },
-    store: false,
-  });
+  let interaction;
+  try {
+    interaction = await getAiClient().interactions.create({
+      model: 'gemini-helium',
+      system_instruction: [
+        'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
+        'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
+        `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
+      ].join(' '),
+      input: [
+        `Concept: ${input.prompt.trim().slice(0, 1200)}`,
+        `Aspect ratio: ${input.aspectRatio ?? '16:9'}`,
+        `Target duration: ${targetSec}s across ~${shotCount} shots.`,
+      ].join('\n'),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: CINEMATIC_PLAN_SCHEMA,
+      },
+      store: false,
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(redactKey(rawMsg, apiKey));
+  }
 
   const text = interaction.output_text?.trim();
   if (!text) throw new Error('Cinematic planner returned an empty response.');

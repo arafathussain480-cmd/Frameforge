@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import {
   Clapperboard,
+  Film,
   FlaskConical,
   HardDrive,
   History,
@@ -10,10 +11,12 @@ import {
   Menu,
   RefreshCw,
   Settings,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type { AuthUser } from '../lib/api';
 import type { NavSection } from '../types';
+import { FrameForgeLogo } from './FrameForgeLogo';
 
 export interface NavItem {
   id: NavSection;
@@ -23,6 +26,8 @@ export interface NavItem {
 }
 
 export const NAV_ITEMS: NavItem[] = [
+  { id: 'studio', label: 'Storyboard Studio', shortLabel: 'Studio', icon: Sparkles },
+  { id: 'productions', label: 'Productions', shortLabel: 'Runs', icon: Film },
   { id: 'overview', label: 'Overview', shortLabel: 'Overview', icon: LayoutDashboard },
   { id: 'modes', label: 'Production Modes', shortLabel: 'Modes', icon: Clapperboard },
   { id: 'test-lab', label: 'Engine Test Lab', shortLabel: 'Test Lab', icon: FlaskConical },
@@ -32,7 +37,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
 ];
 
-const MOBILE_PRIMARY_IDS: NavSection[] = ['overview', 'modes', 'test-lab', 'jobs'];
+const MOBILE_PRIMARY_IDS: NavSection[] = ['studio', 'productions', 'overview', 'jobs'];
 
 interface AppShellProps {
   activeSection: NavSection;
@@ -65,16 +70,16 @@ export function AppShell({
   };
 
   return (
-    <div className="min-h-screen bg-[#0B0D10] text-[#F1F5F9] flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#070A12] text-[#F1F5F9] flex flex-col lg:flex-row">
       {/* Desktop Persistent Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen bg-[#0F1318] border-r border-[#202630]">
-        <div className="h-14 px-5 flex items-center border-b border-[#202630]">
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen bg-[#0B0F1A] border-r border-[#1C2538]">
+        <div className="h-14 px-5 flex items-center border-b border-[#1C2538]">
           <button
             type="button"
-            onClick={() => handleSelect('overview')}
-            className="text-base font-semibold tracking-tight text-[#F1F5F9] whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => handleSelect('studio')}
+            className="text-base tracking-tight whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Frameforge
+            <FrameForgeLogo />
           </button>
         </div>
 
@@ -89,19 +94,19 @@ export function AppShell({
                 onClick={() => handleSelect(item.id)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                   active
-                    ? 'bg-[#1A212B] text-[#F8FAFC]'
-                    : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#141920]'
+                    ? 'bg-[#141E33] text-[#F8FAFC] border border-[#253658]'
+                    : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#101726] border border-transparent'
                 }`}
                 aria-current={active ? 'page' : undefined}
               >
-                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#3B82F6]' : ''}`} aria-hidden="true" />
                 <span className="truncate">{item.label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="px-5 py-4 border-t border-[#202630] text-xs text-[#64748B] space-y-2.5">
+        <div className="px-5 py-4 border-t border-[#1C2538] text-xs text-[#64748B] space-y-2.5">
           {currentUser && (
             <div className="min-w-0">
               <div className="text-[#CBD5E1] font-medium truncate" title={currentUser.email}>
@@ -117,7 +122,7 @@ export function AppShell({
             <button
               type="button"
               onClick={onSignOut}
-              className="w-full min-h-[36px] px-3 py-1.5 inline-flex items-center justify-center gap-2 text-xs font-medium text-[#CBD5E1] hover:text-white bg-[#141920] hover:bg-[#1C232D] border border-[#262E3A] rounded-lg transition-colors cursor-pointer"
+              className="w-full min-h-[36px] px-3 py-1.5 inline-flex items-center justify-center gap-2 text-xs font-medium text-[#CBD5E1] hover:text-white bg-[#101726] hover:bg-[#182236] border border-[#1E2A42] rounded-lg transition-colors cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Sign out</span>
@@ -129,10 +134,10 @@ export function AppShell({
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Compact Sticky Top Bar (48px mobile / 56px desktop) */}
-        <header className="sticky top-0 z-30 h-12 lg:h-14 bg-[#0B0D10]/95 backdrop-blur-md border-b border-[#202630] px-4 lg:px-8 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 h-12 lg:h-14 bg-[#070A12]/95 backdrop-blur-md border-b border-[#1C2538] px-4 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <span className="lg:hidden text-sm font-semibold tracking-tight text-[#F1F5F9] whitespace-nowrap shrink-0">
-              Frameforge
+            <span className="lg:hidden text-sm shrink-0">
+              <FrameForgeLogo compact />
             </span>
             <span className="lg:hidden text-[#334155]" aria-hidden="true">/</span>
             <h1 className="text-sm lg:text-base font-semibold text-[#F1F5F9] truncate">
@@ -144,7 +149,7 @@ export function AppShell({
             type="button"
             onClick={onRefresh}
             disabled={refreshing}
-            className="min-h-[36px] lg:min-h-[36px] px-3 py-1.5 inline-flex items-center gap-2 text-xs font-medium text-[#E2E8F0] bg-[#141920] hover:bg-[#1C232D] border border-[#262E3A] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+            className="min-h-[36px] lg:min-h-[36px] px-3 py-1.5 inline-flex items-center gap-2 text-xs font-medium text-[#E2E8F0] bg-[#101726] hover:bg-[#182236] border border-[#1E2A42] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
             <span>Refresh</span>
@@ -152,7 +157,7 @@ export function AppShell({
         </header>
 
         {/* Scrollable Content */}
-        <main className="flex-1 w-full max-w-[1200px] mx-auto px-4 lg:px-8 py-5 lg:py-8 pb-24 lg:pb-12">
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 lg:px-8 py-5 lg:py-8 pb-24 lg:pb-12">
           {children}
         </main>
       </div>

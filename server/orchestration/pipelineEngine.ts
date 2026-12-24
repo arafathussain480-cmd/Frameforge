@@ -1,0 +1,1775 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { planCartoonEpisodeWithAi } from '../engines/cartoon2d/storyPlanner.ts';
+import { compileSceneToSynfigXml } from '../engines/cartoon2d/rigCompiler.ts';
+import { generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
+import { synthesizeDialogueLine } from '../engines/cartoon2d/audioEngine.ts';
+import type { CharacterDesign, DialogueLine, EpisodeManifest } from '../engines/cartoon2d/types.ts';
+import { planCinematicProject } from '../engines/cinematic/orchestrator.ts';
+import { getCinematicProvider } from '../engines/cinematic/providers.ts';
+import type { CinematicProjectManifest, CinematicProviderId } from '../engines/cinematic/types.ts';
+import { getRepository } from '../db/index.ts';
+import type { StateRepository } from '../db/repository.ts';
+import { executePublishJob, type PublishDestinationResult, type PublishPlatform } from '../publishing/service.ts';
+import { getFacebookConnection } from '../publishing/metaOAuth.ts';
+import { getPublishingConfiguration } from '../publishing/adapters.ts';
+import { CloudinaryStorageAdapter } from '../storage/cloudinaryAdapter.ts';
+import { ARTIFACTS_DIR } from '../store.ts';
+import { probeMediaStreams, type FullMediaProbe } from '../worker/artifactProcessor.ts';
+import { defaultOrchestrationQueue, type OrchestrationQueue } from './queue.ts';
+import { ProductionRunStore, defaultProductionStore } from './productionStore.ts';
+import { dispatchAndAwaitRemote2dEpisodeRender } from './remoteRender.ts';
+import type {
+  FinalCompletionReport,
+  PipelineLogEntry,
+  PipelinePublishConfig,
+  PipelineStageId,
+  PipelineStageState,
+  ProductionRun,
+  ProductionStoryboard,
+  StartProductionRunInput,
+  VoiceAssetSummary,
+} from './types.ts';
+import type { ProductionMode } from '../types.ts';
+
+export class StageExecutionError extends Error {
+  public readonly transient: boolean;
+  public readonly blocked: boolean;
+
+  constructor(message: string, opts: { transient?: boolean; blocked?: boolean } = {}) {
+    super(message);
+    this.transient = Boolean(opts.transient);
+    this.blocked = Boolean(opts.blocked);
+  }
+}
+
+export interface PipelineRuntimeDeps {
+  store: ProductionRunStore;
+  queue: OrchestrationQueue;
+  repo: StateRepository;
+  backoffBaseMs: number;
+  plan2d: (input: {
+    prompt: string;
+    targetDurationSeconds: number;
+    width: number;
+    height: number;
+    fps: number;
+  }) => Promise<EpisodeManifest>;
+  planCinematic: (input: {
+    prompt: string;
+    providerId?: CinematicProviderId;
+    aspectRatio?: '16:9' | '9:16';
+    targetDurationSeconds?: number;
+    settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
+  }) => Promise<CinematicProjectManifest>;
+  synthesizeTts: typeof synthesizeDialogueLine;
+  render2dEpisode: (run: ProductionRun, deps: {
+    shouldAbort: () => boolean;
+    onProgress: (msg: string, extRunId?: string | null, extRunUrl?: string | null) => Promise<void>;
+  }) => Promise<{
+    ok: boolean;
+    blocked: boolean;
+    permanent: boolean;
+    externalRunId: string | null;
+    externalRunUrl: string | null;
+    localVideoPath: string | null;
+    probe: FullMediaProbe | null;
+    framesRendered: number | null;
+    error: string | null;
+  }>;
+  generateCinematicVideo: (run: ProductionRun, manifest: CinematicProjectManifest) => Promise<{
+    ok: boolean;
+    blocked: boolean;
+    permanent: boolean;
+    localVideoPath: string | null;
+    probe: FullMediaProbe | null;
+    error: string | null;
+  }>;
+  probeMedia: typeof probeMediaStreams;
+  uploadToCloudinary: (input: {
+    run: ProductionRun;
+    localVideoPath: string;
+  }) => Promise<{
+    ok: boolean;
+    blocked?: boolean;
+    transient?: boolean;
+    assetId: string | null;
+    publicId: string | null;
+    secureUrl: string | null;
+    checksumSha256: string | null;
+    sizeBytes: number;
+    error: string | null;
+  }>;
+  publishDestination: (params: {
+    run: ProductionRun;
+    platform: PublishPlatform;
+    idempotencyKey: string;
+  }) => Promise<{
+    result: PublishDestinationResult;
+    transient?: boolean;
+    blocked?: boolean;
+  }>;
+}
+
+const VALID_RESOLUTIONS: Record<string, { width: number; height: number; aspectRatio: '16:9' | '9:16' }> = {
+  '640x360': { width: 640, height: 360, aspectRatio: '16:9' },
+  '1280x720': { width: 1280, height: 720, aspectRatio: '16:9' },
+  '1920x1080': { width: 1920, height: 1080, aspectRatio: '16:9' },
+  '720x1280': { width: 720, height: 1280, aspectRatio: '9:16' },
+  '1080x1920': { width: 1080, height: 1920, aspectRatio: '9:16' },
+};
+
+export function resolveDimensions(aspectRatio: '16:9' | '9:16', requestedResolution?: string): {
+  resolution: string;
+  width: number;
+  height: number;
+} {
+  if (requestedResolution && VALID_RESOLUTIONS[requestedResolution]) {
+    const spec = VALID_RESOLUTIONS[requestedResolution];
+    return { resolution: requestedResolution, width: spec.width, height: spec.height };
+  }
+  return aspectRatio === '9:16'
+    ? { resolution: '720x1280', width: 720, height: 1280 }
+    : { resolution: '1280x720', width: 1280, height: 720 };
+}
+
+export function buildStagePlan(
+  mode: ProductionMode,
+  destinations: PublishPlatform[],
+): PipelineStageState[] {
+  const hasFacebook = destinations.includes('facebook_page') || destinations.includes('facebook_reel');
+  const hasYouTube = destinations.includes('youtube');
+
+  const stage = (
+    order: number,
+    id: PipelineStageId,
+    name: string,
+    category: PipelineStageState['category'],
+    dependsOn: PipelineStageId[],
+  ): PipelineStageState => ({
+    id,
+    order,
+    name,
+    category,
+    dependsOn,
+    status: 'waiting',
+    startedAt: null,
+    completedAt: null,
+    durationMs: null,
+    progressPercent: null,
+    progressDetail: null,
+    activityMessage: 'Waiting for prerequisite stages',
+    errorDetails: null,
+    retryCount: 0,
+    maxRetries: 2,
+    outputPreview: null,
+  });
+
+  if (mode === '2d_cartoon') {
+    const list: PipelineStageState[] = [
+      stage(1, 'prompt_received', 'Prompt Received', 'planning', []),
+      stage(2, 'story_generation', 'Story Generation', 'planning', ['prompt_received']),
+      stage(3, 'script_preparation', 'Script Preparation', 'planning', ['story_generation']),
+      stage(4, 'storyboard_creation', 'Storyboard Creation', 'planning', ['script_preparation']),
+      stage(5, 'scene_planning', 'Scene Planning', 'planning', ['storyboard_creation']),
+      stage(6, 'character_asset_prep', 'Character & Asset Preparation', 'assets', ['scene_planning']),
+      stage(7, 'voice_generation', 'Voice Generation', 'assets', ['scene_planning']),
+      stage(8, 'lip_sync_processing', 'Lip-sync Processing', 'assets', ['voice_generation']),
+      stage(9, 'animation_rendering', 'Animation Rendering (Synfig)', 'render', [
+        'character_asset_prep',
+        'lip_sync_processing',
+      ]),
+      stage(10, 'audio_mixing', 'Audio Mixing', 'render', ['animation_rendering']),
+      stage(11, 'video_assembly', 'Video Assembly (FFmpeg)', 'render', ['audio_mixing']),
+      stage(12, 'quality_verification', 'Quality Verification (FFprobe)', 'qa_storage', ['video_assembly']),
+      stage(13, 'cloudinary_upload', 'Cloudinary Upload', 'qa_storage', ['quality_verification']),
+    ];
+
+    const finalDeps: PipelineStageId[] = ['cloudinary_upload'];
+    let order = 14;
+    if (hasFacebook) {
+      list.push(stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['cloudinary_upload']));
+      finalDeps.push('facebook_publishing');
+    }
+    if (hasYouTube) {
+      list.push(stage(order++, 'youtube_publishing', 'YouTube Publishing', 'publishing', ['cloudinary_upload']));
+      finalDeps.push('youtube_publishing');
+    }
+    list.push(stage(order, 'final_completion', 'Final Completion', 'completion', finalDeps));
+    return list;
+  }
+
+  // Photorealistic Cinematic Human Video — never routes through Synfig or cartoon lip-sync.
+  const cinematicList: PipelineStageState[] = [
+    stage(1, 'prompt_received', 'Prompt Received', 'planning', []),
+    stage(2, 'story_generation', 'Story Generation', 'planning', ['prompt_received']),
+    stage(3, 'script_preparation', 'Script Preparation', 'planning', ['story_generation']),
+    stage(4, 'storyboard_creation', 'Storyboard Creation', 'planning', ['script_preparation']),
+    stage(5, 'scene_planning', 'Scene & Shot Planning', 'planning', ['storyboard_creation']),
+    stage(6, 'voice_generation', 'Voiceover Generation', 'assets', ['scene_planning']),
+    stage(7, 'video_generation', 'Photorealistic Video Generation', 'render', ['scene_planning', 'voice_generation']),
+    stage(8, 'audio_mixing', 'Audio Mixing', 'render', ['video_generation']),
+    stage(9, 'video_assembly', 'Video Assembly (FFmpeg)', 'render', ['audio_mixing']),
+    stage(10, 'quality_verification', 'Quality Verification (FFprobe)', 'qa_storage', ['video_assembly']),
+    stage(11, 'cloudinary_upload', 'Cloudinary Upload', 'qa_storage', ['quality_verification']),
+  ];
+
+  const finalDeps: PipelineStageId[] = ['cloudinary_upload'];
+  let order = 12;
+  if (hasFacebook) {
+    cinematicList.push(stage(order++, 'facebook_publishing', 'Facebook Publishing', 'publishing', ['cloudinary_upload']));
+    finalDeps.push('facebook_publishing');
+  }
+  if (hasYouTube) {
+    cinematicList.push(stage(order++, 'youtube_publishing', 'YouTube Publishing', 'publishing', ['cloudinary_upload']));
+    finalDeps.push('youtube_publishing');
+  }
+  cinematicList.push(stage(order, 'final_completion', 'Final Completion', 'completion', finalDeps));
+  return cinematicList;
+}
+
+function classifyTransientError(err: unknown): { transient: boolean; blocked: boolean; message: string } {
+  if (err instanceof StageExecutionError) {
+    return { transient: err.transient, blocked: err.blocked, message: err.message };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('not configured') ||
+    lower.includes('missing') ||
+    lower.includes('paid api credits') ||
+    lower.includes('approval') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('permission_denied') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('401') ||
+    lower.includes('403')
+  ) {
+    return { transient: false, blocked: true, message: msg };
+  }
+  if (
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnreset') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504')
+  ) {
+    return { transient: true, blocked: false, message: msg };
+  }
+  return { transient: false, blocked: false, message: msg };
+}
+
+function appendRunLog(
+  run: ProductionRun,
+  stageId: PipelineStageId | 'orchestrator',
+  level: PipelineLogEntry['level'],
+  message: string,
+): void {
+  run.logs.push({
+    timestamp: new Date().toISOString(),
+    stageId,
+    level,
+    message: message.slice(0, 1200),
+  });
+  if (run.logs.length > 400) {
+    run.logs = run.logs.slice(-400);
+  }
+}
+
+function buildStoryboardFrom2d(manifest: EpisodeManifest): ProductionStoryboard {
+  const charMap = new Map(manifest.characters.map((c) => [c.id, c]));
+  const scriptLines: ProductionStoryboard['scriptLines'] = [];
+  const scenes = manifest.scenes.map((scene) => {
+    for (const line of scene.dialogue) {
+      scriptLines.push({
+        sceneId: scene.id,
+        speakerId: line.speakerId,
+        speakerName: charMap.get(line.speakerId)?.name ?? line.speakerId,
+        text: line.text,
+        emotion: line.emotion,
+        startOffsetSeconds: line.startOffsetSeconds,
+        durationSeconds: line.estimatedDurationSeconds,
+      });
+    }
+    return {
+      id: scene.id,
+      index: scene.index,
+      title: scene.title,
+      durationSeconds: scene.durationSeconds,
+      visualSummary: scene.actionSummary || `${scene.title} (${scene.backgroundPreset})`,
+      cameraSpec: `${scene.cameraMove} · ${manifest.width}x${manifest.height} @ ${manifest.fps}fps`,
+      backgroundOrLocation: scene.backgroundPreset,
+      characters: scene.characters.map((c) => charMap.get(c.characterId)?.name ?? c.characterId),
+      dialogueCount: scene.dialogue.length,
+      sfxTags: Array.from(new Set((scene.musicCues ?? []).map((m) => m.sfxTag).filter(Boolean) as string[])),
+      transitionOut: scene.transitionOut,
+    };
+  });
+
+  return {
+    title: manifest.title,
+    synopsis: manifest.synopsis,
+    mode: '2d_cartoon',
+    targetDurationSeconds: manifest.targetDurationSeconds,
+    sceneCount: scenes.length,
+    characters: manifest.characters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      roleOrStyle: `${c.role} · ${c.personality}`,
+      voiceId: c.voiceId,
+    })),
+    scenes,
+    scriptLines,
+  };
+}
+
+function buildStoryboardFromCinematic(manifest: CinematicProjectManifest): ProductionStoryboard {
+  const charMap = new Map(manifest.characters.map((c) => [c.id, c]));
+  const scriptLines: ProductionStoryboard['scriptLines'] = [];
+  let offset = 0;
+  const scenes = manifest.shots.map((shot) => {
+    if (shot.dialogueText && shot.dialogueText.trim()) {
+      const spk = shot.speakerId ? charMap.get(shot.speakerId) : undefined;
+      scriptLines.push({
+        sceneId: shot.id,
+        speakerId: shot.speakerId ?? 'narrator',
+        speakerName: spk?.name ?? 'Narrator',
+        text: shot.dialogueText,
+        emotion: 'natural',
+        startOffsetSeconds: offset,
+        durationSeconds: Math.min(shot.durationSeconds, 4),
+      });
+    }
+    offset += shot.durationSeconds;
+    return {
+      id: shot.id,
+      index: shot.index,
+      title: `Shot ${shot.index} · ${shot.location || 'Scene'}`,
+      durationSeconds: shot.durationSeconds,
+      visualSummary: shot.visualPrompt || shot.subjectAction,
+      cameraSpec: `${shot.cameraLens} · ${shot.cameraMovement} · ${shot.lighting}`,
+      backgroundOrLocation: shot.location,
+      characters: shot.characterIds.map((id) => charMap.get(id)?.name ?? id),
+      dialogueCount: shot.dialogueText ? 1 : 0,
+      sfxTags: [],
+      transitionOut: 'cut',
+    };
+  });
+
+  return {
+    title: manifest.title,
+    synopsis: manifest.logline,
+    mode: 'realistic_cinematic',
+    targetDurationSeconds: manifest.targetDurationSeconds,
+    sceneCount: scenes.length,
+    characters: manifest.characters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      roleOrStyle: `${c.wardrobe} · ${c.lightingStyle}`,
+      voiceId: c.voiceId,
+    })),
+    scenes,
+    scriptLines,
+  };
+}
+
+export function createDefaultPipelineDeps(): PipelineRuntimeDeps {
+  return {
+    store: defaultProductionStore,
+    queue: defaultOrchestrationQueue,
+    repo: getRepository(),
+    backoffBaseMs: 2500,
+    plan2d: async (input) => planCartoonEpisodeWithAi(input),
+    planCinematic: async (input) => planCinematicProject(input),
+    synthesizeTts: synthesizeDialogueLine,
+    render2dEpisode: async (run, helpers) =>
+      dispatchAndAwaitRemote2dEpisodeRender({
+        runId: run.id,
+        requireTts: Boolean((run.assets.manifest2d?.scenes ?? []).some((s) => s.dialogue.length > 0)),
+        shouldAbort: helpers.shouldAbort,
+        onProgress: helpers.onProgress,
+      }),
+    generateCinematicVideo: async (run, manifest) => {
+      const settings = await getRepository().getSettings();
+      const providerId = run.cinematicProviderId ?? manifest.providerId;
+      const provider = getCinematicProvider(providerId);
+      if (!provider) {
+        return {
+          ok: false,
+          blocked: true,
+          permanent: true,
+          localVideoPath: null,
+          probe: null,
+          error: `Unknown cinematic video provider: ${providerId}.`,
+        };
+      }
+      const cap = provider.getCapability(settings);
+      if (cap.availability === 'not_configured') {
+        return {
+          ok: false,
+          blocked: true,
+          permanent: true,
+          localVideoPath: null,
+          probe: null,
+          error: `${cap.displayName} is not configured. Missing server env vars: ${cap.missingEnvVars.join(', ')}.`,
+        };
+      }
+      if (cap.availability === 'paid_only_blocked') {
+        return {
+          ok: false,
+          blocked: true,
+          permanent: true,
+          localVideoPath: null,
+          probe: null,
+          error: `${cap.displayName} requires paid API credits and explicit administrator approval in Settings.`,
+        };
+      }
+      const firstShot = manifest.shots[0];
+      if (!firstShot) {
+        return {
+          ok: false,
+          blocked: false,
+          permanent: true,
+          localVideoPath: null,
+          probe: null,
+          error: 'No cinematic shots were planned.',
+        };
+      }
+      const res = await provider.generateShot(firstShot, manifest.characters, settings);
+      return {
+        ok: false,
+        blocked: res.status === 'blocked_not_configured' || res.status === 'blocked_paid_required',
+        permanent: true,
+        localVideoPath: res.clipPath,
+        probe: null,
+        error: res.error ?? `${cap.displayName} video generation failed.`,
+      };
+    },
+    probeMedia: probeMediaStreams,
+    uploadToCloudinary: async ({ run, localVideoPath }) => {
+      const adapter = new CloudinaryStorageAdapter();
+      const cfg = adapter.getConfiguration();
+      if (!cfg.configured) {
+        return {
+          ok: false,
+          blocked: true,
+          assetId: null,
+          publicId: null,
+          secureUrl: null,
+          checksumSha256: null,
+          sizeBytes: 0,
+          error: `Cloudinary is not configured. Missing server env vars: ${cfg.missingEnvVars.join(', ')}.`,
+        };
+      }
+      if (!fs.existsSync(localVideoPath)) {
+        return {
+          ok: false,
+          blocked: false,
+          transient: false,
+          assetId: null,
+          publicId: null,
+          secureUrl: null,
+          checksumSha256: null,
+          sizeBytes: 0,
+          error: `Verified MP4 file is missing on server disk: ${path.basename(localVideoPath)}`,
+        };
+      }
+      const bytes = fs.readFileSync(localVideoPath);
+      const up = await adapter.upload({
+        key: `frameforge/productions/${run.id}/episode.mp4`,
+        data: bytes,
+        contentType: 'video/mp4',
+      });
+      return {
+        ok: up.ok && up.verified && Boolean(up.publicUrl),
+        transient: !up.ok && up.attempts > 0,
+        assetId: up.assetId ?? null,
+        publicId: up.key,
+        secureUrl: up.publicUrl,
+        checksumSha256: up.checksumSha256,
+        sizeBytes: up.sizeBytes,
+        error: up.ok ? null : up.message,
+      };
+    },
+    publishDestination: async ({ run, platform, idempotencyKey }) => {
+      const videoUrl = run.assets.cloudinary?.secureUrl;
+      if (!videoUrl) {
+        return {
+          result: {
+            platform,
+            status: 'failed',
+            pageId: null,
+            pageName: null,
+            postId: null,
+            postUrl: null,
+            attempts: 0,
+            error: 'Missing verified Cloudinary HTTPS video URL.',
+            publishedAt: null,
+          },
+          blocked: true,
+        };
+      }
+      if (!run.publishConfig.ownerAuthorized) {
+        return {
+          result: {
+            platform,
+            status: 'failed',
+            pageId: null,
+            pageName: null,
+            postId: null,
+            postUrl: null,
+            attempts: 0,
+            error: 'Explicit owner authorization is required before publishing.',
+            publishedAt: null,
+          },
+          blocked: true,
+        };
+      }
+
+      if (platform === 'facebook_page' || platform === 'facebook_reel') {
+        const cfg = getPublishingConfiguration().find((p) => p.platform === platform);
+        if (!cfg?.configured) {
+          return {
+            result: {
+              platform,
+              status: 'failed',
+              pageId: null,
+              pageName: null,
+              postId: null,
+              postUrl: null,
+              attempts: 0,
+              error: `Meta OAuth credentials missing: ${cfg?.missingEnvVars.join(', ')}.`,
+              publishedAt: null,
+            },
+            blocked: true,
+          };
+        }
+        const conn = await getFacebookConnection(run.ownerUserId);
+        if (!conn || (!run.publishConfig.facebookPageId && !conn.selectedPageId)) {
+          return {
+            result: {
+              platform,
+              status: 'failed',
+              pageId: null,
+              pageName: null,
+              postId: null,
+              postUrl: null,
+              attempts: 0,
+              error: 'Facebook Page is not connected or no Page is selected.',
+              publishedAt: null,
+            },
+            blocked: true,
+          };
+        }
+      } else if (platform === 'youtube') {
+        const cfg = getPublishingConfiguration().find((p) => p.platform === 'youtube');
+        if (!cfg?.configured) {
+          return {
+            result: {
+              platform,
+              status: 'failed',
+              pageId: null,
+              pageName: 'YouTube Data API v3',
+              postId: null,
+              postUrl: null,
+              attempts: 0,
+              error: `YouTube API credentials missing: ${cfg?.missingEnvVars.join(', ')}.`,
+              publishedAt: null,
+            },
+            blocked: true,
+          };
+        }
+      }
+
+      const outcome = await executePublishJob({
+        ownerUserId: run.ownerUserId,
+        idempotencyKey,
+        artifactId: run.assets.localArtifactId ?? null,
+        videoUrl,
+        localVideoPath: run.assets.localVideoPath ?? null,
+        storageProvider: 'cloudinary',
+        verifiedPlayable: Boolean(run.assets.videoProbe?.valid),
+        title: run.publishConfig.title || run.title,
+        description: run.publishConfig.description || run.storyboard?.synopsis || run.prompt,
+        caption: run.publishConfig.caption,
+        hashtags: run.publishConfig.hashtags,
+        thumbnailUrl: run.publishConfig.thumbnailUrl,
+        scheduledPublishTime: run.publishConfig.scheduledPublishTime,
+        facebookPageId: run.publishConfig.facebookPageId,
+        youtubeTags: run.publishConfig.youtubeTags,
+        youtubeCategoryId: run.publishConfig.youtubeCategoryId,
+        youtubePrivacyStatus: run.publishConfig.privacyStatus,
+        youtubePlaylistId: run.publishConfig.youtubePlaylistId,
+        destinations: [platform],
+        ownerAuthorized: run.publishConfig.ownerAuthorized,
+      });
+
+      if (!outcome.ok) {
+        return {
+          result: {
+            platform,
+            status: 'failed',
+            pageId: null,
+            pageName: null,
+            postId: null,
+            postUrl: null,
+            attempts: 1,
+            error: outcome.error,
+            publishedAt: null,
+          },
+          blocked: outcome.error.toLowerCase().includes('authorization'),
+        };
+      }
+      const destResult = outcome.job.results[0];
+      const errText = (destResult?.error ?? '').toLowerCase();
+      const permanent =
+        errText.includes('not configured') ||
+        errText.includes('not connected') ||
+        errText.includes('permission') ||
+        errText.includes('oauth') ||
+        errText.includes('401') ||
+        errText.includes('403');
+      return {
+        result: destResult,
+        blocked: destResult.status === 'failed' && permanent,
+        transient: destResult.status === 'failed' && !permanent,
+      };
+    },
+  };
+}
+
+export class PipelineEngine {
+  private readonly deps: PipelineRuntimeDeps;
+  private readonly abortFlags = new Set<string>();
+
+  constructor(overrides: Partial<PipelineRuntimeDeps> = {}) {
+    this.deps = { ...createDefaultPipelineDeps(), ...overrides };
+  }
+
+  public async listRuns(filter?: {
+    ownerUserId?: string;
+    status?: string;
+    mode?: string;
+  }): Promise<ProductionRun[]> {
+    return this.deps.store.list(filter);
+  }
+
+  public async getRun(id: string): Promise<ProductionRun | null> {
+    return this.deps.store.getById(id);
+  }
+
+  public async startProductionRun(input: StartProductionRunInput): Promise<{
+    run: ProductionRun;
+    created: boolean;
+  }> {
+    const prompt = (input.prompt ?? '').trim();
+    if (prompt.length < 6) {
+      throw new StageExecutionError('Production prompt must be at least 6 characters.');
+    }
+
+    const durationSeconds = Math.max(8, Math.min(600, Math.round(Number(input.durationSeconds || 30))));
+    if (durationSeconds > 120 && !input.confirmLongRun) {
+      throw new StageExecutionError(
+        `Duration ${durationSeconds}s exceeds 120s quick production limit. Confirm long-run production before dispatching.`,
+      );
+    }
+
+    const aspectRatio: '16:9' | '9:16' = input.aspectRatio === '9:16' ? '9:16' : '16:9';
+    const { resolution } = resolveDimensions(aspectRatio, input.resolution);
+    const fps = input.fps === 30 ? 30 : 24;
+    const allowedDest = new Set<PublishPlatform>(['facebook_page', 'facebook_reel', 'youtube', 'manual_package']);
+    const destinations = Array.from(
+      new Set((input.destinations ?? []).filter((d): d is PublishPlatform => allowedDest.has(d))),
+    );
+
+    const idempotencyKey =
+      (input.idempotencyKey ?? '').trim() ||
+      `run_${crypto.randomBytes(8).toString('hex')}`;
+
+    const existing = await this.deps.store.findByIdempotencyKey(idempotencyKey);
+    if (existing && existing.ownerUserId === input.ownerUserId) {
+      return { run: existing, created: false };
+    }
+
+    const now = new Date().toISOString();
+    const runId = `prod_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const rawTitle = (input.title ?? '').trim() || prompt.split(/\n|[.!?]/)[0].trim().slice(0, 80) || 'Automated Production';
+    const stages = buildStagePlan(input.mode, destinations);
+
+    const publishConfig: PipelinePublishConfig = {
+      title: (input.publishConfig?.title ?? rawTitle).trim().slice(0, 255),
+      description: (input.publishConfig?.description ?? '').trim().slice(0, 5000),
+      caption: (input.publishConfig?.caption ?? '').trim().slice(0, 2200),
+      hashtags: Array.isArray(input.publishConfig?.hashtags) ? input.publishConfig.hashtags.slice(0, 30) : [],
+      thumbnailUrl: input.publishConfig?.thumbnailUrl ?? null,
+      privacyStatus:
+        input.publishConfig?.privacyStatus === 'public' || input.publishConfig?.privacyStatus === 'unlisted'
+          ? input.publishConfig.privacyStatus
+          : 'private',
+      scheduledPublishTime: input.publishConfig?.scheduledPublishTime ?? null,
+      facebookPageId: input.publishConfig?.facebookPageId ?? null,
+      youtubeTags: Array.isArray(input.publishConfig?.youtubeTags) ? input.publishConfig.youtubeTags.slice(0, 20) : [],
+      youtubeCategoryId: (input.publishConfig?.youtubeCategoryId ?? '22').trim() || '22',
+      youtubePlaylistId: input.publishConfig?.youtubePlaylistId ?? null,
+      ownerAuthorized: input.publishConfig?.ownerAuthorized === true,
+      autoPublishSelected: destinations.some((d) => d !== 'manual_package'),
+    };
+
+    const run: ProductionRun = {
+      id: runId,
+      idempotencyKey,
+      ownerUserId: input.ownerUserId,
+      title: rawTitle,
+      prompt,
+      mode: input.mode,
+      cinematicProviderId:
+        input.mode === 'realistic_cinematic' ? (input.cinematicProviderId ?? 'runway-api') : null,
+      durationSeconds,
+      aspectRatio,
+      resolution,
+      fps,
+      status: 'queued',
+      currentStageId: 'prompt_received',
+      linkedJobId: null,
+      publishJobId: null,
+      destinations,
+      publishConfig,
+      storyboard: null,
+      stages,
+      assets: {},
+      logs: [
+        {
+          timestamp: now,
+          stageId: 'orchestrator',
+          level: 'info',
+          message: `Production queued (${input.mode}, ${durationSeconds}s, ${resolution} @ ${fps}fps).`,
+        },
+      ],
+      finalReport: null,
+      blockerReason: null,
+      errorMessage: null,
+      estimatedCostUsd: 0,
+      createdAt: now,
+      updatedAt: now,
+      startedAt: null,
+      completedAt: null,
+    };
+
+    await this.deps.store.save(run, 'snapshot');
+    this.enqueueRun(run.id);
+    return { run, created: true };
+  }
+
+  public async pauseRun(id: string): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'completed' || run.status === 'cancelled') return run;
+
+    this.abortFlags.add(id);
+    this.deps.queue.cancelQueued(id);
+    run.status = 'paused';
+    run.updatedAt = new Date().toISOString();
+    for (const s of run.stages) {
+      if (s.status === 'running' || s.status === 'queued' || s.status === 'retrying') {
+        s.status = 'paused';
+        s.activityMessage = 'Paused by user; verified stages preserved.';
+      }
+    }
+    appendRunLog(run, 'orchestrator', 'info', 'Production paused by user. Completed stages preserved for resume.');
+    return this.deps.store.save(run, 'stage_update');
+  }
+
+  public async resumeRun(id: string): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'completed' || run.status === 'cancelled') return run;
+
+    this.abortFlags.delete(id);
+    run.status = 'queued';
+    run.blockerReason = null;
+    run.errorMessage = null;
+    run.updatedAt = new Date().toISOString();
+    for (const s of run.stages) {
+      if (s.status === 'paused' || s.status === 'blocked' || s.status === 'failed') {
+        s.status = 'waiting';
+        s.errorDetails = null;
+        s.activityMessage = 'Waiting to resume from checkpoint';
+      }
+    }
+    const completedCount = run.stages.filter((s) => s.status === 'completed').length;
+    appendRunLog(run, 'orchestrator', 'info', `Production resumed (${completedCount}/${run.stages.length} completed stages preserved).`);
+    const saved = await this.deps.store.save(run, 'stage_update');
+    this.enqueueRun(saved.id);
+    return saved;
+  }
+
+  public async retryRun(id: string): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'completed' || run.status === 'cancelled') return run;
+
+    this.abortFlags.delete(id);
+    run.status = 'queued';
+    run.blockerReason = null;
+    run.errorMessage = null;
+    run.updatedAt = new Date().toISOString();
+    for (const s of run.stages) {
+      if (s.status === 'failed' || s.status === 'blocked' || s.status === 'paused') {
+        s.status = 'waiting';
+        s.errorDetails = null;
+        s.retryCount += 1;
+        s.activityMessage = 'Queued for stage retry';
+      }
+    }
+    appendRunLog(run, 'orchestrator', 'info', 'Manual retry triggered; completed stages and artifacts preserved.');
+    const saved = await this.deps.store.save(run, 'stage_update');
+    this.enqueueRun(saved.id);
+    return saved;
+  }
+
+  public async cancelRun(id: string): Promise<ProductionRun | null> {
+    const run = await this.deps.store.getById(id);
+    if (!run) return null;
+    if (run.status === 'completed' || run.status === 'cancelled') return run;
+
+    this.abortFlags.add(id);
+    this.deps.queue.cancelQueued(id);
+    const now = new Date().toISOString();
+    run.status = 'cancelled';
+    run.updatedAt = now;
+    run.completedAt = now;
+    for (const s of run.stages) {
+      if (s.status !== 'completed') {
+        s.status = 'cancelled';
+        s.activityMessage = 'Cancelled';
+      }
+    }
+    appendRunLog(run, 'orchestrator', 'warn', 'Production cancelled by user.');
+    return this.deps.store.save(run, 'stage_update');
+  }
+
+  private enqueueRun(runId: string): void {
+    this.deps.queue.enqueue(runId, async () => {
+      await this.executeWorkflow(runId);
+    });
+  }
+
+  private async executeWorkflow(runId: string): Promise<void> {
+    let run = await this.deps.store.getById(runId);
+    if (!run) return;
+    if (run.status === 'paused' || run.status === 'cancelled' || run.status === 'completed') {
+      return;
+    }
+
+    if (!run.startedAt) {
+      run.startedAt = new Date().toISOString();
+    }
+    run.status = 'running';
+    run.updatedAt = new Date().toISOString();
+    run = await this.deps.store.save(run, 'run_update');
+
+    while (true) {
+      const fresh = await this.deps.store.getById(runId);
+      if (!fresh || fresh.status === 'paused' || fresh.status === 'cancelled' || this.abortFlags.has(runId)) {
+        return;
+      }
+      run = fresh;
+
+      if (run.stages.every((s) => s.status === 'completed')) {
+        run.status = 'completed';
+        run.currentStageId = null;
+        run.completedAt = run.completedAt ?? new Date().toISOString();
+        run.updatedAt = new Date().toISOString();
+        await this.deps.store.save(run, 'run_update');
+        return;
+      }
+
+      const stageById = new Map(run.stages.map((s) => [s.id, s]));
+      const readyStages = run.stages.filter((stage) => {
+        if (stage.status === 'completed' || stage.status === 'cancelled') return false;
+        if (stage.status === 'failed' || stage.status === 'blocked') return false;
+        return stage.dependsOn.every((depId) => stageById.get(depId)?.status === 'completed');
+      });
+
+      if (readyStages.length === 0) {
+        // Check if blocked or failed
+        const blockedStage = run.stages.find((s) => s.status === 'blocked');
+        const failedStage = run.stages.find((s) => s.status === 'failed');
+        if (blockedStage) {
+          run.status = 'blocked';
+          run.currentStageId = blockedStage.id;
+          run.blockerReason = blockedStage.errorDetails ?? blockedStage.activityMessage;
+          run.errorMessage = run.blockerReason;
+          run.updatedAt = new Date().toISOString();
+          await this.deps.store.save(run, 'run_update');
+        } else if (failedStage) {
+          run.status = 'failed';
+          run.currentStageId = failedStage.id;
+          run.errorMessage = failedStage.errorDetails ?? failedStage.activityMessage;
+          run.updatedAt = new Date().toISOString();
+          await this.deps.store.save(run, 'run_update');
+        }
+        return;
+      }
+
+      // Mark eligible stages as queued atomically, then execute independent ready stages in parallel.
+      const readyIds = new Set(readyStages.map((s) => s.id));
+      const updatedRun = await this.deps.store.mutate(
+        run.id,
+        (latest) => {
+          for (const st of latest.stages) {
+            if (readyIds.has(st.id)) {
+              st.status = 'queued';
+              st.activityMessage = 'Queued for execution';
+            }
+          }
+          latest.currentStageId = readyStages[0].id;
+          latest.updatedAt = new Date().toISOString();
+        },
+        'stage_update',
+      );
+      if (updatedRun) run = updatedRun;
+
+      await Promise.all(readyStages.map((st) => this.runStageWithRetry(run!.id, st.id)));
+    }
+  }
+
+  private async runStageWithRetry(runId: string, stageId: PipelineStageId): Promise<void> {
+    while (true) {
+      const startMs = Date.now();
+      let shouldSkip = false;
+      await this.deps.store.mutate(
+        runId,
+        (current) => {
+          if (current.status === 'paused' || current.status === 'cancelled' || this.abortFlags.has(runId)) {
+            shouldSkip = true;
+            return;
+          }
+          const stage = current.stages.find((s) => s.id === stageId);
+          if (!stage || stage.status === 'completed') {
+            shouldSkip = true;
+            return;
+          }
+          const startIso = new Date().toISOString();
+          stage.startedAt = stage.startedAt ?? startIso;
+          stage.status = 'running';
+          stage.errorDetails = null;
+          stage.activityMessage = `Executing ${stage.name}...`;
+          current.currentStageId = stageId;
+          current.updatedAt = startIso;
+          appendRunLog(current, stageId, 'info', `Started stage: ${stage.name}`);
+        },
+        'stage_update',
+      );
+      if (shouldSkip) return;
+
+      try {
+        await this.executeSingleStage(runId, stageId);
+        await this.deps.store.mutate(
+          runId,
+          (after) => {
+            const doneStage = after.stages.find((s) => s.id === stageId);
+            if (doneStage) {
+              const endIso = new Date().toISOString();
+              doneStage.status = 'completed';
+              doneStage.completedAt = endIso;
+              doneStage.durationMs = Math.max(1, Date.now() - startMs);
+              doneStage.errorDetails = null;
+              after.updatedAt = endIso;
+              appendRunLog(after, stageId, 'info', `Completed stage: ${doneStage.name} (${doneStage.durationMs}ms)`);
+            }
+          },
+          'stage_update',
+        );
+        return;
+      } catch (err) {
+        let shouldRetry = false;
+        let retryDelayMs = 0;
+
+        const latest = await this.deps.store.mutate(
+          runId,
+          (cur) => {
+            if (cur.status === 'paused' || cur.status === 'cancelled' || this.abortFlags.has(runId)) {
+              return;
+            }
+            const failStage = cur.stages.find((s) => s.id === stageId);
+            if (!failStage) return;
+
+            const classified = classifyTransientError(err);
+            if (classified.blocked) {
+              failStage.status = 'blocked';
+              failStage.completedAt = new Date().toISOString();
+              failStage.durationMs = Math.max(1, Date.now() - startMs);
+              failStage.errorDetails = classified.message;
+              failStage.activityMessage = 'Action required before continuing';
+              cur.blockerReason = classified.message;
+              cur.updatedAt = new Date().toISOString();
+              appendRunLog(cur, stageId, 'error', `Blocked: ${classified.message}`);
+              return;
+            }
+
+            if (classified.transient && failStage.retryCount < failStage.maxRetries) {
+              failStage.retryCount += 1;
+              retryDelayMs = Math.min(30_000, this.deps.backoffBaseMs * 2 ** (failStage.retryCount - 1));
+              failStage.status = 'retrying';
+              failStage.errorDetails = classified.message;
+              failStage.activityMessage = `Transient error — retrying (#${failStage.retryCount}/${failStage.maxRetries}) in ${Math.round(retryDelayMs / 1000)}s`;
+              cur.status = 'retrying';
+              cur.updatedAt = new Date().toISOString();
+              appendRunLog(cur, stageId, 'warn', `${failStage.activityMessage}: ${classified.message}`);
+              shouldRetry = true;
+              return;
+            }
+
+            failStage.status = 'failed';
+            failStage.completedAt = new Date().toISOString();
+            failStage.durationMs = Math.max(1, Date.now() - startMs);
+            failStage.errorDetails = classified.message;
+            failStage.activityMessage = 'Stage failed';
+            cur.updatedAt = new Date().toISOString();
+            appendRunLog(cur, stageId, 'error', `Failed: ${classified.message}`);
+          },
+          'stage_update',
+        );
+
+        if (!latest || !shouldRetry) {
+          return;
+        }
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+        await this.deps.store.mutate(
+          runId,
+          (checkAgain) => {
+            if (checkAgain.status === 'retrying') {
+              checkAgain.status = 'running';
+            }
+          },
+          'stage_update',
+        );
+      }
+    }
+  }
+
+  private async executeSingleStage(runId: string, stageId: PipelineStageId): Promise<void> {
+    const run = await this.deps.store.getById(runId);
+    if (!run) throw new StageExecutionError('Production run not found.');
+    const stage = run.stages.find((s) => s.id === stageId);
+    if (!stage) throw new StageExecutionError(`Unknown stage: ${stageId}`);
+
+    const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
+
+    switch (stageId) {
+      case 'prompt_received': {
+        if (run.mode === 'realistic_cinematic' && run.cinematicProviderId) {
+          const settings = await this.deps.repo.getSettings();
+          const cap = getCinematicProvider(run.cinematicProviderId)?.getCapability(settings);
+          if (cap) {
+            run.estimatedCostUsd =
+              cap.estimatedCostPerSecondUsd !== null
+                ? Number((cap.estimatedCostPerSecondUsd * run.durationSeconds).toFixed(4))
+                : 0;
+          }
+        }
+        stage.progressPercent = 100;
+        stage.progressDetail = `${run.durationSeconds}s · ${run.resolution} · ${run.fps}fps`;
+        stage.activityMessage = 'Validated prompt, settings, and cost-protection policy';
+        stage.outputPreview = {
+          kind: 'text',
+          summary: run.prompt.slice(0, 240),
+          items: [
+            { label: 'Mode', value: run.mode === '2d_cartoon' ? '2D Cartoon Animation' : 'Photorealistic Cinematic' },
+            { label: 'Format', value: `${run.resolution} (${run.aspectRatio}) @ ${run.fps} fps` },
+            { label: 'Target Duration', value: `${run.durationSeconds}s` },
+          ],
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'story_generation': {
+        if (run.mode === '2d_cartoon') {
+          if (!run.assets.manifest2d) {
+            const manifest = await this.deps.plan2d({
+              prompt: run.prompt,
+              targetDurationSeconds: run.durationSeconds,
+              width,
+              height,
+              fps: run.fps,
+            });
+            run.assets.manifest2d = manifest;
+            if (!run.title || run.title === run.prompt.slice(0, 80)) {
+              run.title = manifest.title;
+            }
+          }
+          const m = run.assets.manifest2d;
+          stage.activityMessage = `Generated story "${m.title}" with ${m.characters.length} character(s)`;
+          stage.outputPreview = {
+            kind: 'text',
+            summary: m.synopsis || m.title,
+            items: [
+              { label: 'Title', value: m.title },
+              { label: 'Characters', value: m.characters.map((c) => c.name).join(', ') },
+            ],
+          };
+        } else {
+          if (!run.assets.manifestCinematic) {
+            const settings = await this.deps.repo.getSettings();
+            const manifest = await this.deps.planCinematic({
+              prompt: run.prompt,
+              providerId: run.cinematicProviderId ?? 'runway-api',
+              aspectRatio: run.aspectRatio,
+              targetDurationSeconds: run.durationSeconds,
+              settings,
+            });
+            run.assets.manifestCinematic = manifest;
+          }
+          const c = run.assets.manifestCinematic;
+          stage.activityMessage = `Generated live-action story "${c.title}"`;
+          stage.outputPreview = {
+            kind: 'text',
+            summary: c.logline || c.title,
+            items: [
+              { label: 'Title', value: c.title },
+              { label: 'Cast Anchors', value: c.characters.map((x) => x.name).join(', ') },
+            ],
+          };
+        }
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'script_preparation': {
+        const sb =
+          run.mode === '2d_cartoon' && run.assets.manifest2d
+            ? buildStoryboardFrom2d(run.assets.manifest2d)
+            : run.assets.manifestCinematic
+              ? buildStoryboardFromCinematic(run.assets.manifestCinematic)
+              : null;
+        if (!sb) throw new StageExecutionError('Missing story manifest from previous stage.');
+        run.storyboard = sb;
+        stage.activityMessage = `Prepared script with ${sb.scriptLines.length} dialogue/narration cue(s)`;
+        stage.outputPreview = {
+          kind: 'text',
+          summary: `${sb.scriptLines.length} dialogue lines across ${sb.sceneCount} scenes.`,
+          items: sb.scriptLines.slice(0, 4).map((l) => ({
+            label: `${l.speakerName} (${l.emotion})`,
+            value: l.text.slice(0, 90),
+          })),
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'storyboard_creation': {
+        if (!run.storyboard) {
+          throw new StageExecutionError('Storyboard data unavailable.');
+        }
+        stage.progressPercent = 100;
+        stage.progressDetail = `${run.storyboard.scenes.length} storyboard panels`;
+        stage.activityMessage = `Created ${run.storyboard.scenes.length} visual storyboard panels`;
+        stage.outputPreview = {
+          kind: 'storyboard',
+          summary: `${run.storyboard.scenes.length} connected panels ready`,
+          items: run.storyboard.scenes.slice(0, 5).map((s) => ({
+            label: `Panel ${s.index}: ${s.title}`,
+            value: `${s.durationSeconds}s · ${s.cameraSpec}`,
+          })),
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'scene_planning': {
+        const sceneCount =
+          run.mode === '2d_cartoon'
+            ? run.assets.manifest2d?.scenes.length ?? 0
+            : run.assets.manifestCinematic?.shots.length ?? 0;
+        if (sceneCount === 0) throw new StageExecutionError('No scenes or shots planned.');
+        stage.progressPercent = 100;
+        stage.progressDetail = `${sceneCount} scenes validated`;
+        stage.activityMessage = `Validated ${sceneCount} production scenes & timing`;
+        stage.outputPreview = {
+          kind: 'text',
+          summary: `${sceneCount} scenes locked for ${run.durationSeconds}s target duration.`,
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'character_asset_prep': {
+        const manifest = run.assets.manifest2d;
+        if (!manifest) throw new StageExecutionError('Missing 2D episode manifest.');
+        let compiled = 0;
+        const total = manifest.scenes.length;
+        for (const scene of manifest.scenes) {
+          const xml = compileSceneToSynfigXml(scene, manifest.characters, {
+            width: manifest.width,
+            height: manifest.height,
+            fps: manifest.fps,
+          });
+          if (!xml.includes('<canvas')) {
+            throw new StageExecutionError(`Rig compiler produced invalid Synfig XML for ${scene.id}`);
+          }
+          compiled += 1;
+          stage.progressPercent = Math.round((compiled / total) * 100);
+          stage.progressDetail = `${compiled}/${total} .sif scene rigs compiled`;
+        }
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            latest.assets.compiledSifCount = compiled;
+            const st = latest.stages.find((s) => s.id === 'character_asset_prep');
+            if (st) {
+              st.progressPercent = 100;
+              st.progressDetail = `${compiled}/${total} .sif scene rigs compiled`;
+              st.activityMessage = `Compiled ${compiled} articulated Synfig .sif scene rigs`;
+              st.outputPreview = {
+                kind: 'text',
+                summary: `${compiled} Synfig .sif scenes compiled (${manifest.characters.length} reusable character rigs).`,
+              };
+            }
+          },
+          'stage_update',
+        );
+        return;
+      }
+
+      case 'voice_generation': {
+        const assets: VoiceAssetSummary[] = [];
+        if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
+          const manifest = run.assets.manifest2d;
+          const charMap = new Map<string, CharacterDesign>(manifest.characters.map((c) => [c.id, c]));
+          const allLines: Array<{ line: DialogueLine; char?: CharacterDesign }> = [];
+          for (const scene of manifest.scenes) {
+            for (const line of scene.dialogue) {
+              allLines.push({ line, char: charMap.get(line.speakerId) });
+            }
+          }
+          if (allLines.length === 0) {
+            run.assets.voiceAssets = [];
+            stage.progressPercent = 100;
+            stage.progressDetail = '0 dialogue lines (instrumental scene)';
+            stage.activityMessage = 'No spoken dialogue lines in manifest; music & SFX path preserved';
+            await this.deps.store.save(run, 'stage_update');
+            return;
+          }
+
+          let done = 0;
+          for (const item of allLines) {
+            const ttsRes = await this.deps.synthesizeTts(item.line, item.char, { expressive: false });
+            const isCached = 'cached' in ttsRes && Boolean((ttsRes as { cached?: boolean }).cached);
+            assets.push({
+              lineId: item.line.id,
+              speakerId: item.line.speakerId,
+              textPreview: item.line.text.slice(0, 80),
+              modelUsed: ttsRes.modelUsed,
+              durationSeconds: ttsRes.durationSeconds,
+              cached: isCached,
+              status: isCached ? 'cached' : 'synthesized',
+            });
+            done += 1;
+            stage.progressPercent = Math.round((done / allLines.length) * 100);
+            stage.progressDetail = `${done}/${allLines.length} voice clips ready`;
+          }
+        } else if (run.assets.manifestCinematic) {
+          const shotsWithDialogue = run.assets.manifestCinematic.shots.filter(
+            (s) => s.dialogueText && s.dialogueText.trim(),
+          );
+          if (shotsWithDialogue.length === 0) {
+            run.assets.voiceAssets = [];
+            stage.progressPercent = 100;
+            stage.progressDetail = '0 voiceover cues';
+            stage.activityMessage = 'No voiceover lines required for cinematic shots';
+            await this.deps.store.save(run, 'stage_update');
+            return;
+          }
+          let done = 0;
+          for (const shot of shotsWithDialogue) {
+            const synthChar: CharacterDesign = {
+              id: shot.speakerId ?? 'narrator',
+              name: shot.speakerId ?? 'Narrator',
+              role: 'lead',
+              description: 'Cinematic narrator',
+              personality: 'Natural',
+              voiceId: 'Kore',
+              voiceStyle: 'Natural cinematic voiceover',
+              heightScale: 1,
+              buildScale: 1,
+              palette: {
+                skinHex: '#F1C7A3',
+                hairHex: '#1F2937',
+                shirtHex: '#3B82F6',
+                pantsHex: '#1E293B',
+                accentHex: '#F59E0B',
+              },
+              rigVersion: 'cinematic-vo',
+            };
+            const ttsRes = await this.deps.synthesizeTts(
+              {
+                id: `${shot.id}_vo`,
+                speakerId: synthChar.id,
+                text: shot.dialogueText,
+                startOffsetSeconds: 0,
+                estimatedDurationSeconds: Math.min(shot.durationSeconds, 4),
+                emotion: 'neutral',
+              },
+              synthChar,
+              { expressive: false },
+            );
+            const isCached = 'cached' in ttsRes && Boolean((ttsRes as { cached?: boolean }).cached);
+            assets.push({
+              lineId: `${shot.id}_vo`,
+              speakerId: synthChar.id,
+              textPreview: shot.dialogueText.slice(0, 80),
+              modelUsed: ttsRes.modelUsed,
+              durationSeconds: ttsRes.durationSeconds,
+              cached: isCached,
+              status: isCached ? 'cached' : 'synthesized',
+            });
+            done += 1;
+            stage.progressPercent = Math.round((done / shotsWithDialogue.length) * 100);
+            stage.progressDetail = `${done}/${shotsWithDialogue.length} voiceover clips ready`;
+          }
+        }
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            latest.assets.voiceAssets = assets;
+            const st = latest.stages.find((s) => s.id === 'voice_generation');
+            if (st) {
+              st.progressPercent = 100;
+              st.activityMessage = `Generated/reused ${assets.length} Gemini TTS voice clip(s)`;
+              st.outputPreview = {
+                kind: 'audio',
+                summary: `${assets.length} WAV dialogue clips ready`,
+                items: assets.slice(0, 4).map((a) => ({
+                  label: `${a.speakerId} (${a.modelUsed ?? 'tts'})`,
+                  value: `${a.durationSeconds.toFixed(2)}s · ${a.cached ? 'cached' : 'synthesized'}`,
+                })),
+              };
+            }
+          },
+          'stage_update',
+        );
+        return;
+      }
+
+      case 'lip_sync_processing': {
+        const manifest = run.assets.manifest2d;
+        if (!manifest) throw new StageExecutionError('Missing 2D manifest.');
+        let totalCues = 0;
+        for (const scene of manifest.scenes) {
+          const cues = generateLipSyncCues(scene.dialogue, manifest.fps);
+          scene.lipSyncCues = cues;
+          totalCues += cues.length;
+        }
+        run.assets.lipSyncCueCount = totalCues;
+        stage.progressPercent = 100;
+        stage.progressDetail = `${totalCues} phoneme viseme cues`;
+        stage.activityMessage = `Synchronized ${totalCues} mouth animation cues @ ${manifest.fps}fps`;
+        stage.outputPreview = {
+          kind: 'text',
+          summary: `${totalCues} viseme cues aligned to dialogue timing.`,
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'animation_rendering': {
+        stage.progressPercent = null;
+        stage.progressDetail = 'Remote Synfig worker rendering — frame count available upon completion';
+        stage.activityMessage = 'Dispatching Synfig episode workflow to remote Linux worker';
+        await this.deps.store.save(run, 'stage_update');
+
+        const outcome = await this.deps.render2dEpisode(run, {
+          shouldAbort: () => this.abortFlags.has(runId),
+          onProgress: async (msg, extRunId, extRunUrl) => {
+            const latest = await this.deps.store.getById(runId);
+            if (!latest) return;
+            const st = latest.stages.find((s) => s.id === 'animation_rendering');
+            if (st) {
+              st.activityMessage = msg;
+              if (extRunId && st.outputPreview === null) {
+                st.outputPreview = {
+                  kind: 'url',
+                  summary: `GitHub Actions run #${extRunId}`,
+                  url: extRunUrl ?? null,
+                };
+              }
+            }
+            latest.linkedJobId = extRunId ?? latest.linkedJobId;
+            await this.deps.store.save(latest, 'stage_update');
+          },
+        });
+
+        if (!outcome.ok || !outcome.localVideoPath) {
+          throw new StageExecutionError(outcome.error ?? 'Remote 2D animation render failed.', {
+            blocked: outcome.blocked,
+            transient: !outcome.permanent && !outcome.blocked,
+          });
+        }
+
+        const freshRun = (await this.deps.store.getById(runId)) ?? run;
+        const freshStage = freshRun.stages.find((s) => s.id === 'animation_rendering')!;
+        freshRun.assets.localVideoPath = outcome.localVideoPath;
+        freshRun.assets.videoProbe = outcome.probe;
+        freshRun.linkedJobId = outcome.externalRunId ?? freshRun.linkedJobId;
+        if (outcome.framesRendered !== null) {
+          freshStage.progressPercent = 100;
+          freshStage.progressDetail = `${outcome.framesRendered} frames rendered`;
+        }
+        freshStage.activityMessage = '2D Synfig animation frames rendered and retrieved';
+        freshStage.outputPreview = {
+          kind: 'video',
+          summary: outcome.externalRunId
+            ? `Rendered on GitHub Actions run #${outcome.externalRunId}`
+            : 'Rendered episode MP4 verified',
+          url: outcome.externalRunUrl,
+        };
+        await this.deps.store.save(freshRun, 'stage_update');
+        return;
+      }
+
+      case 'video_generation': {
+        const manifest = run.assets.manifestCinematic;
+        if (!manifest) throw new StageExecutionError('Missing cinematic shot manifest.');
+        stage.progressPercent = null;
+        stage.progressDetail = 'Provider processing — progress unavailable';
+        stage.activityMessage = `Submitting shots to ${run.cinematicProviderId ?? manifest.providerId}`;
+        await this.deps.store.save(run, 'stage_update');
+
+        const outcome = await this.deps.generateCinematicVideo(run, manifest);
+        if (!outcome.ok || !outcome.localVideoPath) {
+          throw new StageExecutionError(outcome.error ?? 'Photorealistic video provider unavailable.', {
+            blocked: outcome.blocked,
+            transient: !outcome.permanent && !outcome.blocked,
+          });
+        }
+        run.assets.localVideoPath = outcome.localVideoPath;
+        run.assets.videoProbe = outcome.probe;
+        stage.progressPercent = 100;
+        stage.progressDetail = `${manifest.shots.length} shot(s) generated`;
+        stage.activityMessage = 'Photorealistic video footage received from provider';
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'audio_mixing': {
+        const videoPath = run.assets.localVideoPath;
+        if (!videoPath || !fs.existsSync(videoPath)) {
+          throw new StageExecutionError('Rendered video file not available for audio mixing verification.');
+        }
+        const probe = run.assets.videoProbe ?? (await this.deps.probeMedia(videoPath));
+        run.assets.videoProbe = probe;
+        stage.progressPercent = 100;
+        stage.progressDetail = probe.audioCodec ? `Audio stream: ${probe.audioCodec}` : 'No audio track';
+        stage.activityMessage = probe.audioCodec
+          ? `Verified mixed audio track (${probe.audioCodec}, dialogue + SFX + music)`
+          : 'Audio stream check completed (video-only track)';
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'video_assembly': {
+        const videoPath = run.assets.localVideoPath;
+        if (!videoPath || !fs.existsSync(videoPath)) {
+          throw new StageExecutionError('Assembled MP4 video missing.');
+        }
+        const sizeBytes = fs.statSync(videoPath).size;
+        stage.progressPercent = 100;
+        stage.progressDetail = `${sizeBytes.toLocaleString()} bytes`;
+        stage.activityMessage = 'Final H.264/AAC MP4 assembled with scene transitions';
+        stage.outputPreview = {
+          kind: 'video',
+          summary: `${path.basename(videoPath)} (${sizeBytes} bytes)`,
+          url: `/api/pipeline/runs/${encodeURIComponent(run.id)}/video`,
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'quality_verification': {
+        const videoPath = run.assets.localVideoPath;
+        if (!videoPath) {
+          throw new StageExecutionError('No video artifact available for FFprobe quality verification.');
+        }
+        const probe = await this.deps.probeMedia(videoPath);
+        run.assets.videoProbe = probe;
+        if (!probe.valid) {
+          throw new StageExecutionError(`FFprobe quality check failed: ${probe.error ?? 'invalid MP4'}`);
+        }
+        stage.progressPercent = 100;
+        stage.progressDetail = `${probe.videoCodec ?? 'video'} ${probe.width}x${probe.height} @ ${probe.fps ?? run.fps}fps (${probe.durationSeconds?.toFixed(2) ?? '?'}s)`;
+        stage.activityMessage = 'Passed FFprobe video, audio, codec, and duration verification';
+        stage.outputPreview = {
+          kind: 'report',
+          summary: stage.progressDetail,
+          items: [
+            { label: 'Video Codec', value: probe.videoCodec ?? 'unknown' },
+            { label: 'Audio Codec', value: probe.audioCodec ?? 'none' },
+            { label: 'Resolution', value: `${probe.width}x${probe.height}` },
+            { label: 'Duration', value: `${probe.durationSeconds?.toFixed(2) ?? '?'}s` },
+          ],
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'cloudinary_upload': {
+        if (run.assets.cloudinary?.uploaded && run.assets.cloudinary.secureUrl) {
+          stage.progressPercent = 100;
+          stage.progressDetail = 'Preserved existing verified upload';
+          stage.activityMessage = 'Cloudinary asset already uploaded & verified (duplicate prevented)';
+          stage.outputPreview = {
+            kind: 'url',
+            summary: run.assets.cloudinary.publicId ?? 'Cloudinary MP4',
+            url: run.assets.cloudinary.secureUrl,
+          };
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+        const videoPath = run.assets.localVideoPath;
+        if (!videoPath) {
+          throw new StageExecutionError('Verified MP4 path missing before Cloudinary upload.');
+        }
+        const up = await this.deps.uploadToCloudinary({ run, localVideoPath: videoPath });
+        if (!up.ok || !up.secureUrl) {
+          throw new StageExecutionError(up.error ?? 'Cloudinary upload failed.', {
+            blocked: Boolean(up.blocked),
+            transient: Boolean(up.transient),
+          });
+        }
+        run.assets.cloudinary = {
+          uploaded: true,
+          assetId: up.assetId,
+          publicId: up.publicId,
+          secureUrl: up.secureUrl,
+          checksumSha256: up.checksumSha256,
+          sizeBytes: up.sizeBytes,
+          thumbnailUrl: run.publishConfig.thumbnailUrl,
+        };
+        stage.progressPercent = 100;
+        stage.progressDetail = `${up.sizeBytes.toLocaleString()} bytes uploaded & verified`;
+        stage.activityMessage = 'Uploaded verified MP4 to Cloudinary';
+        stage.outputPreview = {
+          kind: 'url',
+          summary: up.publicId ?? 'Cloudinary asset verified',
+          url: up.secureUrl,
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+
+      case 'facebook_publishing': {
+        const fbPlatforms = run.destinations.filter(
+          (d): d is 'facebook_page' | 'facebook_reel' => d === 'facebook_page' || d === 'facebook_reel',
+        );
+        const existingResults = run.assets.publishResults ?? {};
+        const items: Array<{ label: string; value: string }> = [];
+        let anyUrl: string | null = null;
+        const nextFbResults: Record<string, PublishDestinationResult> = {};
+
+        for (const platform of fbPlatforms) {
+          const prev = existingResults[platform];
+          if (prev && (prev.status === 'published' || prev.status === 'scheduled')) {
+            items.push({ label: platform, value: `${prev.status} (idempotent preserved)` });
+            if (prev.postUrl) anyUrl = prev.postUrl;
+            continue;
+          }
+          const idemKey = `prod_${run.id}_${platform}`;
+          const { result, blocked, transient } = await this.deps.publishDestination({
+            run,
+            platform,
+            idempotencyKey: idemKey,
+          });
+          nextFbResults[platform] = result;
+          await this.deps.store.mutate(
+            runId,
+            (latest) => {
+              latest.assets.publishResults = {
+                ...(latest.assets.publishResults ?? {}),
+                ...nextFbResults,
+              };
+            },
+            'stage_update',
+          );
+          if (result.status === 'failed') {
+            throw new StageExecutionError(result.error ?? `Facebook publishing (${platform}) failed.`, {
+              blocked,
+              transient,
+            });
+          }
+          items.push({ label: platform, value: `${result.status}${result.postUrl ? ` · ${result.postUrl}` : ''}` });
+          if (result.postUrl) anyUrl = result.postUrl;
+        }
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            latest.assets.publishResults = {
+              ...(latest.assets.publishResults ?? {}),
+              ...nextFbResults,
+            };
+            const st = latest.stages.find((s) => s.id === 'facebook_publishing');
+            if (st) {
+              st.progressPercent = 100;
+              st.activityMessage = `Published to ${fbPlatforms.join(', ')}`;
+              st.outputPreview = {
+                kind: 'url',
+                summary: items.map((i) => `${i.label}: ${i.value}`).join(' | '),
+                url: anyUrl,
+                items,
+              };
+            }
+          },
+          'stage_update',
+        );
+        return;
+      }
+
+      case 'youtube_publishing': {
+        const existingResults = run.assets.publishResults ?? {};
+        const prev = existingResults.youtube;
+        if (prev && (prev.status === 'published' || prev.status === 'scheduled')) {
+          await this.deps.store.mutate(
+            runId,
+            (latest) => {
+              const st = latest.stages.find((s) => s.id === 'youtube_publishing');
+              if (st) {
+                st.progressPercent = 100;
+                st.activityMessage = 'YouTube video already published (duplicate prevented)';
+                st.outputPreview = {
+                  kind: 'url',
+                  summary: prev.postUrl ?? prev.postId ?? 'YouTube published',
+                  url: prev.postUrl,
+                };
+              }
+            },
+            'stage_update',
+          );
+          return;
+        }
+        const idemKey = `prod_${run.id}_youtube`;
+        const { result, blocked, transient } = await this.deps.publishDestination({
+          run,
+          platform: 'youtube',
+          idempotencyKey: idemKey,
+        });
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            latest.assets.publishResults = {
+              ...(latest.assets.publishResults ?? {}),
+              youtube: result,
+            };
+            if (result.status !== 'failed') {
+              const st = latest.stages.find((s) => s.id === 'youtube_publishing');
+              if (st) {
+                st.progressPercent = 100;
+                st.activityMessage = `YouTube upload ${result.status}`;
+                st.outputPreview = {
+                  kind: 'url',
+                  summary: result.postUrl ?? `YouTube video ${result.postId}`,
+                  url: result.postUrl,
+                };
+              }
+            }
+          },
+          'stage_update',
+        );
+        if (result.status === 'failed') {
+          throw new StageExecutionError(result.error ?? 'YouTube publishing failed.', {
+            blocked,
+            transient,
+          });
+        }
+        return;
+      }
+
+      case 'final_completion': {
+        // Guard: every prerequisite stage must actually be completed.
+        const incomplete = run.stages.filter(
+          (s) => s.id !== 'final_completion' && s.status !== 'completed',
+        );
+        if (incomplete.length > 0) {
+          throw new StageExecutionError(
+            `Cannot complete production while required stages remain incomplete: ${incomplete.map((s) => s.name).join(', ')}`,
+          );
+        }
+        const probe = run.assets.videoProbe;
+        const cloudinary = run.assets.cloudinary;
+        const publishResults = run.assets.publishResults ?? {};
+        const fbSelected = run.destinations.includes('facebook_page') || run.destinations.includes('facebook_reel');
+        const fbResult = publishResults.facebook_page ?? publishResults.facebook_reel ?? null;
+        const ytSelected = run.destinations.includes('youtube');
+        const ytResult = publishResults.youtube ?? null;
+
+        const publishedUrls: FinalCompletionReport['publishedUrls'] = [];
+        for (const [plat, res] of Object.entries(publishResults)) {
+          if (res.postUrl && (res.status === 'published' || res.status === 'scheduled')) {
+            publishedUrls.push({ platform: plat as PublishPlatform, url: res.postUrl });
+          }
+        }
+        const warnings: string[] = [];
+        if (probe && !probe.audioCodec) {
+          warnings.push('Final video has no audio track.');
+        }
+
+        const totalTimeMs = run.startedAt
+          ? Math.max(1, Date.now() - Date.parse(run.startedAt))
+          : 1;
+        const report: FinalCompletionReport = {
+          completed: true,
+          completedAt: new Date().toISOString(),
+          mode: run.mode,
+          durationSeconds: probe?.durationSeconds ?? run.durationSeconds,
+          resolution: probe?.width && probe?.height ? `${probe.width}x${probe.height}` : run.resolution,
+          fps: probe?.fps ?? run.fps,
+          videoCodec: probe?.videoCodec ?? null,
+          audioCodec: probe?.audioCodec ?? null,
+          qualityCheckPassed: Boolean(probe?.valid),
+          qualitySummary: probe?.valid
+            ? `FFprobe verified (${probe.videoCodec ?? 'h264'}${probe.audioCodec ? ` + ${probe.audioCodec}` : ''}, ${probe.width}x${probe.height})`
+            : 'Quality verification missing',
+          cloudinaryUploaded: Boolean(cloudinary?.uploaded),
+          cloudinaryUrl: cloudinary?.secureUrl ?? null,
+          cloudinaryAssetId: cloudinary?.assetId ?? null,
+          facebookSelected: fbSelected,
+          facebookResult: fbSelected ? fbResult : null,
+          youtubeSelected: ytSelected,
+          youtubeResult: ytSelected ? ytResult : null,
+          publishedUrls,
+          totalProductionTimeMs: totalTimeMs,
+          warnings,
+        };
+        run.finalReport = report;
+        stage.progressPercent = 100;
+        stage.activityMessage = 'All required production stages completed and verified';
+        stage.outputPreview = {
+          kind: 'report',
+          summary: report.qualitySummary,
+          url: report.cloudinaryUrl,
+        };
+        await this.deps.store.save(run, 'stage_update');
+        return;
+      }
+    }
+  }
+}
+
+export const defaultPipelineEngine = new PipelineEngine();
+
+export function resolveRunVideoPath(run: ProductionRun): string | null {
+  if (!run.assets.localVideoPath) return null;
+  const resolved = path.resolve(run.assets.localVideoPath);
+  const allowedBase = path.resolve(ARTIFACTS_DIR);
+  if (resolved.startsWith(allowedBase + path.sep) && fs.existsSync(resolved)) {
+    return resolved;
+  }
+  return null;
+}

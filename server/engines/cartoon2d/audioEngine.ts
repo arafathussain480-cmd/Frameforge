@@ -9,9 +9,31 @@ import type { CharacterDesign, DialogueLine, EpisodeManifest, MusicCue, VoiceId 
 
 const execFileAsync = promisify(execFile);
 
+function normalizeKey(raw?: string): string {
+  let cleaned = (raw ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+function redactKey(message: string): string {
+  const key = normalizeKey(process.env.GEMINI_API_KEY);
+  let out = message;
+  if (key && key.length >= 8) {
+    out = out.split(key).join('[REDACTED]');
+  }
+  return out.replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, '[REDACTED]');
+}
+
+let cachedAudioAiKey = normalizeKey(process.env.GEMINI_API_KEY);
 // Dedicated v1beta client required for Gemini 3.8 TTS models.
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+let audioAi = new GoogleGenAI({
+  apiKey: cachedAudioAiKey || undefined,
   apiVersion: 'v1beta',
   httpOptions: {
     headers: {
@@ -19,6 +41,23 @@ const audioAi = new GoogleGenAI({
     },
   },
 });
+
+function getAudioAiClient(): GoogleGenAI {
+  const currentKey = normalizeKey(process.env.GEMINI_API_KEY);
+  if (currentKey !== cachedAudioAiKey) {
+    cachedAudioAiKey = currentKey;
+    audioAi = new GoogleGenAI({
+      apiKey: currentKey || undefined,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return audioAi;
+}
 
 export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
 
@@ -173,7 +212,7 @@ export function inspectWavFile(filePath: string): WavQualityMetrics {
 }
 
 export function isTtsConfigured(): boolean {
-  return Boolean((process.env.GEMINI_API_KEY ?? '').trim());
+  return Boolean(normalizeKey(process.env.GEMINI_API_KEY));
 }
 
 /**
@@ -229,9 +268,10 @@ export async function synthesizeDialogueLine(
   const maxRetries = Math.min(3, Math.max(1, options.maxRetries ?? 3));
 
   let lastError: unknown = null;
+  const client = getAudioAiClient();
   for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
     try {
-      const interaction = await audioAi.interactions.create({
+      const interaction = await client.interactions.create({
         model: modelUsed,
         input: [
           {
@@ -275,7 +315,10 @@ export async function synthesizeDialogueLine(
     } catch (err) {
       lastError = err;
       if (!isRetryableTtsError(err) || attempt >= maxRetries) {
-        throw err;
+        if (err instanceof Error) {
+          throw new Error(redactKey(err.message));
+        }
+        throw new Error(redactKey(String(err)));
       }
       const delayMs = 800 * Math.pow(2, attempt - 1);
       await new Promise((resolve) => setTimeout(resolve, delayMs));

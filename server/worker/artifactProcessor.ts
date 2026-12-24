@@ -167,6 +167,126 @@ export async function validateMp4WithFfprobe(filePath: string): Promise<NonNulla
   }
 }
 
+export interface FullMediaProbe {
+  valid: boolean;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  durationSeconds: number | null;
+  sizeBytes: number;
+  error: string | null;
+}
+
+function parseFrameRate(raw?: string): number | null {
+  if (!raw) return null;
+  if (raw.includes('/')) {
+    const [num, den] = raw.split('/').map(Number);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return Number((num / den).toFixed(2));
+    }
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Number(n.toFixed(2)) : null;
+}
+
+export async function probeMediaStreams(filePath: string): Promise<FullMediaProbe> {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) {
+    return {
+      valid: false,
+      videoCodec: null,
+      audioCodec: null,
+      width: null,
+      height: null,
+      fps: null,
+      durationSeconds: null,
+      sizeBytes: 0,
+      error: 'MP4 file does not exist.',
+    };
+  }
+  const sizeBytes = fs.statSync(resolved).size;
+  if (sizeBytes < 1024) {
+    return {
+      valid: false,
+      videoCodec: null,
+      audioCodec: null,
+      width: null,
+      height: null,
+      fps: null,
+      durationSeconds: null,
+      sizeBytes,
+      error: `MP4 file is too small to be playable (${sizeBytes} bytes).`,
+    };
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_type,codec_name,width,height,r_frame_rate,duration',
+        '-of',
+        'json',
+        resolved,
+      ],
+      { timeout: 15000, maxBuffer: 512 * 1024 },
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+        r_frame_rate?: string;
+        duration?: string;
+      }>;
+    };
+    const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+    const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+    if (!vStream || !vStream.codec_name || !vStream.width || !vStream.height) {
+      return {
+        valid: false,
+        videoCodec: vStream?.codec_name ?? null,
+        audioCodec: aStream?.codec_name ?? null,
+        width: vStream?.width ?? null,
+        height: vStream?.height ?? null,
+        fps: parseFrameRate(vStream?.r_frame_rate),
+        durationSeconds: null,
+        sizeBytes,
+        error: 'No valid video stream found by ffprobe.',
+      };
+    }
+    const durationCheck = parseAndValidateMp4Duration(vStream.duration);
+    return {
+      valid: durationCheck.valid,
+      videoCodec: vStream.codec_name,
+      audioCodec: aStream?.codec_name ?? null,
+      width: vStream.width,
+      height: vStream.height,
+      fps: parseFrameRate(vStream.r_frame_rate),
+      durationSeconds: durationCheck.durationSeconds,
+      sizeBytes,
+      error: durationCheck.valid ? null : durationCheck.error,
+    };
+  } catch (error) {
+    return {
+      valid: false,
+      videoCodec: null,
+      audioCodec: null,
+      width: null,
+      height: null,
+      fps: null,
+      durationSeconds: null,
+      sizeBytes,
+      error: error instanceof Error ? `ffprobe failed: ${error.message}` : 'ffprobe execution failed.',
+    };
+  }
+}
+
 export async function processArtifactZip(
   zipBuffer: Buffer,
   artifactId: string,

@@ -4,9 +4,11 @@ import { getPublishingConfiguration, type PublishPlatform } from './adapters.js'
 import {
   publishReelToFacebookPage,
   publishVideoToFacebookPage,
-} from './facebookAdapter.js';
-import { getFacebookConnection } from './metaOAuth.js';
+} from './facebookAdapter.ts';
+import { getFacebookConnection } from './metaOAuth.ts';
+import { publishToYouTube } from './youtubeAdapter.ts';
 
+export type { PublishPlatform };
 export type PublishDestinationStatus = 'pending' | 'published' | 'scheduled' | 'failed' | 'skipped';
 
 export interface PublishDestinationResult {
@@ -49,6 +51,7 @@ export interface ExecutePublishInput {
   idempotencyKey?: string;
   artifactId?: string | null;
   videoUrl: string;
+  localVideoPath?: string | null;
   storageProvider?: 'cloudinary' | 'local';
   verifiedPlayable: boolean;
   title: string;
@@ -58,6 +61,10 @@ export interface ExecutePublishInput {
   thumbnailUrl?: string | null;
   scheduledPublishTime?: string | null;
   facebookPageId?: string | null;
+  youtubeTags?: string[];
+  youtubeCategoryId?: string;
+  youtubePrivacyStatus?: 'private' | 'unlisted' | 'public';
+  youtubePlaylistId?: string | null;
   destinations: PublishPlatform[];
   ownerAuthorized: boolean;
   fetchImpl?: typeof fetch;
@@ -288,6 +295,7 @@ async function runSingleDestination(params: {
   platform: PublishPlatform;
   ownerUserId: string;
   videoUrl: string;
+  localVideoPath?: string | null;
   title: string;
   description: string;
   caption: string;
@@ -295,6 +303,10 @@ async function runSingleDestination(params: {
   thumbnailUrl: string | null;
   scheduledPublishTime: string | null;
   facebookPageId: string | null;
+  youtubeTags?: string[];
+  youtubeCategoryId?: string;
+  youtubePrivacyStatus?: 'private' | 'unlisted' | 'public';
+  youtubePlaylistId?: string | null;
   fetchImpl?: typeof fetch;
 }): Promise<PublishDestinationResult> {
   const nowIso = new Date().toISOString();
@@ -314,30 +326,29 @@ async function runSingleDestination(params: {
   }
 
   if (params.platform === 'youtube') {
-    const ytCfg = getPublishingConfiguration().find((c) => c.platform === 'youtube');
-    if (!ytCfg?.configured) {
-      return {
-        platform: 'youtube',
-        status: 'failed',
-        pageId: null,
-        pageName: 'YouTube Data API v3',
-        postId: null,
-        postUrl: null,
-        attempts: 1,
-        error: `YouTube API credentials not configured: ${(ytCfg?.missingEnvVars ?? []).join(', ')}.`,
-        publishedAt: null,
-      };
-    }
+    const ytRes = await publishToYouTube({
+      videoUrl: params.videoUrl,
+      localVideoPath: params.localVideoPath,
+      title: params.title,
+      description: params.description,
+      tags: params.youtubeTags,
+      categoryId: params.youtubeCategoryId,
+      privacyStatus: params.youtubePrivacyStatus,
+      scheduledPublishTime: params.scheduledPublishTime,
+      thumbnailUrl: params.thumbnailUrl,
+      playlistId: params.youtubePlaylistId,
+      fetchImpl: params.fetchImpl,
+    });
     return {
       platform: 'youtube',
-      status: 'failed',
+      status: ytRes.ok ? ytRes.status : 'failed',
       pageId: null,
       pageName: 'YouTube Data API v3',
-      postId: null,
-      postUrl: null,
-      attempts: 1,
-      error: 'Live YouTube upload execution requires an authorized YouTube OAuth upload session.',
-      publishedAt: null,
+      postId: ytRes.postId,
+      postUrl: ytRes.postUrl,
+      attempts: ytRes.attempts,
+      error: ytRes.error,
+      publishedAt: ytRes.ok ? nowIso : null,
     };
   }
 
@@ -451,6 +462,7 @@ export async function executePublishJob(
       platform,
       ownerUserId: input.ownerUserId,
       videoUrl: input.videoUrl.trim(),
+      localVideoPath: input.localVideoPath ?? null,
       title: input.title.trim(),
       description: (input.description ?? '').trim(),
       caption: (input.caption ?? '').trim(),
@@ -458,6 +470,10 @@ export async function executePublishJob(
       thumbnailUrl: input.thumbnailUrl?.trim() || null,
       scheduledPublishTime: input.scheduledPublishTime?.trim() || null,
       facebookPageId: input.facebookPageId?.trim() || null,
+      youtubeTags: input.youtubeTags,
+      youtubeCategoryId: input.youtubeCategoryId,
+      youtubePrivacyStatus: input.youtubePrivacyStatus,
+      youtubePlaylistId: input.youtubePlaylistId,
       fetchImpl: input.fetchImpl,
     });
     results.push(res);

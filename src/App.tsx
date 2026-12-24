@@ -4,7 +4,9 @@ import { AuthGate } from './components/AuthGate';
 import { EngineTestLabPage } from './components/EngineTestLabPage';
 import { JobQueuePage } from './components/JobQueuePage';
 import { OverviewPage } from './components/OverviewPage';
+import { ProductionHistoryPage } from './components/ProductionHistoryPage';
 import { ProductionModesPage } from './components/ProductionModesPage';
+import { ProductionStudioPage } from './components/ProductionStudioPage';
 import { RenderHistoryPage } from './components/RenderHistoryPage';
 import { SettingsPage } from './components/SettingsPage';
 import { StoragePage } from './components/StoragePage';
@@ -19,7 +21,8 @@ import type {
 } from './types';
 
 export default function App() {
-  const [section, setSection] = useState<NavSection>('overview');
+  const [section, setSection] = useState<NavSection>('studio');
+  const [selectedProductionId, setSelectedProductionId] = useState<string | null>(null);
   const [testLabTab, setTestLabTab] = useState<'2d' | 'realistic'>('2d');
 
   const [authChecked, setAuthChecked] = useState(false);
@@ -148,6 +151,25 @@ export default function App() {
         <div className="mb-6 px-4 py-3 rounded-lg bg-[#231416] border border-[#5C2328] text-sm text-[#FCA5A5]">
           {loadError}
         </div>
+      )}
+
+      {section === 'studio' && (
+        <ProductionStudioPage
+          currentUser={currentUser}
+          onNavigate={setSection}
+          onInspectInHistory={(runId) => {
+            setSelectedProductionId(runId);
+            setSection('productions');
+          }}
+        />
+      )}
+
+      {section === 'productions' && (
+        <ProductionHistoryPage
+          currentUser={currentUser}
+          selectedRunId={selectedProductionId}
+          onSelectRunId={setSelectedProductionId}
+        />
       )}
 
       {section === 'overview' && (

@@ -14,15 +14,44 @@ import type {
   VoiceId,
 } from './types.ts';
 
+function normalizeGeminiKey(raw?: string): string {
+  let cleaned = (raw ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+let cachedAiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
 // Shared server-side Gemini client for free-tier-eligible story/script planning.
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+let ai = new GoogleGenAI({
+  apiKey: cachedAiKey || undefined,
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
     },
   },
 });
+
+function getAiClient(): GoogleGenAI {
+  const currentKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
+  if (currentKey !== cachedAiKey) {
+    cachedAiKey = currentKey;
+    ai = new GoogleGenAI({
+      apiKey: currentKey || undefined,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return ai;
+}
 
 const VALID_BACKGROUNDS = new Set<BackgroundPreset>([
   'studio_dusk',
@@ -347,7 +376,8 @@ function normalizeManifest(
  * moves, transitions, and music/SFX cues). Never fakes output if GEMINI_API_KEY fails.
  */
 export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise<EpisodeManifest> {
-  if (!(process.env.GEMINI_API_KEY ?? '').trim()) {
+  const apiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
+  if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
   const targetSec = Math.max(15, Math.min(1800, Math.round(input.targetDurationSeconds ?? 600)));
@@ -375,7 +405,7 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
     'Ensure character IDs in scenes exactly match character IDs defined in the characters array.',
   ].join('\n');
 
-  const interaction = await ai.interactions.create({
+  const interaction = await getAiClient().interactions.create({
     model: 'gemini-helium',
     system_instruction: systemInstruction,
     input: userPrompt,

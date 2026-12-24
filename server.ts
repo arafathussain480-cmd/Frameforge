@@ -89,6 +89,25 @@ import {
 } from './server/publishing/service.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 import { calculateMonthlyCapacity } from './server/capacity/calculator.ts';
+import {
+  getGeminiDiagnostics,
+  normalizeGeminiApiKey,
+  runGeminiSmokeTest,
+  type GeminiSmokeTestOverrides,
+  type GeminiSmokeTestResult,
+} from './server/engines/geminiDiagnostics.ts';
+import { isTtsConfigured } from './server/engines/cartoon2d/audioEngine.ts';
+import {
+  PipelineEngine,
+  defaultPipelineEngine,
+  resolveRunVideoPath,
+} from './server/orchestration/pipelineEngine.ts';
+import { productionEventBus } from './server/orchestration/productionStore.ts';
+import {
+  getRemoteEpisodeRenderConfig,
+  verifyManifestAccessToken,
+} from './server/orchestration/remoteRender.ts';
+import type { ProductionRun } from './server/orchestration/types.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -409,6 +428,8 @@ const VALID_ROLES = new Set<UserRole>(['admin', 'operator', 'viewer']);
 export interface CreateAppOptions {
   cloudflareAdapterOverride?: CloudflareWorkerAdapter;
   cloudinaryAdapterOverride?: CloudinaryStorageAdapter;
+  geminiSmokeTestOverride?: (overrides?: GeminiSmokeTestOverrides) => Promise<GeminiSmokeTestResult>;
+  pipelineEngineOverride?: PipelineEngine;
   repoOverride?: StateRepository;
   loginMaxAttempts?: number;
   loginWindowMs?: number;
@@ -420,6 +441,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const requireAuth = createRequireAuth(repo);
   const activeCloudflareAdapter = options.cloudflareAdapterOverride ?? cloudflareAdapter;
   const activeCloudinaryAdapter = options.cloudinaryAdapterOverride ?? new CloudinaryStorageAdapter();
+  const activePipelineEngine = options.pipelineEngineOverride ?? defaultPipelineEngine;
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
 
   const safeAudit = async (
@@ -2247,7 +2269,7 @@ export function createApp(options: CreateAppOptions = {}) {
         databaseUrlConfigured: Boolean((process.env.DATABASE_URL ?? '').trim()),
         cloudflareConfigured: cfCfg.configured,
         callbackSecretConfigured: Boolean((process.env.WORKER_CALLBACK_SECRET ?? '').trim()),
-        geminiKeyConfigured: Boolean((process.env.GEMINI_API_KEY ?? '').trim()),
+        geminiKeyConfigured: Boolean(normalizeGeminiApiKey(process.env.GEMINI_API_KEY)),
         durableStorageConfigured: cloudinaryConfigured,
         cloudinaryConfigured,
         facebookOAuthConfigured,
@@ -2303,6 +2325,39 @@ export function createApp(options: CreateAppOptions = {}) {
       },
     });
     if (!report.configuration.allEnvVarsConfigured) {
+      res.status(409).json(report);
+      return;
+    }
+    if (!report.ok) {
+      res.status(502).json(report);
+      return;
+    }
+    res.status(200).json(report);
+  }));
+
+  app.get('/api/gemini/diagnostics', requireAuth, (_req: Request, res: Response) => {
+    res.json(getGeminiDiagnostics());
+  });
+
+  app.post('/api/gemini/smoke-test', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    // Strictly read GEMINI_API_KEY from server-side environment variables; ignore any request body fields.
+    const report = options.geminiSmokeTestOverride
+      ? await options.geminiSmokeTestOverride()
+      : await runGeminiSmokeTest();
+    await safeAudit(req, 'gemini.smoke_test', {
+      targetType: 'ai_provider',
+      targetId: 'gemini',
+      metadata: {
+        ok: report.ok,
+        configured: report.diagnostics.configured,
+        lengthValid: report.diagnostics.lengthValid,
+        textOk: report.textTest.ok,
+        textErrorCategory: report.textTest.errorCategory,
+        ttsOk: report.ttsTest.ok,
+        ttsErrorCategory: report.ttsTest.errorCategory,
+      },
+    });
+    if (!report.diagnostics.configured || !report.diagnostics.lengthValid) {
       res.status(409).json(report);
       return;
     }
@@ -2720,6 +2775,374 @@ export function createApp(options: CreateAppOptions = {}) {
     });
     res.json({ job: retried.job, retriedPlatforms: retried.retriedPlatforms });
   }));
+
+  // ------------------------------------------------------------------
+  // Automated End-to-End Video Production Pipeline & Real-Time SSE
+  // ------------------------------------------------------------------
+  const VALID_PIPELINE_RESOLUTIONS = new Set(['640x360', '1280x720', '1920x1080', '720x1280', '1080x1920']);
+  const VALID_PIPELINE_FPS = new Set([12, 24, 30]);
+  const VALID_CINEMATIC_PROVIDERS = new Set<CinematicProviderId>([
+    'gemini-omni-1.2-flash',
+    'runway-api',
+    'kling-api',
+    'luma-api',
+    'pika-api',
+  ]);
+  const VALID_PIPELINE_DESTINATIONS = new Set<PublishPlatform>([
+    'facebook_page',
+    'facebook_reel',
+    'youtube',
+  ]);
+
+  const sanitizeRunForClient = (run: ProductionRun, includeManifest = false): ProductionRun => ({
+    ...run,
+    assets: {
+      ...run.assets,
+      localVideoPath: run.assets.localVideoPath ? path.basename(run.assets.localVideoPath) : null,
+      manifest2d: includeManifest ? run.assets.manifest2d : undefined,
+      manifestCinematic: includeManifest ? run.assets.manifestCinematic : undefined,
+    },
+  });
+
+  app.get('/api/pipeline/capabilities', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const settings = await repo.getSettings();
+    const facebook = await getSanitizedFacebookStatus(req.authSession!.user.id);
+    const cloudinaryCfg = activeCloudinaryAdapter.getConfiguration();
+    const remote2d = getRemoteEpisodeRenderConfig();
+    const publishing = getPublishingConfiguration();
+    res.json({
+      geminiConfigured: Boolean(normalizeGeminiApiKey(process.env.GEMINI_API_KEY)),
+      ttsConfigured: isTtsConfigured(),
+      remote2dRender: {
+        configured: remote2d.configured,
+        missingEnvVars: remote2d.missingEnvVars,
+        branch: remote2d.branch,
+      },
+      cloudinary: cloudinaryCfg,
+      publishing,
+      facebook,
+      cinematicProviders: listCinematicCapabilities({
+        paidApiCallsEnabled: settings.paidApiCallsEnabled,
+        freeFirstOnly: settings.freeFirstOnly,
+      }),
+      costProtection: settings,
+    });
+  }));
+
+  app.get('/api/pipeline/runs', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const modeFilter = safeString(req.query.mode, 32);
+    const statusFilter = safeString(req.query.status, 32);
+    const search = safeString(req.query.q, 120).toLowerCase();
+
+    let runs = await activePipelineEngine.listRuns(
+      user.role === 'admin' ? undefined : { ownerUserId: user.id },
+    );
+    if (modeFilter === '2d_cartoon' || modeFilter === 'realistic_cinematic') {
+      runs = runs.filter((r) => r.mode === modeFilter);
+    }
+    if (statusFilter) {
+      runs = runs.filter((r) => r.status === statusFilter);
+    }
+    if (search) {
+      runs = runs.filter(
+        (r) =>
+          r.title.toLowerCase().includes(search) ||
+          r.prompt.toLowerCase().includes(search) ||
+          r.id.toLowerCase().includes(search),
+      );
+    }
+    res.json({ runs: runs.map((r) => sanitizeRunForClient(r, false)) });
+  }));
+
+  app.post('/api/pipeline/runs', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const prompt = safeString(req.body?.prompt, 4000);
+    if (prompt.length < 5) {
+      res.status(400).json({ error: 'Enter a story, topic, or production prompt (at least 5 characters).' });
+      return;
+    }
+
+    const modeRaw = safeString(req.body?.mode, 32) as ProductionMode;
+    if (!VALID_MODES.has(modeRaw)) {
+      res.status(400).json({ error: 'Mode must be "2d_cartoon" or "realistic_cinematic".' });
+      return;
+    }
+
+    const cinematicProviderRaw = safeString(req.body?.cinematicProviderId, 64) as CinematicProviderId;
+    const cinematicProviderId: CinematicProviderId | null =
+      modeRaw === 'realistic_cinematic'
+        ? VALID_CINEMATIC_PROVIDERS.has(cinematicProviderRaw)
+          ? cinematicProviderRaw
+          : 'gemini-omni-1.2-flash'
+        : null;
+
+    const rawDuration = Number(req.body?.durationSeconds ?? 30);
+    if (!Number.isFinite(rawDuration) || rawDuration < 5 || rawDuration > 600) {
+      res.status(400).json({ error: 'Duration must be between 5 and 600 seconds.' });
+      return;
+    }
+    const durationSeconds = Math.round(rawDuration);
+    if (durationSeconds > 120 && req.body?.confirmLongRun !== true) {
+      res.status(400).json({
+        error: 'Long-form productions over 120 seconds require explicit confirmLongRun confirmation before dispatch.',
+      });
+      return;
+    }
+
+    const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
+    const resolutionRaw = safeString(req.body?.resolution, 32) || (aspectRatio === '9:16' ? '720x1280' : '1280x720');
+    const resolution = VALID_PIPELINE_RESOLUTIONS.has(resolutionRaw)
+      ? resolutionRaw
+      : aspectRatio === '9:16'
+        ? '720x1280'
+        : '1280x720';
+    const fpsRaw = Number(req.body?.fps ?? 24);
+    const fps = VALID_PIPELINE_FPS.has(fpsRaw) ? fpsRaw : 24;
+
+    const rawDestinations = Array.isArray(req.body?.destinations) ? req.body.destinations : [];
+    const destinations: PublishPlatform[] = Array.from(
+      new Set<PublishPlatform>(
+        rawDestinations
+          .map((d: unknown) => safeString(d, 32) as PublishPlatform)
+          .filter((d: PublishPlatform): d is PublishPlatform => VALID_PIPELINE_DESTINATIONS.has(d)),
+      ),
+    );
+
+    const rawPublish = (req.body?.publishConfig && typeof req.body.publishConfig === 'object'
+      ? req.body.publishConfig
+      : {}) as Record<string, unknown>;
+    const ownerAuthorized = rawPublish.ownerAuthorized === true;
+    if (destinations.length > 0 && !ownerAuthorized) {
+      res.status(400).json({
+        error: 'Explicit owner authorization is required when publishing destinations are selected.',
+      });
+      return;
+    }
+
+    const hashtags = Array.isArray(rawPublish.hashtags)
+      ? rawPublish.hashtags.map((h: unknown) => safeString(h, 60)).filter(Boolean).slice(0, 30)
+      : typeof rawPublish.hashtags === 'string'
+        ? rawPublish.hashtags.split(/[\s,]+/).map((h: string) => h.trim()).filter(Boolean).slice(0, 30)
+        : [];
+
+    const youtubeTags = Array.isArray(rawPublish.youtubeTags)
+      ? rawPublish.youtubeTags.map((t: unknown) => safeString(t, 60)).filter(Boolean).slice(0, 30)
+      : typeof rawPublish.youtubeTags === 'string'
+        ? rawPublish.youtubeTags.split(',').map((t: string) => t.trim()).filter(Boolean).slice(0, 30)
+        : hashtags.map((h: string) => h.replace(/^#/, ''));
+
+    const privacyRaw = safeString(rawPublish.privacyStatus, 16);
+    const privacyStatus =
+      privacyRaw === 'public' || privacyRaw === 'unlisted' || privacyRaw === 'private'
+        ? privacyRaw
+        : 'private';
+
+    const title = safeString(req.body?.title, 180) || safeString(rawPublish.title, 180) || prompt.slice(0, 96);
+    const idempotencyKey = readIdempotencyKey(req) ?? undefined;
+
+    const outcome = await activePipelineEngine.startProductionRun({
+      ownerUserId: user.id,
+      idempotencyKey,
+      title,
+      prompt,
+      mode: modeRaw,
+      cinematicProviderId: cinematicProviderId ?? undefined,
+      durationSeconds,
+      aspectRatio,
+      resolution,
+      fps,
+      destinations,
+      confirmLongRun: req.body?.confirmLongRun === true,
+      publishConfig: {
+        title: safeString(rawPublish.title, 180) || title,
+        description: safeString(rawPublish.description, 5000),
+        caption: safeString(rawPublish.caption, 3000),
+        hashtags,
+        thumbnailUrl: safeString(rawPublish.thumbnailUrl, 1000) || null,
+        privacyStatus,
+        scheduledPublishTime: safeString(rawPublish.scheduledPublishTime, 64) || null,
+        facebookPageId: safeString(rawPublish.facebookPageId, 128) || null,
+        youtubeTags,
+        youtubeCategoryId: safeString(rawPublish.youtubeCategoryId, 16) || '1',
+        youtubePlaylistId: safeString(rawPublish.youtubePlaylistId, 128) || null,
+        ownerAuthorized,
+        autoPublishSelected: destinations.length > 0,
+      },
+    });
+
+    const deduplicated = !outcome.created;
+    await safeAudit(req, 'pipeline.run.start', {
+      targetType: 'production_run',
+      targetId: outcome.run.id,
+      metadata: {
+        mode: outcome.run.mode,
+        destinations: outcome.run.destinations,
+        durationSeconds: outcome.run.durationSeconds,
+        deduplicated,
+      },
+    });
+
+    res.status(deduplicated ? 200 : 201).json({
+      run: sanitizeRunForClient(outcome.run, false),
+      deduplicated,
+    });
+  }));
+
+  app.get('/api/pipeline/runs/:id', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && run.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    res.json({ run: sanitizeRunForClient(run, false) });
+  }));
+
+  app.get('/api/pipeline/runs/:id/events', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && run.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (eventName: string, payload: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\n`);
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    writeEvent('snapshot', {
+      type: 'snapshot',
+      runId: run.id,
+      timestamp: new Date().toISOString(),
+      run: sanitizeRunForClient(run, false),
+    });
+
+    const unsubscribe = productionEventBus.subscribe(run.id, (evt) => {
+      writeEvent(evt.type, {
+        ...evt,
+        run: sanitizeRunForClient(evt.run, false),
+      });
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      unsubscribe();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    });
+  }));
+
+  app.get('/api/pipeline/runs/:id/manifest', asyncHandler(async (req: Request, res: Response) => {
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    const signedToken = safeString(req.query.token, 256);
+    let authorized = false;
+    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
+      authorized = true;
+    } else {
+      const session = await resolveSessionFromRequest(req, repo);
+      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      res.status(403).json({ error: 'Forbidden: valid manifest token or owner session required.' });
+      return;
+    }
+    if (!run.assets.manifest2d) {
+      res.status(404).json({ error: '2D episode manifest has not been generated yet.' });
+      return;
+    }
+    res.json(run.assets.manifest2d);
+  }));
+
+  app.get('/api/pipeline/runs/:id/video', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && run.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    const videoPath = resolveRunVideoPath(run);
+    if (!videoPath) {
+      res.status(404).json({ error: 'Local video file is unavailable for this production run.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', `inline; filename="${run.id}.mp4"`);
+    res.sendFile(videoPath);
+  }));
+
+  const handlePipelineControl = (
+    action: 'pause' | 'resume' | 'retry' | 'cancel',
+  ) => asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const existing = await activePipelineEngine.getRun(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    let updated: ProductionRun | null;
+    if (action === 'pause') {
+      updated = await activePipelineEngine.pauseRun(existing.id);
+    } else if (action === 'resume') {
+      updated = await activePipelineEngine.resumeRun(existing.id);
+    } else if (action === 'retry') {
+      updated = await activePipelineEngine.retryRun(existing.id);
+    } else {
+      updated = await activePipelineEngine.cancelRun(existing.id);
+    }
+    if (!updated) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    await safeAudit(req, `pipeline.run.${action}`, {
+      targetType: 'production_run',
+      targetId: updated.id,
+      metadata: { status: updated.status, currentStageId: updated.currentStageId },
+    });
+    res.json({ run: sanitizeRunForClient(updated, false) });
+  });
+
+  app.post('/api/pipeline/runs/:id/pause', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('pause'));
+  app.post('/api/pipeline/runs/:id/resume', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('resume'));
+  app.post('/api/pipeline/runs/:id/retry', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('retry'));
+  app.post('/api/pipeline/runs/:id/cancel', requireAuth, requireRole('admin', 'operator'), handlePipelineControl('cancel'));
 
   app.use('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.' });

@@ -1,8 +1,12 @@
 import type {
+  CinematicCapabilityReport,
+  CinematicProviderId,
   CostProtectionSettings,
   FirebaseStatus,
   JobActionType,
+  PipelinePublishConfig,
   ProductionMode,
+  ProductionRun,
   ProviderEvaluation,
   ProviderTestStatus,
   RenderArtifact,
@@ -20,6 +24,45 @@ import type {
   WorkerConfigurationSummary,
   WorkerDiagnosticsReport,
 } from '../types';
+
+export interface PipelineCapabilities {
+  geminiConfigured: boolean;
+  ttsConfigured: boolean;
+  remote2dRender: {
+    configured: boolean;
+    missingEnvVars: string[];
+    branch: string;
+  };
+  cloudinary: {
+    configured: boolean;
+    missingEnvVars: string[];
+    provider: string;
+  };
+  publishing: {
+    providers: PublishingProviderSummary[];
+    autoPublishAllowed: boolean;
+  };
+  facebook: FacebookConnectionStatus;
+  cinematicProviders: CinematicCapabilityReport[];
+  costProtection: CostProtectionSettings;
+}
+
+export interface StartProductionRunPayload {
+  idempotencyKey?: string;
+  title?: string;
+  prompt: string;
+  mode: ProductionMode;
+  cinematicProviderId?: CinematicProviderId | null;
+  durationSeconds: number;
+  aspectRatio: '16:9' | '9:16';
+  resolution: string;
+  fps: number;
+  destinations: PublishPlatform[];
+  confirmLongRun?: boolean;
+  publishConfig: Partial<PipelinePublishConfig> & {
+    ownerAuthorized: boolean;
+  };
+}
 
 export type UserRole = 'admin' | 'operator' | 'viewer';
 
@@ -304,6 +347,72 @@ export const api = {
       `/api/publishing/jobs/${encodeURIComponent(id)}/retry`,
       { method: 'POST' },
     ),
+  getPipelineCapabilities: () =>
+    requestJson<PipelineCapabilities>('/api/pipeline/capabilities'),
+  getProductionRuns: (params?: { mode?: string; status?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.mode) qs.set('mode', params.mode);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{ runs: ProductionRun[] }>(`/api/pipeline/runs${suffix}`);
+  },
+  startProductionRun: (payload: StartProductionRunPayload) =>
+    requestJson<{ run: ProductionRun; deduplicated: boolean }>('/api/pipeline/runs', {
+      method: 'POST',
+      headers: payload.idempotencyKey ? { 'Idempotency-Key': payload.idempotencyKey } : undefined,
+      body: JSON.stringify(payload),
+    }),
+  getProductionRun: (id: string) =>
+    requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}`),
+  pauseProductionRun: (id: string) =>
+    requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/pause`, {
+      method: 'POST',
+    }),
+  resumeProductionRun: (id: string) =>
+    requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+    }),
+  retryProductionRun: (id: string) =>
+    requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+    }),
+  cancelProductionRun: (id: string) =>
+    requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
+  getProductionVideoUrl: (id: string) => `/api/pipeline/runs/${encodeURIComponent(id)}/video`,
+  subscribeToProductionRun: (
+    id: string,
+    handlers: {
+      onRun: (run: ProductionRun) => void;
+      onError?: () => void;
+    },
+  ): (() => void) => {
+    const source = new EventSource(`/api/pipeline/runs/${encodeURIComponent(id)}/events`, {
+      withCredentials: true,
+    });
+    const handleEvent = (evt: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(evt.data) as { run?: ProductionRun };
+        if (parsed?.run) {
+          handlers.onRun(parsed.run);
+        }
+      } catch {
+        // Ignore malformed frame.
+      }
+    };
+    source.addEventListener('snapshot', handleEvent as EventListener);
+    source.addEventListener('stage_update', handleEvent as EventListener);
+    source.addEventListener('run_update', handleEvent as EventListener);
+    source.addEventListener('log', handleEvent as EventListener);
+    source.onerror = () => {
+      handlers.onError?.();
+    };
+    return () => {
+      source.close();
+    };
+  },
 };
 
 export function formatBytes(bytes: number | null | undefined): string {
@@ -317,6 +426,16 @@ export function formatBytes(bytes: number | null | undefined): string {
     i += 1;
   }
   return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || Number.isNaN(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins === 0) return `${secs}s`;
+  return `${mins}m ${secs}s`;
 }
 
 export function formatTimestamp(iso: string | null | undefined): string {
