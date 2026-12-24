@@ -29,19 +29,20 @@ If you already have a placeholder Cloudflare Worker created in the Cloudflare Da
    ```bash
    npx wrangler deploy
    ```
-5. Note your deployed Worker URL (e.g. `https://frameforge-worker.<subdomain>.workers.dev`).
+5. Note your deployed Worker URL (e.g. `https://frameforge-api.<subdomain>.workers.dev`).
 
 ## Option B — Connect via Cloudflare Git Integration
-In Cloudflare Dashboard -> **Workers & Pages** -> your Worker -> **Settings** -> **Build**:
+In Cloudflare Dashboard -> **Workers & Pages** -> `frameforge-api` -> **Settings** -> **Build**:
 - Connect `arafathussain480-cmd/Frameforge`
-- Set Root directory to `cloudflare`
-- Build command: *(none required)*
+- Production branch: `main`
+- Root directory: `cloudflare`
+- Build command: *(empty)*
 - Deploy command: `npx wrangler deploy`
-- Add **Secrets** (`GITHUB_TOKEN`, `FRAMEFORGE_API_KEY`) and **Variables** (`GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`, `GITHUB_WORKFLOW_FILE`, `GITHUB_BRANCH`, `ALLOWED_ORIGINS`).
+- Under **Settings -> Variables and Secrets**, keep **Secrets** (`GITHUB_TOKEN`, `FRAMEFORGE_API_KEY`) and **Variables** (`GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`, `GITHUB_WORKFLOW_FILE`, `GITHUB_BRANCH`, and optional `ALLOWED_ORIGINS`). `keep_vars = true` in `wrangler.toml` prevents Git deploys from overwriting Dashboard-configured variables such as `ALLOWED_ORIGINS`.
 
 ## Connect FrameForge Server to the Deployed Worker
 Set these **server-side** environment variables on your deployed FrameForge Node.js backend (`server.ts`):
-- `CLOUDFLARE_WORKER_URL=https://frameforge-worker.<subdomain>.workers.dev`
+- `CLOUDFLARE_WORKER_URL=https://frameforge-api.<subdomain>.workers.dev`
 - `CLOUDFLARE_WORKER_API_KEY=<same-value-as-FRAMEFORGE_API_KEY>`
 - Optional: `WORKER_PROVIDER=cloudflare` (routes standard Engine Test Lab & Job Queue actions through Cloudflare as well).
 

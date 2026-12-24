@@ -60,7 +60,8 @@ export function resolveConfig(env: CloudflareWorkerEnv): ResolvedConfig {
   const allowedOrigins = (env.ALLOWED_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
+    // Explicitly ignore wildcard origins even if misconfigured in Dashboard
+    .filter((s) => Boolean(s) && s !== '*');
 
   const missing: string[] = [];
   if (!githubToken) missing.push('GITHUB_TOKEN');
@@ -423,7 +424,7 @@ export async function handleWorkerRequest(
     }
 
     const rawText = await request.text();
-    if (rawText.length > MAX_REQUEST_BYTES) {
+    if (new TextEncoder().encode(rawText).byteLength > MAX_REQUEST_BYTES) {
       return jsonResponse({ error: `Request body exceeds ${MAX_REQUEST_BYTES} bytes.` }, 413, corsHeaders);
     }
 
@@ -503,8 +504,14 @@ export async function handleWorkerRequest(
 
       if (dispatchRes.status !== 204) {
         const errBody = await dispatchRes.text().catch(() => '');
+        const hint =
+          dispatchRes.status === 403
+            ? ' Verify GITHUB_TOKEN has "Actions: Read and write" and "Metadata: Read" on this repository.'
+            : dispatchRes.status === 404
+              ? ' Verify GITHUB_REPO_OWNER, GITHUB_REPO_NAME, GITHUB_WORKFLOW_FILE, GITHUB_BRANCH, and repository access for GITHUB_TOKEN.'
+              : '';
         const safeErr = redactSecrets(
-          `GitHub workflow_dispatch rejected (HTTP ${dispatchRes.status})${errBody ? `: ${errBody.slice(0, 220)}` : ''}.`,
+          `GitHub workflow_dispatch rejected (HTTP ${dispatchRes.status})${errBody ? `: ${errBody.slice(0, 220)}` : ''}.${hint}`,
           cfg,
         );
         return jsonResponse(
@@ -774,7 +781,14 @@ export async function handleWorkerRequest(
     try {
       // Strictly confirm artifact belongs to this job's correlated successful run!
       const correlated = await findCorrelatedRun(fetchImpl, cfg, jobId);
-      if (!correlated.run || correlated.run.conclusion !== 'success') {
+      if (correlated.error) {
+        return jsonResponse(
+          { error: correlated.error, rate_limit: correlated.rateLimit },
+          correlated.httpStatus === 403 ? 403 : 502,
+          corsHeaders,
+        );
+      }
+      if (!correlated.run || correlated.run.status !== 'completed' || correlated.run.conclusion !== 'success') {
         return jsonResponse(
           { error: 'Artifact download denied: correlated run is missing or did not succeed.' },
           409,
@@ -799,16 +813,47 @@ export async function handleWorkerRequest(
       }
 
       const zipUrl = `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/artifacts/${encodeURIComponent(artifactId)}/zip`;
-      const zipRes = await fetchWithTimeout(
+      // Handle GitHub's 302 redirect manually so GITHUB_TOKEN is NEVER forwarded
+      // to the pre-signed Azure Blob Storage download URL.
+      const initialRes = await fetchWithTimeout(
         fetchImpl,
         zipUrl,
         {
           method: 'GET',
           headers: githubHeaders(cfg.githubToken),
-          redirect: 'follow',
+          redirect: 'manual',
         },
-        30_000,
+        15_000,
       );
+
+      let zipRes: Response = initialRes;
+      if (initialRes.status >= 300 && initialRes.status < 400) {
+        const location = initialRes.headers.get('Location') ?? '';
+        let redirectUrl: URL;
+        try {
+          redirectUrl = new URL(location);
+        } catch {
+          return jsonResponse({ error: 'GitHub returned an invalid artifact redirect URL.' }, 502, corsHeaders);
+        }
+        const host = redirectUrl.hostname.toLowerCase();
+        const allowedArtifactHost =
+          host.endsWith('.blob.core.windows.net') ||
+          host.endsWith('.githubusercontent.com') ||
+          host === 'api.github.com';
+        if (redirectUrl.protocol !== 'https:' || !allowedArtifactHost) {
+          return jsonResponse({ error: 'Artifact redirect target was rejected by host allowlist.' }, 502, corsHeaders);
+        }
+        zipRes = await fetchWithTimeout(
+          fetchImpl,
+          redirectUrl.toString(),
+          {
+            method: 'GET',
+            redirect: 'follow',
+          },
+          30_000,
+        );
+      }
+
       if (!zipRes.ok) {
         return jsonResponse(
           { error: redactSecrets(`GitHub artifact download failed (HTTP ${zipRes.status}).`, cfg) },

@@ -8,6 +8,9 @@
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import workerEntry from '../cloudflare/worker.js';
 import {
   API_VERSION,
   handleWorkerRequest,
@@ -543,6 +546,235 @@ test('[SIMULATED] Artifact endpoints gate on run success and enforce strict job 
   assert.equal(downloadRes.headers.get('Cache-Control'), 'private, no-store');
   const downloaded = new Uint8Array(await downloadRes.arrayBuffer());
   assert.deepEqual(downloaded, fakeZipBytes);
+});
+
+test('CORS ignores wildcard "*" even if misconfigured in ALLOWED_ORIGINS', async () => {
+  const wildcardEnv: CloudflareWorkerEnv = {
+    ...BASE_ENV,
+    ALLOWED_ORIGINS: '*',
+  };
+  const preflight = await handleWorkerRequest(
+    makeRequest('/api/jobs', {
+      method: 'OPTIONS',
+      headers: { Origin: DISALLOWED_ORIGIN },
+    }, false),
+    wildcardEnv,
+  );
+  assert.equal(preflight.status, 403);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), null);
+
+  const health = await handleWorkerRequest(
+    makeRequest('/health', {
+      method: 'GET',
+      headers: { Origin: DISALLOWED_ORIGIN },
+    }, false),
+    wildcardEnv,
+  );
+  assert.equal(health.headers.get('Access-Control-Allow-Origin'), null);
+  const body = (await health.json()) as { cors_configured: boolean };
+  assert.equal(body.cors_configured, false);
+});
+
+test('POST /api/jobs enforces 64 KB limit using UTF-8 byte length', async () => {
+  // 25,000 euro signs = 25,000 UTF-16 code units (< 64 KB chars) but 75,000 UTF-8 bytes (> 64 KB)
+  const multibyteBody = JSON.stringify({
+    job_id: 'job_utf8_limit',
+    production_mode: '2d_cartoon',
+    action: 'synfig-ffmpeg-smoke-test',
+    project_config: { note: '€'.repeat(25_000) },
+  });
+  assert.ok(multibyteBody.length < 65_536);
+  assert.ok(new TextEncoder().encode(multibyteBody).byteLength > 65_536);
+
+  const res = await handleWorkerRequest(
+    makeRequest('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: multibyteBody,
+    }),
+    BASE_ENV,
+  );
+  assert.equal(res.status, 413);
+});
+
+test('[SIMULATED] POST /api/jobs returns redacted permission/target hints on GitHub 403 and 404', async () => {
+  const mock403: typeof fetch = async () =>
+    new Response(`Resource not accessible (${FAKE_GH_TOKEN})`, { status: 403 });
+  const res403 = await handleWorkerRequest(
+    makeRequest('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        job_id: 'job_403_hint',
+        production_mode: '2d_cartoon',
+        action: 'synfig-ffmpeg-smoke-test',
+      }),
+    }),
+    BASE_ENV,
+    mock403,
+  );
+  assert.equal(res403.status, 403);
+  const raw403 = await res403.text();
+  assert.ok(!raw403.includes(FAKE_GH_TOKEN));
+  assert.ok(raw403.includes('Actions: Read and write'));
+
+  const mock404: typeof fetch = async () => new Response('Not Found', { status: 404 });
+  const res404 = await handleWorkerRequest(
+    makeRequest('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        job_id: 'job_404_hint',
+        production_mode: '2d_cartoon',
+        action: 'synfig-ffmpeg-smoke-test',
+      }),
+    }),
+    BASE_ENV,
+    mock404,
+  );
+  assert.equal(res404.status, 502);
+  const raw404 = await res404.text();
+  assert.ok(raw404.includes('GITHUB_WORKFLOW_FILE'));
+});
+
+test('[SIMULATED] Artifact download handles 302 redirect without forwarding GITHUB_TOKEN and blocks untrusted hosts', async () => {
+  const fakeZipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xaa, 0xbb]);
+  let redirectAuthHeader: string | null = 'UNSET';
+  let redirectLocation = 'https://productionresultssa0.blob.core.windows.net/actions-results/test.zip?sig=signed';
+  let runDiscoveryError = false;
+  let runStatus = 'completed';
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.includes('/runs?')) {
+      if (runDiscoveryError) {
+        return new Response(`Upstream error echoing ${FAKE_GH_TOKEN}`, { status: 500 });
+      }
+      return jsonRes({
+        workflow_runs: [
+          {
+            id: 888,
+            name: 'Frameforge 2D Test · job_redir_01 (synfig-ffmpeg-smoke-test)',
+            display_title: 'Frameforge 2D Test · job_redir_01 (synfig-ffmpeg-smoke-test)',
+            event: 'workflow_dispatch',
+            path: '.github/workflows/engine-test-lab.yml',
+            head_branch: 'main',
+            status: runStatus,
+            conclusion: runStatus === 'completed' ? 'success' : null,
+            created_at: '2026-12-23T20:00:00Z',
+          },
+        ],
+      });
+    }
+    if (url.endsWith('/runs/888/artifacts')) {
+      return jsonRes({
+        artifacts: [
+          {
+            id: 6001,
+            name: 'engine-test-job_redir_01-888',
+            size_in_bytes: fakeZipBytes.byteLength,
+            expired: false,
+          },
+        ],
+      });
+    }
+    if (url.endsWith('/actions/artifacts/6001/zip')) {
+      assert.equal(init?.redirect, 'manual', 'Initial GitHub zip fetch must use redirect: manual');
+      return new Response(null, {
+        status: 302,
+        headers: { Location: redirectLocation },
+      });
+    }
+    if (url.startsWith('https://productionresultssa0.blob.core.windows.net/')) {
+      redirectAuthHeader = new Headers(init?.headers).get('Authorization');
+      return new Response(fakeZipBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/zip' },
+      });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+
+  // Valid Azure Blob 302 redirect -> strips Authorization header
+  const okRes = await handleWorkerRequest(
+    makeRequest('/api/jobs/job_redir_01/artifacts/6001/download', { method: 'GET' }),
+    BASE_ENV,
+    mockFetch,
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(redirectAuthHeader, null, 'GITHUB_TOKEN must NEVER be forwarded to Azure Blob redirect URL');
+  assert.deepEqual(new Uint8Array(await okRes.arrayBuffer()), fakeZipBytes);
+
+  // Untrusted redirect host -> 502 rejected
+  redirectLocation = 'https://attacker.example.com/steal-token.zip';
+  const blockedRes = await handleWorkerRequest(
+    makeRequest('/api/jobs/job_redir_01/artifacts/6001/download', { method: 'GET' }),
+    BASE_ENV,
+    mockFetch,
+  );
+  assert.equal(blockedRes.status, 502);
+
+  // Non-completed run -> 409
+  runStatus = 'in_progress';
+  const runningRes = await handleWorkerRequest(
+    makeRequest('/api/jobs/job_redir_01/artifacts/6001/download', { method: 'GET' }),
+    BASE_ENV,
+    mockFetch,
+  );
+  assert.equal(runningRes.status, 409);
+
+  // Run discovery error -> 502 with redacted message
+  runDiscoveryError = true;
+  const errRes = await handleWorkerRequest(
+    makeRequest('/api/jobs/job_redir_01/artifacts/6001/download', { method: 'GET' }),
+    BASE_ENV,
+    mockFetch,
+  );
+  assert.equal(errRes.status, 502);
+  assert.ok(!(await errRes.text()).includes(FAKE_GH_TOKEN));
+});
+
+test('cloudflare/worker.ts default fetch delegates cleanly to handleWorkerRequest', async () => {
+  const res = await workerEntry.fetch(
+    makeRequest('/health', { method: 'GET' }, false),
+    BASE_ENV,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as Record<string, unknown>;
+  assert.equal(body.status, 'ok');
+  assert.equal(body.api_version, API_VERSION);
+});
+
+test('cloudflare/wrangler.toml and workflow YAML match deployment config with zero paid bindings or secrets', () => {
+  const toml = fs.readFileSync(path.resolve('cloudflare/wrangler.toml'), 'utf8');
+  const activeLines = toml
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+
+  assert.ok(activeLines.includes('name = "frameforge-api"'), 'Worker name must be frameforge-api');
+  assert.ok(activeLines.includes('main = "worker.ts"'), 'Entrypoint must be worker.ts');
+  assert.ok(activeLines.includes('keep_vars = true'), 'keep_vars must be true to preserve Dashboard vars');
+  assert.ok(activeLines.includes('GITHUB_REPO_OWNER = "arafathussain480-cmd"'));
+  assert.ok(activeLines.includes('GITHUB_REPO_NAME = "Frameforge"'));
+  assert.ok(activeLines.includes('GITHUB_WORKFLOW_FILE = "engine-test-lab.yml"'));
+  assert.ok(activeLines.includes('GITHUB_BRANCH = "main"'));
+
+  // Never overwrite ALLOWED_ORIGINS with empty string on Git deploy
+  assert.ok(!activeLines.some((l) => l.startsWith('ALLOWED_ORIGINS =')));
+  // No secrets or paid Cloudflare bindings active
+  assert.ok(!activeLines.some((l) => l.startsWith('GITHUB_TOKEN') || l.startsWith('FRAMEFORGE_API_KEY')));
+  assert.ok(!activeLines.some((l) => l.includes('d1_databases') || l.includes('durable_objects') || l.includes('queues')));
+
+  // Verify workflow file exists with exact dispatch inputs
+  const workflowPath = path.resolve('.github/workflows/engine-test-lab.yml');
+  assert.ok(fs.existsSync(workflowPath));
+  const workflow = fs.readFileSync(workflowPath, 'utf8');
+  assert.ok(workflow.includes('workflow_dispatch:'));
+  assert.ok(workflow.includes('job_id:'));
+  assert.ok(workflow.includes('synfig-ffmpeg-smoke-test'));
+  assert.ok(workflow.includes('probe-only'));
+  assert.ok(workflow.includes('engine-test-${{ inputs.job_id }}-${{ github.run_id }}'));
 });
 
 async function main() {

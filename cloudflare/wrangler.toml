@@ -1,11 +1,12 @@
-name = "frameforge-worker"
+name = "frameforge-api"
 main = "worker.ts"
 compatibility_date = "2025-05-01"
 compatibility_flags = []
+keep_vars = true
 
 # Non-secret environment variables for GitHub Actions automation.
 # Do NOT put GITHUB_TOKEN or FRAMEFORGE_API_KEY in this file.
-# Set secrets via:
+# Set secrets via Cloudflare Dashboard (Settings -> Variables and Secrets) or:
 #   npx wrangler secret put GITHUB_TOKEN
 #   npx wrangler secret put FRAMEFORGE_API_KEY
 [vars]
@@ -13,8 +14,9 @@ GITHUB_REPO_OWNER = "arafathussain480-cmd"
 GITHUB_REPO_NAME = "Frameforge"
 GITHUB_WORKFLOW_FILE = "engine-test-lab.yml"
 GITHUB_BRANCH = "main"
-# Comma-separated exact FrameForge dashboard origins (never use * in production):
-ALLOWED_ORIGINS = ""
+# Configure ALLOWED_ORIGINS in Cloudflare Dashboard (or uncomment below).
+# Use comma-separated exact dashboard origins — never use "*" in production.
+# ALLOWED_ORIGINS = "https://your-dashboard.example.com"
 
 # ------------------------------------------------------------------
 # Optional future persistence & queueing (DO NOT ENABLE AUTOMATICALLY)
