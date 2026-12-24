@@ -26,6 +26,42 @@ export interface ExtractedArtifactResult {
 
 const ALLOWED_BASENAMES = new Set(['test-animation.mp4', 'test-report.json', 'worker.log']);
 const MAX_SINGLE_FILE_BYTES = 40 * 1024 * 1024;
+export const MIN_VALID_MP4_DURATION_SECONDS = 0.5;
+
+export function parseAndValidateMp4Duration(
+  rawDuration: unknown,
+): { valid: true; durationSeconds: number } | { valid: false; durationSeconds: number | null; error: string } {
+  if (rawDuration === undefined || rawDuration === null) {
+    return {
+      valid: false,
+      durationSeconds: null,
+      error: 'ffprobe could not determine video duration (missing or null).',
+    };
+  }
+  if (typeof rawDuration === 'string' && rawDuration.trim() === '') {
+    return {
+      valid: false,
+      durationSeconds: null,
+      error: 'ffprobe returned an empty video duration.',
+    };
+  }
+  const parsed = Number(rawDuration);
+  if (!Number.isFinite(parsed)) {
+    return {
+      valid: false,
+      durationSeconds: null,
+      error: `ffprobe returned an invalid or non-finite video duration (${String(rawDuration)}).`,
+    };
+  }
+  if (parsed <= MIN_VALID_MP4_DURATION_SECONDS) {
+    return {
+      valid: false,
+      durationSeconds: parsed,
+      error: `Video duration must be greater than ${MIN_VALID_MP4_DURATION_SECONDS}s (got ${parsed}s).`,
+    };
+  }
+  return { valid: true, durationSeconds: parsed };
+}
 
 export async function validateMp4WithFfprobe(filePath: string): Promise<NonNullable<ExtractedArtifactResult['mp4Probe']>> {
   const resolved = path.resolve(filePath);
@@ -88,15 +124,15 @@ export async function validateMp4WithFfprobe(filePath: string): Promise<NonNulla
       };
     }
 
-    const durationSeconds = stream.duration ? Number(stream.duration) : null;
-    if (durationSeconds !== null && (!Number.isFinite(durationSeconds) || durationSeconds <= 0.5)) {
+    const durationCheck = parseAndValidateMp4Duration(stream.duration);
+    if (!durationCheck.valid) {
       return {
         valid: false,
         codec: stream.codec_name,
         width: stream.width,
         height: stream.height,
-        durationSeconds,
-        error: `Video duration is too short (${durationSeconds}s).`,
+        durationSeconds: durationCheck.durationSeconds,
+        error: durationCheck.error,
       };
     }
 
@@ -105,7 +141,7 @@ export async function validateMp4WithFfprobe(filePath: string): Promise<NonNulla
       codec: stream.codec_name,
       width: stream.width,
       height: stream.height,
-      durationSeconds,
+      durationSeconds: durationCheck.durationSeconds,
       error: null,
     };
   } catch (error) {

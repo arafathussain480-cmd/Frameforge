@@ -22,6 +22,7 @@ import {
   listWorkerAdapters,
 } from './server/worker/manager.ts';
 import { processArtifactZip } from './server/worker/artifactProcessor.ts';
+import { applyRemotePollStatus, AWAITING_VERIFICATION_LOG, isMp4VerificationComplete } from './server/worker/completionGuard.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -511,19 +512,8 @@ async function createServer() {
       const target = s.jobs.find((j) => j.id === job.id);
       if (!target) return null;
       const now = new Date().toISOString();
-      if (remote.externalRunId) target.externalRunId = remote.externalRunId;
-      if (remote.externalRunUrl) target.externalRunUrl = remote.externalRunUrl;
-      appendLog(target, remote.status === 'failed' ? 'error' : 'info', remote.message);
-      if (remote.found && remote.status !== 'unknown') {
-        target.status = remote.status;
-        if (remote.status === 'completed' || remote.status === 'failed' || remote.status === 'cancelled') {
-          target.completedAt = now;
-        }
-        if (remote.status === 'failed') {
-          target.errorMessage = remote.message;
-        }
-      }
-      target.updatedAt = now;
+      const transition = applyRemotePollStatus(target, remote, now);
+      appendLog(target, transition.logLevel, transition.logMessage);
       return target;
     });
     res.json({ job: updated, remoteStatus: remote });
@@ -623,7 +613,8 @@ async function createServer() {
       appendLog(target, processed.ok ? 'info' : 'error', processed.message);
 
       let storedArtifact: RenderArtifact | null = null;
-      if (processed.mp4StoredFilename && processed.mp4Probe?.valid) {
+      const mp4Verified = isMp4VerificationComplete(processed);
+      if (mp4Verified && processed.mp4StoredFilename && processed.mp4Probe) {
         const existingIdx = s.artifacts.findIndex((a) => a.id === artifactId || a.jobId === target.id);
         storedArtifact = {
           id: artifactId,
@@ -648,15 +639,21 @@ async function createServer() {
         target.status = 'completed';
         target.errorMessage = null;
         target.completedAt = now;
-      } else if (!processed.ok) {
+      } else {
+        // Never mark a render job completed without a downloaded, ffprobe-verified MP4.
+        if (target.status === 'completed') {
+          target.status = 'running';
+          target.completedAt = null;
+        }
         target.errorMessage = processed.message;
       }
       target.updatedAt = now;
       return { job: target, artifact: storedArtifact };
     });
 
+    const verifiedOk = isMp4VerificationComplete(processed);
     res.json({
-      ok: processed.ok,
+      ok: verifiedOk,
       message: processed.message,
       job: result.job,
       artifact: result.artifact,
@@ -828,9 +825,16 @@ async function createServer() {
           job.artifactId = artifactRecord.id;
         }
 
-        job.status = reportStatus;
-        job.errorMessage = report.error;
-        job.completedAt = now;
+        if (job.action === 'synfig-ffmpeg-smoke-test' && reportStatus === 'completed') {
+          // Remote webhook alone cannot complete a render job before local MP4 verification.
+          job.status = 'running';
+          job.completedAt = null;
+          appendLog(job, 'info', AWAITING_VERIFICATION_LOG);
+        } else {
+          job.status = reportStatus;
+          job.errorMessage = report.error;
+          job.completedAt = now;
+        }
       }
 
       return job;
@@ -1009,19 +1013,9 @@ async function createServer() {
     const updated = updateState((s) => {
       const target = s.jobs.find((j) => j.id === job.id);
       if (!target) return null;
-      target.updatedAt = new Date().toISOString();
-      if (status.externalRunId) target.externalRunId = status.externalRunId;
-      if (status.externalRunUrl) target.externalRunUrl = status.externalRunUrl;
-      appendLog(target, status.status === 'failed' ? 'error' : 'info', status.message);
-      if (status.found && status.status !== 'unknown') {
-        target.status = status.status;
-        if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
-          target.completedAt = new Date().toISOString();
-        }
-        if (status.status === 'failed') {
-          target.errorMessage = status.message;
-        }
-      }
+      const now = new Date().toISOString();
+      const transition = applyRemotePollStatus(target, status, now);
+      appendLog(target, transition.logLevel, transition.logMessage);
       return target;
     });
 
@@ -1171,7 +1165,8 @@ async function createServer() {
       appendLog(target, processed.ok ? 'info' : 'error', processed.message);
 
       let storedArtifact: RenderArtifact | null = null;
-      if (processed.mp4StoredFilename && processed.mp4Probe?.valid) {
+      const mp4Verified = isMp4VerificationComplete(processed);
+      if (mp4Verified && processed.mp4StoredFilename && processed.mp4Probe) {
         const existingIdx = s.artifacts.findIndex((a) => a.id === artifactId || a.jobId === target.id);
         storedArtifact = {
           id: artifactId,
@@ -1202,18 +1197,23 @@ async function createServer() {
         target.status = 'completed';
         target.errorMessage = null;
         target.completedAt = now;
-      } else if (!processed.ok) {
+      } else {
         target.errorMessage = processed.message;
         if (remoteStatusLabel === 'failed') {
           target.status = 'failed';
+          target.completedAt = now;
+        } else if (target.status === 'completed') {
+          target.status = 'running';
+          target.completedAt = null;
         }
       }
       target.updatedAt = now;
       return { job: target, artifact: storedArtifact };
     });
 
+    const verifiedOk = isMp4VerificationComplete(processed);
     res.json({
-      ok: processed.ok,
+      ok: verifiedOk,
       message: processed.message,
       job: result.job,
       artifact: result.artifact,
