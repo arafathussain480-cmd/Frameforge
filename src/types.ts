@@ -327,3 +327,82 @@ export interface SetupBundle {
   optionalServerEnvVars: string[];
   githubRepoSecrets: string[];
 }
+
+export interface StorageProviderSummary {
+  provider: 'cloudinary' | 'local';
+  configured: boolean;
+  durable: boolean;
+  freeTierSummary: string;
+  missingEnvVars: string[];
+  notes: string;
+}
+
+export type PublishPlatform = 'youtube' | 'facebook_page' | 'facebook_reel' | 'manual_package';
+
+export interface PublishingProviderSummary {
+  platform: PublishPlatform;
+  configured: boolean;
+  missingEnvVars: string[];
+  requiresExplicitOwnerAuthorization: boolean;
+  notes: string;
+}
+
+export interface FacebookPageInfo {
+  id: string;
+  name: string;
+  category: string | null;
+  tasks: string[];
+  canPublish: boolean;
+}
+
+export interface FacebookConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  needsReauthorization: boolean;
+  expiresAt: string | null;
+  expiresInSeconds: number | null;
+  selectedPageId: string | null;
+  pages: FacebookPageInfo[];
+  missingEnvVars: string[];
+  requiredScopes: string[];
+  callbackPath: string;
+  encryptionConfigured: boolean;
+  graphApiVersion: string;
+  note: string;
+}
+
+export interface PublishDestinationResult {
+  platform: PublishPlatform;
+  status: 'pending' | 'published' | 'scheduled' | 'failed' | 'skipped';
+  pageId: string | null;
+  pageName: string | null;
+  postId: string | null;
+  postUrl: string | null;
+  attempts: number;
+  error: string | null;
+  publishedAt: string | null;
+}
+
+export interface PublishJobRecord {
+  id: string;
+  idempotencyKey: string;
+  ownerUserId: string;
+  artifactId: string | null;
+  videoUrl: string;
+  storageProvider: 'cloudinary' | 'local';
+  title: string;
+  description: string;
+  caption: string;
+  hashtags: string[];
+  thumbnailUrl: string | null;
+  scheduledPublishTime: string | null;
+  facebookPageId: string | null;
+  destinations: PublishPlatform[];
+  results: PublishDestinationResult[];
+  overallStatus: 'pending' | 'completed' | 'partial_failed' | 'failed';
+  retryCount: number;
+  ownerAuthorized: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+

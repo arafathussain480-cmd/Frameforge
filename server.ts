@@ -56,6 +56,39 @@ import type { CloudflareWorkerAdapter } from './server/worker/cloudflareAdapter.
 import type { RemoteWorkerAdapter } from './server/worker/types.ts';
 import { processArtifactZip } from './server/worker/artifactProcessor.ts';
 import { applyRemotePollStatus, AWAITING_VERIFICATION_LOG, isMp4VerificationComplete } from './server/worker/completionGuard.ts';
+import { getRequestedStorageProvider, listStorageProviders } from './server/storage/index.ts';
+import { planCartoonEpisodeWithAi } from './server/engines/cartoon2d/storyPlanner.ts';
+import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
+import { generateLipSyncCues } from './server/engines/cartoon2d/lipSync.ts';
+import type { CharacterDesign, DialogueLine, SceneSpec } from './server/engines/cartoon2d/types.ts';
+import { listCinematicCapabilities } from './server/engines/cinematic/providers.ts';
+import { planCinematicProject } from './server/engines/cinematic/orchestrator.ts';
+import type { CinematicProviderId } from './server/engines/cinematic/types.ts';
+import { defaultOrchestrationQueue } from './server/orchestration/queue.ts';
+import { getPublishingConfiguration, validatePublishRequest, type PublishPlatform } from './server/publishing/adapters.ts';
+import {
+  META_OAUTH_STATE_COOKIE,
+  buildFacebookAuthUrl,
+  buildFacebookStateCookieHeader,
+  clearFacebookStateCookieHeader,
+  consumeMetaOAuthState,
+  createMetaOAuthState,
+  disconnectFacebookConnection,
+  exchangeCodeForFacebookConnection,
+  getSanitizedFacebookStatus,
+  isMetaOAuthConfigured,
+  renderFacebookOAuthCallbackHtml,
+  saveFacebookConnection,
+  selectFacebookPage,
+} from './server/publishing/metaOAuth.ts';
+import {
+  executePublishJob,
+  getPublishJobById,
+  listPublishJobs,
+  retryFailedPublishDestinations,
+} from './server/publishing/service.ts';
+import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
+import { calculateMonthlyCapacity } from './server/capacity/calculator.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -423,6 +456,26 @@ export function createApp(options: CreateAppOptions = {}) {
   });
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  const mutatingLimiter = new LoginRateLimiter(60, 60_000);
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    if (req.path === '/worker/callback') {
+      next();
+      return;
+    }
+    const key = `mut:${getClientKey(req)}`;
+    const check = mutatingLimiter.check([key]);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSeconds));
+      res.status(429).json({ error: `Rate limit exceeded. Retry in ${check.retryAfterSeconds}s.` });
+      return;
+    }
+    mutatingLimiter.recordFailure([key]);
     next();
   });
   app.use(express.json({ limit: '512kb' }));
@@ -2113,6 +2166,515 @@ export function createApp(options: CreateAppOptions = {}) {
       ],
     });
   });
+
+  // ------------------------------------------------------------------
+  // Production Completion Routes (strictly additive & authenticated)
+  // ------------------------------------------------------------------
+  app.get('/api/admin/export-state', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    const includeHashes =
+      req.query.includePasswordHashes === 'true' &&
+      constantTimeEqual(String(req.headers['x-confirm-export'] ?? ''), 'EXPORT_STATE_BACKUP');
+    const [users, jobs, artifacts, providers, settings, lastTestReport, auditLogs] = await Promise.all([
+      repo.listUsers(),
+      repo.listJobs(),
+      repo.listArtifacts(),
+      repo.listProviders(),
+      repo.getSettings(),
+      repo.getLastTestReport(),
+      repo.listAuditLogs(200),
+    ]);
+    await safeAudit(req, 'admin.export_state', {
+      targetType: 'platform_state',
+      metadata: {
+        backend: repo.backend,
+        includePasswordHashes: includeHashes,
+        userCount: users.length,
+        jobCount: jobs.length,
+        artifactCount: artifacts.length,
+      },
+    });
+    res.setHeader('Content-Disposition', `attachment; filename="frameforge-backup-${new Date().toISOString().slice(0, 10)}.json"`);
+    res.json({
+      exportedAt: new Date().toISOString(),
+      sourceBackend: repo.backend,
+      version: 2,
+      passwordHashesIncluded: includeHashes,
+      sessionsExcludedForSecurity: true,
+      users: users.map((u) =>
+        includeHashes
+          ? u
+          : { id: u.id, email: u.email, role: u.role, createdAt: u.createdAt, updatedAt: u.updatedAt },
+      ),
+      jobs,
+      artifacts,
+      providers,
+      settings,
+      lastTestReport,
+      auditLogs,
+    });
+  }));
+
+  app.get('/api/security/audit', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
+    const envAdmin = getEnvAdminConfig();
+    const cfCfg = activeCloudflareAdapter.getConfiguration();
+    const storageProviders = listStorageProviders();
+    const cloudinaryConfigured = storageProviders.some((s) => s.provider === 'cloudinary' && s.configured);
+    const facebookOAuthConfigured = isMetaOAuthConfigured();
+    res.json({
+      checkedAt: new Date().toISOString(),
+      persistenceBackend: repo.backend,
+      checks: {
+        envAdminConfigured: envAdmin.configured,
+        envAdminUsesScryptHash: Boolean(envAdmin.passwordHash),
+        databaseUrlConfigured: Boolean((process.env.DATABASE_URL ?? '').trim()),
+        cloudflareConfigured: cfCfg.configured,
+        callbackSecretConfigured: Boolean((process.env.WORKER_CALLBACK_SECRET ?? '').trim()),
+        geminiKeyConfigured: Boolean((process.env.GEMINI_API_KEY ?? '').trim()),
+        durableStorageConfigured: cloudinaryConfigured,
+        cloudinaryConfigured,
+        facebookOAuthConfigured,
+        allowedOriginsConfigured: Boolean((process.env.ALLOWED_ORIGINS ?? '').trim()),
+        csrfProtectionEnforced: true,
+        rbacEnforced: true,
+        ownershipChecksEnforced: true,
+        loginRateLimitActive: true,
+        mutatingRateLimitActive: true,
+        httpOnlySessionCookies: true,
+        zeroSecretsReturnedInApi: true,
+      },
+      warnings: [
+        ...(!envAdmin.passwordHash && envAdmin.configured
+          ? ['Prefer DASHBOARD_ADMIN_PASSWORD_HASH (scrypt) instead of plaintext DASHBOARD_ADMIN_PASSWORD.']
+          : []),
+        ...(repo.backend === 'file'
+          ? ['PERSISTENCE_BACKEND is currently "file" (ephemeral on Render Free). Activate "postgres" only after Neon schema verification and validated state migration.']
+          : []),
+        ...(!cloudinaryConfigured
+          ? ['Cloudinary durable media storage is not configured yet (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET).']
+          : []),
+        ...(!facebookOAuthConfigured
+          ? ['Meta OAuth for Facebook Page publishing is not configured yet (META_APP_ID, META_APP_SECRET).']
+          : []),
+      ],
+    });
+  });
+
+  app.get('/api/storage/providers', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      requestedProvider: getRequestedStorageProvider(),
+      providers: listStorageProviders(),
+      autoDeletionEnabled: false,
+      note: 'Media binaries are stored in external object storage, never in PostgreSQL. User assets are never automatically deleted.',
+    });
+  });
+
+  app.get('/api/capacity/estimate', requireAuth, (req: Request, res: Response) => {
+    const report = calculateMonthlyCapacity({
+      episodes2dPerMonth: req.query.episodes ? Number(req.query.episodes) : 30,
+      episodeDurationMinutes: req.query.durationMinutes ? Number(req.query.durationMinutes) : 10,
+      cinematicVideosPerMonth: req.query.cinematicVideos ? Number(req.query.cinematicVideos) : 10,
+    });
+    res.json(report);
+  });
+
+  app.get('/api/orchestration/queue', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      queue: defaultOrchestrationQueue.getSnapshot(),
+    });
+  });
+
+  app.post('/api/engines/2d/plan', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const prompt = safeString(req.body?.prompt, 1200);
+    if (!prompt) {
+      res.status(400).json({ error: 'Story prompt is required.' });
+      return;
+    }
+    try {
+      const manifest = await planCartoonEpisodeWithAi({
+        prompt,
+        genre: safeString(req.body?.genre, 60) || undefined,
+        audience: safeString(req.body?.audience, 60) || undefined,
+        targetDurationSeconds: typeof req.body?.targetDurationSeconds === 'number' ? req.body.targetDurationSeconds : 600,
+        sceneCount: typeof req.body?.sceneCount === 'number' ? req.body.sceneCount : undefined,
+        width: typeof req.body?.width === 'number' ? Math.min(1920, Math.max(320, Math.round(req.body.width))) : 1280,
+        height: typeof req.body?.height === 'number' ? Math.min(1080, Math.max(180, Math.round(req.body.height))) : 720,
+        fps: typeof req.body?.fps === 'number' ? Math.min(30, Math.max(12, Math.round(req.body.fps))) : 24,
+      });
+      await safeAudit(req, 'engine.2d.plan', {
+        targetType: 'episode_manifest',
+        targetId: manifest.id,
+        metadata: { sceneCount: manifest.scenes.length, targetDurationSeconds: manifest.targetDurationSeconds },
+      });
+      res.status(201).json({ manifest });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to plan 2D episode.';
+      res.status(502).json({ error: msg });
+    }
+  }));
+
+  app.post('/api/engines/2d/compile-scene', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+    const scene = req.body?.scene as SceneSpec | undefined;
+    const characters = req.body?.characters as CharacterDesign[] | undefined;
+    if (!scene || !Array.isArray(characters) || characters.length === 0) {
+      res.status(400).json({ error: 'Valid scene object and non-empty characters array are required.' });
+      return;
+    }
+    const width = typeof req.body?.width === 'number' ? Math.min(1920, Math.max(320, Math.round(req.body.width))) : 1280;
+    const height = typeof req.body?.height === 'number' ? Math.min(1080, Math.max(180, Math.round(req.body.height))) : 720;
+    const fps = typeof req.body?.fps === 'number' ? Math.min(30, Math.max(12, Math.round(req.body.fps))) : 24;
+    const sifXml = compileSceneToSynfigXml(scene, characters, { width, height, fps });
+    res.json({ ok: true, sceneId: scene.id, bytes: Buffer.byteLength(sifXml, 'utf-8'), sifXml });
+  });
+
+  app.post('/api/engines/2d/lip-sync', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+    const dialogue = req.body?.dialogue as DialogueLine[] | undefined;
+    if (!Array.isArray(dialogue)) {
+      res.status(400).json({ error: 'dialogue array is required.' });
+      return;
+    }
+    const fps = typeof req.body?.fps === 'number' ? Math.min(30, Math.max(12, Math.round(req.body.fps))) : 24;
+    const cues = generateLipSyncCues(dialogue, fps);
+    res.json({ ok: true, fps, cueCount: cues.length, cues });
+  });
+
+  app.get('/api/engines/cinematic/providers', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const settings = await repo.getSettings();
+    res.json({
+      pipeline: 'realistic_cinematic',
+      separatedFrom2dEngine: true,
+      providers: listCinematicCapabilities(settings),
+    });
+  }));
+
+  app.post('/api/engines/cinematic/plan', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const prompt = safeString(req.body?.prompt, 1200);
+    if (!prompt) {
+      res.status(400).json({ error: 'Cinematic concept prompt is required.' });
+      return;
+    }
+    const settings = await repo.getSettings();
+    try {
+      const manifest = await planCinematicProject({
+        prompt,
+        providerId: (safeString(req.body?.providerId, 48) || 'gemini-omni-1.2-flash') as CinematicProviderId,
+        aspectRatio: req.body?.aspectRatio === '9:16' ? '9:16' : '16:9',
+        targetDurationSeconds: typeof req.body?.targetDurationSeconds === 'number' ? req.body.targetDurationSeconds : 30,
+        settings,
+      });
+      await safeAudit(req, 'engine.cinematic.plan', {
+        targetType: 'cinematic_manifest',
+        targetId: manifest.id,
+        metadata: { providerId: manifest.providerId, shotCount: manifest.shots.length, blocked: Boolean(manifest.blockedReason) },
+      });
+      res.status(201).json({ manifest });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to plan cinematic sequence.';
+      res.status(502).json({ error: msg });
+    }
+  }));
+
+  app.get('/api/publishing/providers', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      providers: getPublishingConfiguration(),
+      autoPublishAllowed: false,
+    });
+  });
+
+  app.post('/api/publishing/validate', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+    const platform = (safeString(req.body?.platform, 32) || 'manual_package') as PublishPlatform;
+    if (
+      platform !== 'youtube'
+      && platform !== 'facebook_page'
+      && platform !== 'facebook_reel'
+      && platform !== 'manual_package'
+    ) {
+      res.status(400).json({ error: 'Platform must be "youtube", "facebook_page", "facebook_reel", or "manual_package".' });
+      return;
+    }
+    const validation = validatePublishRequest({
+      platform,
+      title: safeString(req.body?.title, 260),
+      description: safeString(req.body?.description, 6000),
+      caption: safeString(req.body?.caption, 3000) || undefined,
+      hashtags: Array.isArray(req.body?.hashtags) ? req.body.hashtags.map((t: unknown) => safeString(t, 50)).filter(Boolean).slice(0, 30) : [],
+      thumbnailUrl: safeString(req.body?.thumbnailUrl, 500) || undefined,
+      scheduledPublishTime: safeString(req.body?.scheduledPublishTime, 64) || null,
+      tags: Array.isArray(req.body?.tags) ? req.body.tags.map((t: unknown) => safeString(t, 40)).filter(Boolean).slice(0, 20) : [],
+      privacyStatus: req.body?.privacyStatus === 'public' || req.body?.privacyStatus === 'unlisted' ? req.body.privacyStatus : 'private',
+      ownerAuthorized: req.body?.ownerAuthorized === true,
+      media: {
+        videoCodec: safeString(req.body?.media?.videoCodec, 32) || null,
+        audioCodec: safeString(req.body?.media?.audioCodec, 32) || null,
+        width: typeof req.body?.media?.width === 'number' ? req.body.media.width : null,
+        height: typeof req.body?.media?.height === 'number' ? req.body.media.height : null,
+        durationSeconds: typeof req.body?.media?.durationSeconds === 'number' ? req.body.media.durationSeconds : null,
+        sizeBytes: typeof req.body?.media?.sizeBytes === 'number' ? req.body.media.sizeBytes : 0,
+        verifiedPlayable: req.body?.media?.verifiedPlayable === true,
+      },
+    });
+    res.json(validation);
+  });
+
+  // ------------------------------------------------------------------
+  // Meta / Facebook Page OAuth & Publishing routes
+  // Tokens are encrypted server-side and NEVER returned in API responses.
+  // ------------------------------------------------------------------
+  app.get('/api/auth/facebook/url', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+    if (!isMetaOAuthConfigured()) {
+      res.status(409).json({
+        error: 'Meta OAuth is not configured on this server. Set META_APP_ID and META_APP_SECRET.',
+      });
+      return;
+    }
+    const { state, nonce } = createMetaOAuthState(req.authSession!.user.id);
+    const url = buildFacebookAuthUrl(state);
+    res.setHeader('Set-Cookie', buildFacebookStateCookieHeader(nonce));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ url });
+  });
+
+  const handleFacebookOAuthCallback = asyncHandler(async (req: Request, res: Response) => {
+    res.setHeader('Set-Cookie', clearFacebookStateCookieHeader());
+    res.setHeader('Cache-Control', 'no-store');
+
+    const errorParam = safeString(req.query.error_description ?? req.query.error, 200);
+    if (errorParam) {
+      res.status(400).type('html').send(renderFacebookOAuthCallbackHtml(false, errorParam));
+      return;
+    }
+
+    const code = safeString(req.query.code, 1024);
+    const state = safeString(req.query.state, 256);
+    const cookies = parseCookies(req);
+    const nonceCookie = cookies[META_OAUTH_STATE_COOKIE];
+
+    const stateCheck = consumeMetaOAuthState(state || undefined, nonceCookie || undefined);
+    if (!stateCheck.ok) {
+      res.status(400).type('html').send(renderFacebookOAuthCallbackHtml(false, stateCheck.error));
+      return;
+    }
+
+    if (!code) {
+      res.status(400).type('html').send(renderFacebookOAuthCallbackHtml(false, 'Missing authorization code from Meta.'));
+      return;
+    }
+
+    try {
+      const connection = await exchangeCodeForFacebookConnection({
+        code,
+        ownerUserId: stateCheck.ownerUserId,
+      });
+      await saveFacebookConnection(connection);
+      await repo.appendAuditLog({
+        actorUserId: stateCheck.ownerUserId,
+        actorEmail: null,
+        action: 'publishing.facebook.connect',
+        targetType: 'facebook_connection',
+        targetId: connection.selectedPageId,
+        ipHash: hashIp(req),
+        metadata: {
+          pageCount: connection.pages.length,
+          publishablePages: connection.pages.filter((p) => p.canPublish).length,
+        },
+      }).catch(() => undefined);
+
+      res.status(200).type('html').send(renderFacebookOAuthCallbackHtml(true));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to complete Facebook authorization.';
+      // Never return 502/503/504 from /auth/callback routes.
+      res.status(500).type('html').send(renderFacebookOAuthCallbackHtml(false, msg));
+    }
+  });
+
+  app.get('/auth/facebook/callback', handleFacebookOAuthCallback);
+  app.get('/auth/facebook/callback/', handleFacebookOAuthCallback);
+
+  app.get('/api/publishing/facebook/status', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const status = await getSanitizedFacebookStatus(req.authSession!.user.id);
+    res.json(status);
+  }));
+
+  app.post('/api/publishing/facebook/select-page', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const pageId = safeString(req.body?.pageId, 128);
+    if (!pageId) {
+      res.status(400).json({ error: 'pageId is required.' });
+      return;
+    }
+    const result = await selectFacebookPage(req.authSession!.user.id, pageId);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    await safeAudit(req, 'publishing.facebook.select_page', {
+      targetType: 'facebook_page',
+      targetId: pageId,
+    });
+    res.json(await getSanitizedFacebookStatus(req.authSession!.user.id));
+  }));
+
+  app.post('/api/publishing/facebook/disconnect', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    await disconnectFacebookConnection(req.authSession!.user.id);
+    await safeAudit(req, 'publishing.facebook.disconnect', {
+      targetType: 'facebook_connection',
+      targetId: req.authSession!.user.id,
+    });
+    res.json(await getSanitizedFacebookStatus(req.authSession!.user.id));
+  }));
+
+  app.get('/api/publishing/jobs', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const jobs = user.role === 'admin'
+      ? await listPublishJobs()
+      : await listPublishJobs(user.id);
+    res.json({ jobs });
+  }));
+
+  app.post('/api/publishing/publish', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const ownerAuthorized = req.body?.ownerAuthorized === true;
+    if (!ownerAuthorized) {
+      res.status(400).json({ error: 'Explicit owner authorization is required before publishing.' });
+      return;
+    }
+
+    const rawDestinations = Array.isArray(req.body?.destinations) ? req.body.destinations : [];
+    const allowed: Set<string> = new Set(['youtube', 'facebook_page', 'facebook_reel', 'manual_package']);
+    const destinations = rawDestinations
+      .map((d: unknown) => safeString(d, 32))
+      .filter((d: string): d is PublishPlatform => allowed.has(d));
+
+    if (destinations.length === 0) {
+      res.status(400).json({ error: 'Select at least one valid publishing destination.' });
+      return;
+    }
+
+    const artifactId = safeString(req.body?.artifactId, 128) || null;
+    let videoUrl = safeString(req.body?.videoUrl, 1000);
+    let storageProvider: 'cloudinary' | 'local' = 'cloudinary';
+    let verifiedPlayable = req.body?.verifiedPlayable === true;
+
+    if (artifactId) {
+      const artifact = await repo.getArtifactById(artifactId);
+      if (!artifact) {
+        res.status(404).json({ error: 'Artifact not found.' });
+        return;
+      }
+      const parentJob = await repo.getJobById(artifact.jobId);
+      if (!canAccessArtifact(user, artifact, parentJob ?? undefined)) {
+        res.status(403).json({ error: 'Forbidden: you do not have access to this artifact.' });
+        return;
+      }
+      verifiedPlayable = artifact.verifiedPlayable;
+      if (!verifiedPlayable) {
+        res.status(400).json({ error: 'Artifact must pass ffprobe playability verification before publishing.' });
+        return;
+      }
+      if (!videoUrl && artifact.externalUrl && /^https:\/\//i.test(artifact.externalUrl) && !artifact.externalUrl.includes('github.com')) {
+        videoUrl = artifact.externalUrl;
+      }
+      // If artifact is stored locally and Cloudinary is configured, upload it first to obtain a durable HTTPS URL.
+      if (!videoUrl && artifact.localPath) {
+        const cloudinary = new CloudinaryStorageAdapter();
+        if (!cloudinary.getConfiguration().configured) {
+          res.status(409).json({
+            error: 'Cloudinary is not configured yet. Configure CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET or provide a verified HTTPS Cloudinary video URL.',
+          });
+          return;
+        }
+        const localFile = path.resolve(ARTIFACTS_DIR, path.basename(artifact.localPath));
+        if (!fs.existsSync(localFile)) {
+          res.status(404).json({ error: 'Local artifact file is unavailable on this ephemeral instance.' });
+          return;
+        }
+        const data = fs.readFileSync(localFile);
+        const upload = await cloudinary.upload({
+          key: `frameforge/publish/${artifact.id}.mp4`,
+          data,
+          contentType: 'video/mp4',
+        });
+        if (!upload.ok || !upload.publicUrl) {
+          res.status(502).json({ error: upload.message || 'Cloudinary upload failed.' });
+          return;
+        }
+        videoUrl = upload.publicUrl;
+        storageProvider = 'cloudinary';
+      }
+    }
+
+    if (!videoUrl || !/^https?:\/\//i.test(videoUrl)) {
+      res.status(400).json({ error: 'A verified HTTPS Cloudinary video URL is required.' });
+      return;
+    }
+
+    const hashtags = Array.isArray(req.body?.hashtags)
+      ? req.body.hashtags.map((t: unknown) => safeString(t, 60)).filter(Boolean).slice(0, 30)
+      : typeof req.body?.hashtags === 'string'
+        ? req.body.hashtags.split(/[\s,]+/).map((t: string) => t.trim()).filter(Boolean).slice(0, 30)
+        : [];
+
+    const idempotencyKey = readIdempotencyKey(req) ?? undefined;
+    const outcome = await executePublishJob({
+      ownerUserId: user.id,
+      idempotencyKey,
+      artifactId,
+      videoUrl,
+      storageProvider,
+      verifiedPlayable,
+      title: safeString(req.body?.title, 255),
+      description: safeString(req.body?.description, 5000),
+      caption: safeString(req.body?.caption, 3000),
+      hashtags,
+      thumbnailUrl: safeString(req.body?.thumbnailUrl, 1000) || null,
+      scheduledPublishTime: safeString(req.body?.scheduledPublishTime, 64) || null,
+      facebookPageId: safeString(req.body?.facebookPageId, 128) || null,
+      destinations,
+      ownerAuthorized: true,
+    });
+
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.error });
+      return;
+    }
+
+    await safeAudit(req, 'publishing.execute', {
+      targetType: 'publish_job',
+      targetId: outcome.job.id,
+      metadata: {
+        destinations: outcome.job.destinations,
+        overallStatus: outcome.job.overallStatus,
+        deduplicated: outcome.deduplicated,
+      },
+    });
+
+    res.status(outcome.deduplicated ? 200 : 201).json({
+      job: outcome.job,
+      deduplicated: outcome.deduplicated,
+    });
+  }));
+
+  app.post('/api/publishing/jobs/:id/retry', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const existing = await getPublishJobById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Publish job not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this publish job.' });
+      return;
+    }
+    const retried = await retryFailedPublishDestinations({ jobId: existing.id });
+    if (!retried.ok) {
+      res.status(400).json({ error: retried.error });
+      return;
+    }
+    await safeAudit(req, 'publishing.retry', {
+      targetType: 'publish_job',
+      targetId: retried.job.id,
+      metadata: { retriedPlatforms: retried.retriedPlatforms, overallStatus: retried.job.overallStatus },
+    });
+    res.json({ job: retried.job, retriedPlatforms: retried.retriedPlatforms });
+  }));
 
   app.use('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.' });

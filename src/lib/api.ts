@@ -10,6 +10,11 @@ import type {
   SetupBundle,
   StorageStats,
   CloudflareHealthResult,
+  FacebookConnectionStatus,
+  PublishJobRecord,
+  PublishPlatform,
+  PublishingProviderSummary,
+  StorageProviderSummary,
   SystemStatus,
   WorkerAvailabilityResult,
   WorkerConfigurationSummary,
@@ -249,6 +254,56 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getSetupBundle: () => requestJson<SetupBundle>('/api/worker/setup-bundle'),
+  getStorageProviders: () =>
+    requestJson<{
+      requestedProvider: string;
+      providers: StorageProviderSummary[];
+      autoDeletionEnabled: boolean;
+      note: string;
+    }>('/api/storage/providers'),
+  getPublishingProviders: () =>
+    requestJson<{ providers: PublishingProviderSummary[]; autoPublishAllowed: boolean }>(
+      '/api/publishing/providers',
+    ),
+  getFacebookStatus: () =>
+    requestJson<FacebookConnectionStatus>('/api/publishing/facebook/status'),
+  getFacebookAuthUrl: () =>
+    requestJson<{ url: string }>('/api/auth/facebook/url'),
+  selectFacebookPage: (pageId: string) =>
+    requestJson<FacebookConnectionStatus>('/api/publishing/facebook/select-page', {
+      method: 'POST',
+      body: JSON.stringify({ pageId }),
+    }),
+  disconnectFacebook: () =>
+    requestJson<FacebookConnectionStatus>('/api/publishing/facebook/disconnect', {
+      method: 'POST',
+    }),
+  getPublishJobs: () =>
+    requestJson<{ jobs: PublishJobRecord[] }>('/api/publishing/jobs'),
+  executePublish: (payload: {
+    idempotencyKey?: string;
+    artifactId?: string | null;
+    videoUrl?: string;
+    verifiedPlayable?: boolean;
+    title: string;
+    description?: string;
+    caption?: string;
+    hashtags?: string[];
+    thumbnailUrl?: string | null;
+    scheduledPublishTime?: string | null;
+    facebookPageId?: string | null;
+    destinations: PublishPlatform[];
+    ownerAuthorized: boolean;
+  }) =>
+    requestJson<{ job: PublishJobRecord; deduplicated: boolean }>('/api/publishing/publish', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  retryPublishJob: (id: string) =>
+    requestJson<{ job: PublishJobRecord; retriedPlatforms: PublishPlatform[] }>(
+      `/api/publishing/jobs/${encodeURIComponent(id)}/retry`,
+      { method: 'POST' },
+    ),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

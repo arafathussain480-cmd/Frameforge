@@ -1,0 +1,189 @@
+import crypto from 'node:crypto';
+import { GoogleGenAI } from '@google/genai';
+import { getCinematicProvider } from './providers.ts';
+import type {
+  CinematicCharacterSheet,
+  CinematicProjectManifest,
+  CinematicProviderId,
+  CinematicShotPlan,
+} from './types.ts';
+
+// Shared server-side Gemini client for free-tier-eligible cinematic shot planning (text only).
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const CINEMATIC_PLAN_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    logline: { type: 'string' },
+    characters: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          wardrobe: { type: 'string' },
+          appearanceAnchor: { type: 'string' },
+          lightingStyle: { type: 'string' },
+          voiceId: { type: 'string' },
+        },
+        required: ['id', 'name', 'wardrobe', 'appearanceAnchor', 'lightingStyle', 'voiceId'],
+      },
+    },
+    shots: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          durationSeconds: { type: 'number' },
+          location: { type: 'string' },
+          cameraLens: { type: 'string' },
+          cameraMovement: { type: 'string' },
+          lighting: { type: 'string' },
+          subjectAction: { type: 'string' },
+          characterIds: { type: 'array', items: { type: 'string' } },
+          visualPrompt: { type: 'string' },
+          negativePrompt: { type: 'string' },
+          dialogueText: { type: 'string' },
+          speakerId: { type: 'string' },
+        },
+        required: ['durationSeconds', 'location', 'cameraLens', 'cameraMovement', 'lighting', 'subjectAction', 'visualPrompt'],
+      },
+    },
+  },
+  required: ['title', 'logline', 'characters', 'shots'],
+};
+
+/**
+ * Plans a separate photorealistic live-action-style cinematic video project (text shot list +
+ * character continuity sheets). Strictly separated from the 2D Synfig pipeline and never
+ * triggers paid video generation calls without explicit admin approval.
+ */
+export async function planCinematicProject(input: {
+  prompt: string;
+  providerId?: CinematicProviderId;
+  aspectRatio?: '16:9' | '9:16';
+  targetDurationSeconds?: number;
+  settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
+}): Promise<CinematicProjectManifest> {
+  if (!(process.env.GEMINI_API_KEY ?? '').trim()) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+
+  const providerId: CinematicProviderId = input.providerId ?? 'gemini-omni-1.2-flash';
+  const provider = getCinematicProvider(providerId);
+  if (!provider) {
+    throw new Error(`Unknown cinematic provider: ${providerId}`);
+  }
+  const capability = provider.getCapability(input.settings);
+  const targetSec = Math.max(5, Math.min(180, Math.round(input.targetDurationSeconds ?? 30)));
+  const maxShotSec = capability.maxClipDurationSeconds;
+  const shotCount = Math.max(1, Math.min(20, Math.ceil(targetSec / Math.max(3, maxShotSec))));
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction: [
+      'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
+      'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
+      `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
+    ].join(' '),
+    input: [
+      `Concept: ${input.prompt.trim().slice(0, 1200)}`,
+      `Aspect ratio: ${input.aspectRatio ?? '16:9'}`,
+      `Target duration: ${targetSec}s across ~${shotCount} shots.`,
+    ].join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: CINEMATIC_PLAN_SCHEMA,
+    },
+    store: false,
+  });
+
+  const text = interaction.output_text?.trim();
+  if (!text) throw new Error('Cinematic planner returned an empty response.');
+
+  const parsed = JSON.parse(text) as Record<string, unknown>;
+  const rawChars = Array.isArray(parsed.characters) ? parsed.characters : [];
+  const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] as const;
+
+  const characters: CinematicCharacterSheet[] = rawChars.slice(0, 6).map((c, idx) => {
+    const o = (c ?? {}) as Record<string, unknown>;
+    const v = String(o.voiceId ?? 'Kore');
+    return {
+      id: String(o.id ?? `lead_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || `lead_${idx + 1}`,
+      name: String(o.name ?? `Actor ${idx + 1}`).slice(0, 60),
+      wardrobe: String(o.wardrobe ?? '').slice(0, 240),
+      appearanceAnchor: String(o.appearanceAnchor ?? '').slice(0, 300),
+      lightingStyle: String(o.lightingStyle ?? 'Natural cinematic key light').slice(0, 140),
+      voiceId: (validVoices as readonly string[]).includes(v) ? (v as CinematicCharacterSheet['voiceId']) : validVoices[idx % validVoices.length],
+    };
+  });
+
+  const blockedReason =
+    capability.availability === 'paid_only_blocked'
+      ? `Video generation blocked: ${capability.displayName} requires paid API credits and administrator approval.`
+      : capability.availability === 'not_configured'
+        ? `Video generation blocked: missing server env vars (${capability.missingEnvVars.join(', ')}).`
+        : null;
+
+  const shotStatus: CinematicShotPlan['status'] =
+    capability.availability === 'paid_only_blocked'
+      ? 'blocked_paid_required'
+      : capability.availability === 'not_configured'
+        ? 'blocked_not_configured'
+        : 'planned';
+
+  const rawShots = Array.isArray(parsed.shots) ? parsed.shots : [];
+  const shots: CinematicShotPlan[] = rawShots.slice(0, 24).map((s, idx) => {
+    const o = (s ?? {}) as Record<string, unknown>;
+    return {
+      id: `shot_${String(idx + 1).padStart(2, '0')}`,
+      index: idx + 1,
+      durationSeconds: Math.max(2, Math.min(maxShotSec, Number(o.durationSeconds ?? 5) || 5)),
+      location: String(o.location ?? '').slice(0, 140),
+      cameraLens: String(o.cameraLens ?? '35mm').slice(0, 60),
+      cameraMovement: String(o.cameraMovement ?? 'Slow dolly in').slice(0, 100),
+      lighting: String(o.lighting ?? 'Soft natural golden hour').slice(0, 140),
+      subjectAction: String(o.subjectAction ?? '').slice(0, 220),
+      characterIds: Array.isArray(o.characterIds) ? o.characterIds.map(String).slice(0, 4) : [],
+      visualPrompt: String(o.visualPrompt ?? '').slice(0, 600),
+      negativePrompt: String(o.negativePrompt ?? 'cartoon, anime, 3d render, blender, cgi plastic skin, watermark, distorted hands').slice(0, 260),
+      dialogueText: String(o.dialogueText ?? '').slice(0, 300),
+      speakerId: o.speakerId ? String(o.speakerId).slice(0, 32) : null,
+      status: shotStatus,
+      outputClipPath: null,
+      errorMessage: blockedReason,
+    };
+  });
+
+  const totalDur = shots.reduce((a, s) => a + s.durationSeconds, 0);
+  const estimatedTotalCostUsd =
+    capability.estimatedCostPerSecondUsd !== null
+      ? Number((totalDur * capability.estimatedCostPerSecondUsd).toFixed(4))
+      : null;
+
+  return {
+    schemaVersion: 1,
+    id: `cin_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    pipeline: 'realistic_cinematic',
+    title: String(parsed.title ?? 'Untitled Cinematic Sequence').slice(0, 120),
+    logline: String(parsed.logline ?? '').slice(0, 500),
+    aspectRatio: input.aspectRatio === '9:16' ? '9:16' : '16:9',
+    targetDurationSeconds: targetSec,
+    providerId,
+    characters,
+    shots,
+    estimatedTotalCostUsd,
+    blockedReason,
+    createdAt: new Date().toISOString(),
+  };
+}

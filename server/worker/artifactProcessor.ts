@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,7 @@ export interface ExtractedArtifactResult {
   ok: boolean;
   mp4StoredFilename: string | null;
   mp4SizeBytes: number;
+  checksumSha256?: string | null;
   mp4Probe: {
     valid: boolean;
     codec: string | null;
@@ -24,8 +26,17 @@ export interface ExtractedArtifactResult {
   message: string;
 }
 
-const ALLOWED_BASENAMES = new Set(['test-animation.mp4', 'test-report.json', 'worker.log']);
-const MAX_SINGLE_FILE_BYTES = 40 * 1024 * 1024;
+const ALLOWED_BASENAMES = new Set(['test-animation.mp4', 'episode.mp4', 'test-report.json', 'episode-report.json', 'worker.log']);
+/**
+ * Configurable zip-entry decompression safety cap (protects container disk from zip bombs).
+ * Defaults to 250 MB so full 10-minute 720p/1080p episodes pass while blocking runaway archives.
+ */
+const DEFAULT_MAX_SINGLE_FILE_BYTES = 250 * 1024 * 1024;
+const rawMaxCap = Number(process.env.MAX_ARTIFACT_FILE_BYTES ?? DEFAULT_MAX_SINGLE_FILE_BYTES);
+export const MAX_SINGLE_FILE_BYTES =
+  Number.isFinite(rawMaxCap) && rawMaxCap >= 1024 * 1024
+    ? Math.floor(rawMaxCap)
+    : DEFAULT_MAX_SINGLE_FILE_BYTES;
 export const MIN_VALID_MP4_DURATION_SECONDS = 0.5;
 
 export function parseAndValidateMp4Duration(
@@ -184,7 +195,7 @@ export async function processArtifactZip(
     const pyScript = `
 import json, os, stat, sys, zipfile
 zip_path, extract_dir = sys.argv[1], sys.argv[2]
-allowed = {"test-animation.mp4", "test-report.json", "worker.log"}
+allowed = {"test-animation.mp4", "episode.mp4", "test-report.json", "episode-report.json", "worker.log"}
 max_bytes = ${MAX_SINGLE_FILE_BYTES}
 extracted = []
 with zipfile.ZipFile(zip_path, "r") as zf:
@@ -227,7 +238,9 @@ print(json.dumps({"extracted": extracted}))
     });
 
     let report: Record<string, unknown> | null = null;
-    const reportPath = path.join(extractDir, 'test-report.json');
+    const reportPath = fs.existsSync(path.join(extractDir, 'episode-report.json'))
+      ? path.join(extractDir, 'episode-report.json')
+      : path.join(extractDir, 'test-report.json');
     if (fs.existsSync(reportPath)) {
       try {
         report = JSON.parse(fs.readFileSync(reportPath, 'utf-8')) as Record<string, unknown>;
@@ -242,7 +255,9 @@ print(json.dumps({"extracted": extracted}))
       logTail = fs.readFileSync(logPath, 'utf-8').slice(-12000);
     }
 
-    const mp4Source = path.join(extractDir, 'test-animation.mp4');
+    const mp4Source = fs.existsSync(path.join(extractDir, 'episode.mp4'))
+      ? path.join(extractDir, 'episode.mp4')
+      : path.join(extractDir, 'test-animation.mp4');
     if (!fs.existsSync(mp4Source)) {
       return {
         ok: Boolean(report || logTail),
@@ -285,11 +300,13 @@ print(json.dumps({"extracted": extracted}))
 
     fs.copyFileSync(mp4Source, finalDest);
     const finalSize = fs.statSync(finalDest).size;
+    const checksumSha256 = crypto.createHash('sha256').update(fs.readFileSync(finalDest)).digest('hex');
 
     return {
       ok: true,
       mp4StoredFilename: storedFilename,
       mp4SizeBytes: finalSize,
+      checksumSha256,
       mp4Probe: probe,
       report,
       logTail,

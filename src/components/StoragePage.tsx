@@ -1,6 +1,7 @@
 import { formatBytes, formatTimestamp } from '../lib/api';
 import type { RenderArtifact, StorageStats, SystemStatus } from '../types';
 import { StatusText } from './StatusText';
+import { PublishingPanel } from './PublishingPanel';
 
 interface StoragePageProps {
   status: SystemStatus | null;
@@ -94,6 +95,8 @@ export function StoragePage({ status, storage, artifacts }: StoragePageProps) {
           </div>
         )}
       </section>
+
+      <PublishingPanel artifacts={artifacts} />
     </div>
   );
 }

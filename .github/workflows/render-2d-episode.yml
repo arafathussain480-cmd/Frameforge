@@ -1,0 +1,168 @@
+name: Render 2D Cartoon Episode (Synfig + FFmpeg)
+run-name: "Frameforge Episode · ${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Frameforge job ID"
+        required: true
+      manifest_url:
+        description: "Optional HTTPS URL to an episode manifest JSON (omit to use default 2-scene verification manifest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-2d-episode-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  render-episode:
+    name: Render & Assemble 2D Episode (Ubuntu Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Node.js 26.15.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.15.1'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Synfig CLI, FFmpeg & Xvfb
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb
+
+      - name: Prepare episode manifest
+        env:
+          MANIFEST_URL: ${{ inputs.manifest_url }}
+        run: |
+          mkdir -p out
+          if [ -n "$MANIFEST_URL" ]; then
+            node -e "
+              (async () => {
+                const fs = require('node:fs');
+                const url = new URL(process.env.MANIFEST_URL);
+                if (url.protocol !== 'https:') throw new Error('manifest_url must use https://');
+                const res = await fetch(url.toString());
+                if (!res.ok) throw new Error('Failed to fetch manifest: HTTP ' + res.status);
+                const text = await res.text();
+                JSON.parse(text);
+                fs.writeFileSync('out/manifest.json', text, 'utf8');
+              })().catch((err) => { console.error(err.message); process.exit(1); });
+            "
+          else
+            cat <<'JSON' > out/manifest.json
+          {
+            "schemaVersion": 1,
+            "id": "pilot_default_2scene",
+            "title": "FrameForge 2-Scene Articulated Verification",
+            "width": 640,
+            "height": 360,
+            "fps": 24,
+            "characters": [
+              {
+                "id": "mira",
+                "name": "Mira",
+                "role": "lead",
+                "description": "Curious inventor",
+                "personality": "Optimistic",
+                "voiceId": "Kore",
+                "voiceStyle": "Cheerful",
+                "heightScale": 1.0,
+                "buildScale": 1.0,
+                "palette": {
+                  "skinHex": "#F1C7A3",
+                  "hairHex": "#1F2937",
+                  "shirtHex": "#3B82F6",
+                  "pantsHex": "#1E293B",
+                  "accentHex": "#F59E0B"
+                },
+                "rigVersion": "synfig-rig-v1"
+              },
+              {
+                "id": "leo",
+                "name": "Leo",
+                "role": "friend",
+                "description": "Thoughtful builder",
+                "personality": "Calm",
+                "voiceId": "Puck",
+                "voiceStyle": "Warm",
+                "heightScale": 1.05,
+                "buildScale": 1.0,
+                "palette": {
+                  "skinHex": "#D9A982",
+                  "hairHex": "#451A03",
+                  "shirtHex": "#10B981",
+                  "pantsHex": "#334155",
+                  "accentHex": "#E2E8F0"
+                },
+                "rigVersion": "synfig-rig-v1"
+              }
+            ],
+            "scenes": [
+              {
+                "id": "scene_01",
+                "index": 1,
+                "title": "Park Arrival",
+                "durationSeconds": 4,
+                "backgroundPreset": "sunny_park",
+                "cameraMove": "pan_right",
+                "transitionOut": "fade",
+                "transitionDurationSeconds": 0.45,
+                "characters": [
+                  { "characterId": "mira", "positionX": -1.2, "facing": "right", "expression": "happy", "action": "walk_in_left" },
+                  { "characterId": "leo", "positionX": 1.1, "facing": "left", "expression": "neutral", "action": "wave" }
+                ],
+                "dialogue": [],
+                "musicCues": [{ "mood": "upbeat", "intensity": 0.35, "startOffsetSeconds": 0, "durationSeconds": 4 }]
+              },
+              {
+                "id": "scene_02",
+                "index": 2,
+                "title": "The Plan",
+                "durationSeconds": 4,
+                "backgroundPreset": "studio_dusk",
+                "cameraMove": "zoom_in",
+                "transitionOut": "cut",
+                "transitionDurationSeconds": 0,
+                "characters": [
+                  { "characterId": "mira", "positionX": -0.9, "facing": "right", "expression": "thinking", "action": "talk" },
+                  { "characterId": "leo", "positionX": 0.9, "facing": "left", "expression": "happy", "action": "celebrate" }
+                ],
+                "dialogue": [],
+                "musicCues": [{ "mood": "resolution", "intensity": 0.35, "startOffsetSeconds": 0, "durationSeconds": 4 }]
+              }
+            ]
+          }
+          JSON
+          fi
+
+      - name: Render episode via Synfig CLI & FFmpeg
+        run: |
+          chmod +x worker/render_episode.sh
+          xvfb-run -a bash worker/render_episode.sh out/manifest.json out
+
+      - name: Upload episode MP4 and QA report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: episode-${{ inputs.job_id }}-${{ github.run_id }}
+          retention-days: 7
+          path: |
+            out/episode.mp4
+            out/episode-report.json
+            out/worker.log
+          if-no-files-found: warn

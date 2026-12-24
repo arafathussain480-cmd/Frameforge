@@ -562,16 +562,16 @@ async function runTests() {
       assert.ok(!stdout.includes('postgres://'));
     });
 
-    await check('runMigrations runs 001_initial.sql transactionally and is idempotent', async () => {
+    await check('runMigrations runs additive SQL migrations transactionally and is idempotent', async () => {
       const { pool, state } = createFakePgPool();
       const first = await runMigrations(pool);
-      assert.deepEqual(first.applied, ['001_initial']);
+      assert.deepEqual(first.applied, ['001_initial', '002_production_foundation', '003_facebook_publishing']);
       assert.ok(state.txEvents.includes('BEGIN'));
       assert.ok(state.txEvents.includes('COMMIT'));
 
       const second = await runMigrations(pool);
       assert.deepEqual(second.applied, []);
-      assert.deepEqual(second.skipped, ['001_initial']);
+      assert.deepEqual(second.skipped, ['001_initial', '002_production_foundation', '003_facebook_publishing']);
 
       const health = await checkDbHealth(pool);
       assert.equal(health.ok, true);
@@ -580,7 +580,7 @@ async function runTests() {
       assert.deepEqual(health.missingTables, []);
       assert.equal(health.existingTables.length, 11);
       assert.equal(health.tableCounts?.platform_settings, 1);
-      assert.equal(health.tableCounts?.schema_migrations, 1);
+      assert.equal(health.tableCounts?.schema_migrations, 3);
     });
 
     await check('PostgresRepository handles env_admin NULL FKs, parameterized SQL, idempotency, retries, and audit logs', async () => {
