@@ -19,6 +19,7 @@ import type {
   SystemStatus,
   WorkerDiagnosticsReport,
 } from '../types';
+import { CloudflareAutomationPanel } from './CloudflareAutomationPanel';
 import { GitHubSetupGuide } from './GitHubSetupGuide';
 import { StatusText, jobStatusMeta, providerStatusMeta, type StatusTone } from './StatusText';
 
@@ -440,6 +441,14 @@ export function EngineTestLabPage({
 
       {initialTab === '2d' ? (
         <div className="space-y-6">
+          {/* Phase 2: Cloudflare Worker -> GitHub Actions Orchestration */}
+          <CloudflareAutomationPanel
+            status={status}
+            jobs={jobs}
+            artifacts={artifacts}
+            onDataChanged={onDataChanged}
+          />
+
           {/* Worker Connection Banner & Primary CTA */}
           <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">

@@ -204,6 +204,22 @@ export function SettingsPage({ status, onDataChanged }: SettingsPageProps) {
         )}
       </section>
 
+      {/* Phase 2: Cloudflare Worker Coordinator Status */}
+      <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#F8FAFC]">Cloudflare Worker Coordinator</h3>
+          <StatusText
+            label={status?.cloudflare?.configured ? 'Configured' : 'Not configured'}
+            tone={status?.cloudflare?.configured ? 'success' : 'warning'}
+          />
+        </div>
+        <p className="text-xs text-[#94A3B8]">
+          {status?.cloudflare?.configured
+            ? `Endpoint: ${status.cloudflare.targetLabel} (server-side Bearer authentication enabled).`
+            : 'Set CLOUDFLARE_WORKER_URL and CLOUDFLARE_WORKER_API_KEY on your deployed FrameForge backend server. See cloudflare/README.md for exact Wrangler deployment steps.'}
+        </p>
+      </section>
+
       {/* Mobile-Friendly Setup Guide */}
       <GitHubSetupGuide defaultOpen={!status?.worker.configured} />
 

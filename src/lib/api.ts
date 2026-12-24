@@ -9,6 +9,7 @@ import type {
   RenderJob,
   SetupBundle,
   StorageStats,
+  CloudflareHealthResult,
   SystemStatus,
   WorkerAvailabilityResult,
   WorkerConfigurationSummary,
@@ -62,6 +63,33 @@ export const api = {
       job: RenderJob;
       artifact: RenderArtifact | null;
     }>(`/api/jobs/${encodeURIComponent(id)}/sync-artifacts`, { method: 'POST' }),
+  checkCloudflareHealth: () =>
+    requestJson<CloudflareHealthResult>('/api/cloudflare/health', { method: 'POST' }),
+  submitCloudflareJob: (action: 'synfig-ffmpeg-smoke-test' | 'probe-only' = 'synfig-ffmpeg-smoke-test') =>
+    requestJson<{ job: RenderJob; dispatched: boolean; message: string }>(
+      '/api/cloudflare/jobs',
+      { method: 'POST', body: JSON.stringify({ action }) },
+    ),
+  pollCloudflareJob: (id: string) =>
+    requestJson<{
+      job: RenderJob;
+      remoteStatus: {
+        found: boolean;
+        externalRunId: string | null;
+        status: string;
+        conclusion: string | null;
+        externalRunUrl: string | null;
+        message: string;
+        artifacts: Array<{ id: string; name: string; sizeBytes: number; expired: boolean }>;
+      };
+    }>(`/api/cloudflare/jobs/${encodeURIComponent(id)}/poll`, { method: 'POST' }),
+  retrieveCloudflareArtifacts: (id: string) =>
+    requestJson<{
+      ok: boolean;
+      message: string;
+      job: RenderJob;
+      artifact: RenderArtifact | null;
+    }>(`/api/cloudflare/jobs/${encodeURIComponent(id)}/artifacts`, { method: 'POST' }),
   getJobs: (params?: { status?: string; mode?: string }) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set('status', params.status);

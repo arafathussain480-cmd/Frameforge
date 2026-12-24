@@ -70,7 +70,7 @@ export interface RenderJob {
 }
 
 export interface WorkerConfigurationSummary {
-  provider: 'github-actions' | 'custom-http' | 'unconfigured';
+  provider: 'cloudflare' | 'github-actions' | 'custom-http' | 'unconfigured';
   configured: boolean;
   displayName: string;
   isTemporaryCandidate: boolean;
@@ -78,6 +78,27 @@ export interface WorkerConfigurationSummary {
   targetLabel: string | null;
   callbackConfigured: boolean;
   notes: string;
+}
+
+export interface CloudflareHealthResult {
+  configured: boolean;
+  reachable: boolean;
+  status: 'connected' | 'not_configured' | 'configuration_incomplete' | 'unreachable' | 'degraded';
+  message: string;
+  checkedAt: string;
+  apiVersion: string | null;
+  githubConfigured: boolean | null;
+  authConfigured: boolean | null;
+  corsConfigured: boolean | null;
+  missingOnWorker: string[];
+  target: {
+    owner: string;
+    repo: string;
+    workflow_file: string;
+    branch: string;
+  } | null;
+  persistenceMode: string | null;
+  durableStorageConfigured: boolean | null;
 }
 
 export interface WorkerAvailabilityResult {
@@ -247,6 +268,7 @@ export interface SystemStatus {
     paused: number;
   };
   worker: WorkerConfigurationSummary;
+  cloudflare?: WorkerConfigurationSummary;
   availableAdapters: WorkerConfigurationSummary[];
   firebase: FirebaseStatus;
   storage: StorageStats;

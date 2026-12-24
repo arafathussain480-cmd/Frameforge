@@ -14,7 +14,7 @@ import type {
   RenderJob,
   WorkerTestReport,
 } from './server/types.ts';
-import { getActiveWorkerAdapter, listWorkerAdapters } from './server/worker/manager.ts';
+import { cloudflareAdapter, getActiveWorkerAdapter, listWorkerAdapters } from './server/worker/manager.ts';
 import { processArtifactZip } from './server/worker/artifactProcessor.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -324,7 +324,7 @@ async function createServer() {
     const failedJobs = state.jobs.filter((j) => j.status === 'failed' || j.status === 'blocked').length;
 
     res.json({
-      phase: 1,
+      phase: 2,
       serverTime: new Date().toISOString(),
       jobCounts: {
         total: state.jobs.length,
@@ -334,6 +334,7 @@ async function createServer() {
         paused: state.jobs.filter((j) => j.status === 'paused').length,
       },
       worker: workerConfig,
+      cloudflare: cloudflareAdapter.getConfiguration(),
       availableAdapters: listWorkerAdapters().map((a) => a.getConfiguration()),
       firebase,
       storage,
@@ -377,6 +378,248 @@ async function createServer() {
     const adapter = getActiveWorkerAdapter();
     const report = await adapter.runDiagnostics();
     res.json(report);
+  });
+
+  // ------------------------------------------------------------------
+  // Phase 2: Cloudflare Worker -> GitHub Actions proxy routes
+  // Secrets (CLOUDFLARE_WORKER_API_KEY, GITHUB_TOKEN) never leave server.
+  // ------------------------------------------------------------------
+  app.get('/api/cloudflare/status', (_req: Request, res: Response) => {
+    res.json({
+      worker: cloudflareAdapter.getConfiguration(),
+      apiVersion: '2.0.0',
+      persistenceMode: 'stateless-github-correlated',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/cloudflare/health', async (_req: Request, res: Response) => {
+    const result = await cloudflareAdapter.checkCloudflareHealth();
+    res.json(result);
+  });
+
+  app.post('/api/cloudflare/jobs', async (req: Request, res: Response) => {
+    const rawAction = safeString(req.body?.action, 64) || 'synfig-ffmpeg-smoke-test';
+    if (rawAction !== 'synfig-ffmpeg-smoke-test' && rawAction !== 'probe-only') {
+      res.status(400).json({ error: 'Only "synfig-ffmpeg-smoke-test" or "probe-only" are allowed.' });
+      return;
+    }
+
+    const state = loadState();
+    if (!state.settings.freeFirstOnly) {
+      res.status(403).json({ error: 'Free-first policy must remain active.' });
+      return;
+    }
+
+    const cfg = cloudflareAdapter.getConfiguration();
+    const now = new Date().toISOString();
+    const job: RenderJob = {
+      id: createJobId(),
+      title:
+        rawAction === 'probe-only'
+          ? 'Cloudflare → 2D Worker Probe'
+          : 'Cloudflare → Synfig + FFmpeg Test',
+      mode: '2d_cartoon',
+      action: rawAction,
+      engine: 'Synfig CLI + FFmpeg (via Cloudflare → GitHub Actions)',
+      status: cfg.configured ? 'queued' : 'blocked',
+      retryCount: 0,
+      maxRetries: 2,
+      resumable: true,
+      externalRunId: null,
+      externalRunUrl: null,
+      workerProvider: cfg.configured ? 'cloudflare' : 'unconfigured',
+      quotaNote: 'Free-first Cloudflare Worker + GitHub Actions Ubuntu runner.',
+      errorMessage: null,
+      checkpoints: buildCheckpointsForAction(rawAction),
+      logs: [],
+      resourceLimits: {
+        maxRuntimeMinutes: 15,
+        maxMemoryMb: 4096,
+        maxRetries: 2,
+        estimatedCostUsd: 0,
+      },
+      artifactId: null,
+      createdAt: now,
+      updatedAt: now,
+      startedAt: null,
+      completedAt: null,
+    };
+
+    appendLog(job, 'info', `Created Cloudflare orchestration job (${rawAction}).`);
+
+    if (!cfg.configured) {
+      const msg = `Cloudflare Worker not configured. Missing server env vars: ${cfg.missingEnvVars.join(', ')}.`;
+      job.status = 'blocked';
+      job.errorMessage = msg;
+      job.checkpoints[0].status = 'failed';
+      job.checkpoints[0].updatedAt = now;
+      job.checkpoints[0].detail = msg;
+      appendLog(job, 'error', msg);
+      updateState((s) => {
+        s.jobs.unshift(job);
+      });
+      res.status(409).json({ job, dispatched: false, message: msg });
+      return;
+    }
+
+    job.checkpoints[0].status = 'completed';
+    job.checkpoints[0].updatedAt = now;
+    job.checkpoints[0].detail = `Cloudflare Worker target: ${cfg.targetLabel}`;
+
+    const dispatch = await cloudflareAdapter.dispatchEngineTest(job, rawAction);
+    if (!dispatch.accepted) {
+      job.status = 'failed';
+      job.errorMessage = dispatch.message;
+      appendLog(job, 'error', dispatch.message);
+      updateState((s) => {
+        s.jobs.unshift(job);
+      });
+      res.status(502).json({ job, dispatched: false, message: dispatch.message });
+      return;
+    }
+
+    // HTTP 202/204 only proves dispatch — keep job in queued/running until GitHub confirms completion.
+    job.status = dispatch.externalRunId ? 'running' : 'queued';
+    job.startedAt = new Date().toISOString();
+    job.externalRunId = dispatch.externalRunId;
+    job.externalRunUrl = dispatch.externalRunUrl;
+    appendLog(job, 'info', dispatch.message);
+
+    updateState((s) => {
+      s.jobs.unshift(job);
+    });
+
+    res.status(202).json({ job, dispatched: true, message: dispatch.message });
+  });
+
+  app.post('/api/cloudflare/jobs/:id/poll', async (req: Request, res: Response) => {
+    const job = loadState().jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    const remote = await cloudflareAdapter.fetchJobStatus(job);
+    const updated = updateState((s) => {
+      const target = s.jobs.find((j) => j.id === job.id);
+      if (!target) return null;
+      const now = new Date().toISOString();
+      if (remote.externalRunId) target.externalRunId = remote.externalRunId;
+      if (remote.externalRunUrl) target.externalRunUrl = remote.externalRunUrl;
+      appendLog(target, remote.status === 'failed' ? 'error' : 'info', remote.message);
+      if (remote.found && remote.status !== 'unknown') {
+        target.status = remote.status;
+        if (remote.status === 'completed' || remote.status === 'failed' || remote.status === 'cancelled') {
+          target.completedAt = now;
+        }
+        if (remote.status === 'failed') {
+          target.errorMessage = remote.message;
+        }
+      }
+      target.updatedAt = now;
+      return target;
+    });
+    res.json({ job: updated, remoteStatus: remote });
+  });
+
+  app.post('/api/cloudflare/jobs/:id/artifacts', async (req: Request, res: Response) => {
+    const job = loadState().jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+
+    const remote = await cloudflareAdapter.fetchJobStatus(job);
+    if (!remote.found || remote.status !== 'completed' || remote.conclusion !== 'success') {
+      res.status(409).json({
+        error: `Artifact not ready. Correlated GitHub Actions run status is "${remote.status}" (conclusion: ${remote.conclusion ?? 'pending'}).`,
+        remoteStatus: remote,
+      });
+      return;
+    }
+
+    const candidate = remote.artifacts.find((a) => !a.expired);
+    if (!candidate) {
+      res.status(404).json({
+        error: 'Run completed successfully, but no non-expired artifact matching this job ID was found.',
+        remoteStatus: remote,
+      });
+      return;
+    }
+
+    const dl = await cloudflareAdapter.downloadJobArtifactViaWorker(job.id, candidate.id);
+    if (!dl.ok || !dl.data) {
+      updateState((s) => {
+        const target = s.jobs.find((j) => j.id === job.id);
+        if (target) {
+          appendLog(target, 'error', dl.message);
+          target.updatedAt = new Date().toISOString();
+        }
+      });
+      res.status(502).json({ error: dl.message });
+      return;
+    }
+
+    const artifactId = job.artifactId ?? createId('art');
+    const processed = await processArtifactZip(dl.data, artifactId);
+    const now = new Date().toISOString();
+
+    const result = updateState((s) => {
+      const target = s.jobs.find((j) => j.id === job.id);
+      if (!target) return { job: null, artifact: null };
+      if (remote.externalRunId) target.externalRunId = remote.externalRunId;
+      if (remote.externalRunUrl) target.externalRunUrl = remote.externalRunUrl;
+
+      if (processed.logTail) {
+        for (const line of processed.logTail.split(/\r?\n/).slice(-35)) {
+          if (line.trim()) appendLog(target, 'info', line.trim());
+        }
+      }
+      if (processed.report) {
+        applyReportToJob(s, target, processed.report, now);
+      }
+      appendLog(target, processed.ok ? 'info' : 'error', processed.message);
+
+      let storedArtifact: RenderArtifact | null = null;
+      if (processed.mp4StoredFilename && processed.mp4Probe?.valid) {
+        const existingIdx = s.artifacts.findIndex((a) => a.id === artifactId || a.jobId === target.id);
+        storedArtifact = {
+          id: artifactId,
+          jobId: target.id,
+          mode: target.mode,
+          filename: 'test-animation.mp4',
+          localPath: processed.mp4StoredFilename,
+          externalUrl: remote.externalRunUrl ?? target.externalRunUrl,
+          sizeBytes: processed.mp4SizeBytes,
+          codec: processed.mp4Probe.codec,
+          width: processed.mp4Probe.width,
+          height: processed.mp4Probe.height,
+          durationSeconds: processed.mp4Probe.durationSeconds,
+          verifiedPlayable: true,
+          validationNote: 'Retrieved via Cloudflare Worker proxy and verified with server-side ffprobe.',
+          storageLocation: 'local',
+          createdAt: now,
+        };
+        if (existingIdx >= 0) s.artifacts[existingIdx] = storedArtifact;
+        else s.artifacts.unshift(storedArtifact);
+        target.artifactId = storedArtifact.id;
+        target.status = 'completed';
+        target.errorMessage = null;
+        target.completedAt = now;
+      } else if (!processed.ok) {
+        target.errorMessage = processed.message;
+      }
+      target.updatedAt = now;
+      return { job: target, artifact: storedArtifact };
+    });
+
+    res.json({
+      ok: processed.ok,
+      message: processed.message,
+      job: result.job,
+      artifact: result.artifact,
+      mp4Probe: processed.mp4Probe,
+    });
   });
 
   app.post('/api/worker/test-lab/run', async (req: Request, res: Response) => {

@@ -1,0 +1,26 @@
+name = "frameforge-worker"
+main = "worker.ts"
+compatibility_date = "2025-05-01"
+compatibility_flags = []
+
+# Non-secret environment variables for GitHub Actions automation.
+# Do NOT put GITHUB_TOKEN or FRAMEFORGE_API_KEY in this file.
+# Set secrets via:
+#   npx wrangler secret put GITHUB_TOKEN
+#   npx wrangler secret put FRAMEFORGE_API_KEY
+[vars]
+GITHUB_REPO_OWNER = "arafathussain480-cmd"
+GITHUB_REPO_NAME = "Frameforge"
+GITHUB_WORKFLOW_FILE = "engine-test-lab.yml"
+GITHUB_BRANCH = "main"
+# Comma-separated exact FrameForge dashboard origins (never use * in production):
+ALLOWED_ORIGINS = ""
+
+# ------------------------------------------------------------------
+# Optional future persistence & queueing (DO NOT ENABLE AUTOMATICALLY)
+# Some features require paid Cloudflare plans or explicit approval:
+# - Cloudflare D1 (persistent job metadata)
+# - Durable Objects (strict per-job locking & live WebSockets)
+# - Cloudflare Queues (retriable job dispatch queue)
+# Uncomment only after explicit admin approval and plan review.
+# ------------------------------------------------------------------

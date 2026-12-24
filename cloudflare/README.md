@@ -1,0 +1,57 @@
+# FrameForge Cloudflare Worker — Deployment & Configuration Guide (Phase 2)
+
+This Worker coordinates automation between **FrameForge Dashboard** and **GitHub Actions**:
+
+```
+FrameForge Dashboard -> FrameForge Server Proxy -> Cloudflare Worker -> GitHub Actions (Synfig + FFmpeg) -> Artifact ZIP -> ffprobe Validation -> FrameForge Dashboard
+```
+
+Rendering **never** runs inside Cloudflare Workers. GitHub Actions performs all Linux rendering using Synfig CLI and FFmpeg.
+
+## Important: Replacing the Existing Worker Placeholder
+If you already have a placeholder Cloudflare Worker created in the Cloudflare Dashboard, **it does not update automatically when files change in GitHub/AI Studio**. Deploy the code in `cloudflare/` explicitly using one of the two methods below.
+
+## Option A — Deploy via Wrangler CLI (Recommended)
+1. Install or run Wrangler in the `cloudflare/` directory:
+   ```bash
+   cd cloudflare
+   npx wrangler login
+   ```
+2. Set the required **secrets** (never commit them or paste them into frontend code):
+   ```bash
+   npx wrangler secret put GITHUB_TOKEN
+   npx wrangler secret put FRAMEFORGE_API_KEY
+   ```
+   - `GITHUB_TOKEN`: Fine-grained PAT scoped only to `arafathussain480-cmd/Frameforge` with **Actions: Read and write** and **Metadata: Read**.
+   - `FRAMEFORGE_API_KEY`: Long random secret (at least 16 characters, e.g. `openssl rand -hex 32`). Use the same value as `CLOUDFLARE_WORKER_API_KEY` on your FrameForge backend server.
+3. Update `ALLOWED_ORIGINS` in `wrangler.toml` with your exact FrameForge dashboard origin(s), comma-separated (no trailing slash, never `*`).
+4. Deploy:
+   ```bash
+   npx wrangler deploy
+   ```
+5. Note your deployed Worker URL (e.g. `https://frameforge-worker.<subdomain>.workers.dev`).
+
+## Option B — Connect via Cloudflare Git Integration
+In Cloudflare Dashboard -> **Workers & Pages** -> your Worker -> **Settings** -> **Build**:
+- Connect `arafathussain480-cmd/Frameforge`
+- Set Root directory to `cloudflare`
+- Build command: *(none required)*
+- Deploy command: `npx wrangler deploy`
+- Add **Secrets** (`GITHUB_TOKEN`, `FRAMEFORGE_API_KEY`) and **Variables** (`GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`, `GITHUB_WORKFLOW_FILE`, `GITHUB_BRANCH`, `ALLOWED_ORIGINS`).
+
+## Connect FrameForge Server to the Deployed Worker
+Set these **server-side** environment variables on your deployed FrameForge Node.js backend (`server.ts`):
+- `CLOUDFLARE_WORKER_URL=https://frameforge-worker.<subdomain>.workers.dev`
+- `CLOUDFLARE_WORKER_API_KEY=<same-value-as-FRAMEFORGE_API_KEY>`
+- Optional: `WORKER_PROVIDER=cloudflare` (routes standard Engine Test Lab & Job Queue actions through Cloudflare as well).
+
+## Endpoints
+- `GET /health` — Worker status, GitHub config flag, API version, timestamp (zero secrets).
+- `POST /api/jobs` — Authenticated. Dispatches `engine-test-lab.yml` (`job_id`, `production_mode`, `action`).
+- `GET /api/jobs/:id` — Authenticated. Returns correlated GitHub run ID, status, conclusion, and timestamps.
+- `GET /api/jobs/:id/artifacts` — Authenticated. Lists artifacts only after GitHub confirms `completed` + `success`.
+- `GET /api/jobs/:id/artifacts/:artifactId/download` — Authenticated. Streams artifact ZIP without exposing `GITHUB_TOKEN`.
+
+## Durability & Free-Tier Boundaries
+- Current persistence mode is **`stateless-github-correlated`**: no in-memory Map is treated as durable storage.
+- Future upgrades (Cloudflare D1, Durable Objects, Cloudflare Queues) can be added cleanly later — none are enabled automatically to prevent unexpected billing.

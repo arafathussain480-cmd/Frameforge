@@ -1,7 +1,7 @@
 import type { JobActionType, RenderJob } from '../types.ts';
 
 export interface WorkerConfigurationSummary {
-  provider: 'github-actions' | 'custom-http' | 'unconfigured';
+  provider: 'cloudflare' | 'github-actions' | 'custom-http' | 'unconfigured';
   configured: boolean;
   displayName: string;
   isTemporaryCandidate: boolean;
@@ -116,7 +116,7 @@ export interface WorkerRunStatusResult {
 }
 
 export interface RemoteWorkerAdapter {
-  readonly providerId: 'github-actions' | 'custom-http' | 'unconfigured';
+  readonly providerId: 'cloudflare' | 'github-actions' | 'custom-http' | 'unconfigured';
   getConfiguration(): WorkerConfigurationSummary;
   checkAvailability(): Promise<WorkerAvailabilityResult>;
   runDiagnostics(): Promise<WorkerDiagnosticsReport>;

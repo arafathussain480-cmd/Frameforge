@@ -183,7 +183,18 @@ export function JobQueuePage({ jobs, onDataChanged }: JobQueuePageProps) {
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => runJobAction(job.id, () => api.refreshJob(job.id), 'Polled remote worker status.')}
+                          onClick={() =>
+                            runJobAction(
+                              job.id,
+                              () =>
+                                job.workerProvider === 'cloudflare'
+                                  ? api.pollCloudflareJob(job.id)
+                                  : api.refreshJob(job.id),
+                              job.workerProvider === 'cloudflare'
+                                ? 'Polled status via Cloudflare Worker.'
+                                : 'Polled remote worker status.',
+                            )
+                          }
                           className="min-h-[38px] px-2.5 inline-flex items-center gap-1 text-xs text-[#CBD5E1] bg-[#181E26] border border-[#2A3340] rounded-lg cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
