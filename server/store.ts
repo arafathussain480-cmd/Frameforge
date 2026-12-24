@@ -23,6 +23,8 @@ function createEmptyState(): PlatformState {
     jobs: [],
     artifacts: [],
     providers: [],
+    users: [],
+    sessions: [],
     lastTestReport: null,
     settings: { ...DEFAULT_COST_SETTINGS },
     updatedAt: new Date().toISOString(),
@@ -50,6 +52,8 @@ export function loadState(): PlatformState {
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
       artifacts: Array.isArray(parsed.artifacts) ? parsed.artifacts : [],
       providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
       lastTestReport: parsed.lastTestReport ?? null,
       settings: {
         ...DEFAULT_COST_SETTINGS,

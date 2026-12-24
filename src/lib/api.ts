@@ -16,16 +16,57 @@ import type {
   WorkerDiagnosticsReport,
 } from '../types';
 
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  role: UserRole;
+}
+
+export interface AuthSessionState {
+  authenticated: boolean;
+  setupRequired: boolean;
+  envAdminConfigured: boolean;
+  user: AuthUser | null;
+  csrfToken: string | null;
+  expiresAt: string | null;
+}
+
+let inMemoryCsrfToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token;
+}
+
+export function onUnauthorized(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (MUTATING_METHODS.has(method) && inMemoryCsrfToken) {
+    headers['X-CSRF-Token'] = inMemoryCsrfToken;
+  }
+
   const res = await fetch(url, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    credentials: 'same-origin',
+    headers,
   });
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/setup')) {
+      inMemoryCsrfToken = null;
+      unauthorizedHandler?.();
+    }
     const message =
       typeof body.error === 'string'
         ? body.error
@@ -41,6 +82,44 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getSession: async () => {
+    const session = await requestJson<AuthSessionState>('/api/auth/session');
+    setCsrfToken(session.csrfToken ?? null);
+    return session;
+  },
+  setupAdmin: async (email: string, password: string) => {
+    const res = await requestJson<{
+      authenticated: boolean;
+      user: AuthUser;
+      csrfToken: string;
+      expiresAt: string;
+    }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+    setCsrfToken(res.csrfToken);
+    return res;
+  },
+  login: async (email: string, password: string) => {
+    const res = await requestJson<{
+      authenticated: boolean;
+      user: AuthUser;
+      csrfToken: string;
+      expiresAt: string;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+    setCsrfToken(res.csrfToken);
+    return res;
+  },
+  logout: async () => {
+    const res = await requestJson<{ ok: boolean; authenticated: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    });
+    setCsrfToken(null);
+    return res;
+  },
   getSystemStatus: () => requestJson<SystemStatus>('/api/system/status'),
   checkWorker: () =>
     requestJson<WorkerAvailabilityResult>('/api/worker/check', { method: 'POST' }),

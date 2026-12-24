@@ -6,11 +6,13 @@ import {
   History,
   LayoutDashboard,
   ListChecks,
+  LogOut,
   Menu,
   RefreshCw,
   Settings,
   X,
 } from 'lucide-react';
+import type { AuthUser } from '../lib/api';
 import type { NavSection } from '../types';
 
 export interface NavItem {
@@ -37,6 +39,8 @@ interface AppShellProps {
   onNavigate: (section: NavSection) => void;
   onRefresh: () => void;
   refreshing: boolean;
+  currentUser?: AuthUser | null;
+  onSignOut?: () => void;
   children: ReactNode;
 }
 
@@ -45,6 +49,8 @@ export function AppShell({
   onNavigate,
   onRefresh,
   refreshing,
+  currentUser,
+  onSignOut,
   children,
 }: AppShellProps) {
   const [moreOpen, setMoreOpen] = useState(false);
@@ -95,9 +101,28 @@ export function AppShell({
           })}
         </nav>
 
-        <div className="px-5 py-4 border-t border-[#202630] text-xs text-[#64748B]">
-          <div>Phase 1 foundation</div>
-          <div className="mt-1">Free-first policy active</div>
+        <div className="px-5 py-4 border-t border-[#202630] text-xs text-[#64748B] space-y-2.5">
+          {currentUser && (
+            <div className="min-w-0">
+              <div className="text-[#CBD5E1] font-medium truncate" title={currentUser.email}>
+                {currentUser.email}
+              </div>
+              <div className="text-[11px] uppercase tracking-wider text-[#64748B] mt-0.5">
+                {currentUser.role}
+              </div>
+            </div>
+          )}
+          <div>Free-first policy active</div>
+          {onSignOut && (
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="w-full min-h-[36px] px-3 py-1.5 inline-flex items-center justify-center gap-2 text-xs font-medium text-[#CBD5E1] hover:text-white bg-[#141920] hover:bg-[#1C232D] border border-[#262E3A] rounded-lg transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Sign out</span>
+            </button>
+          )}
         </div>
       </aside>
 
@@ -215,6 +240,19 @@ export function AppShell({
                   </button>
                 );
               })}
+              {onSignOut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onSignOut();
+                  }}
+                  className="w-full min-h-[48px] mt-2 flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-[#FCA5A5] hover:bg-[#231416] border-t border-[#202630] pt-2 cursor-pointer"
+                >
+                  <LogOut className="w-5 h-5 shrink-0" aria-hidden="true" />
+                  <span>Sign out{currentUser ? ` (${currentUser.email})` : ''}</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

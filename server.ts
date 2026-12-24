@@ -2,8 +2,34 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { ARTIFACTS_DIR, loadState, updateState } from './server/store.ts';
+import {
+  LoginRateLimiter,
+  MIN_PASSWORD_LENGTH,
+  SESSION_COOKIE_NAME,
+  canAccessArtifact,
+  canAccessJob,
+  clearSessionCookies,
+  constantTimeEqual,
+  createSessionForUser,
+  createStoreUser,
+  getClientKey,
+  getEnvAdminConfig,
+  getSanitizedUser,
+  isSetupRequired,
+  isValidEmail,
+  normalizeEmail,
+  parseCookies,
+  requireAuth,
+  requireRole,
+  resolveSessionFromRequest,
+  revokeSessionByToken,
+  setSessionCookies,
+  verifyCredentials,
+  verifySameOrigin,
+} from './server/auth.ts';
 import type {
   JobActionType,
   JobCheckpoint,
@@ -12,6 +38,7 @@ import type {
   ProviderTestStatus,
   RenderArtifact,
   RenderJob,
+  UserRole,
   WorkerTestReport,
 } from './server/types.ts';
 import {
@@ -21,6 +48,8 @@ import {
   getRequestedWorkerProvider,
   listWorkerAdapters,
 } from './server/worker/manager.ts';
+import type { CloudflareWorkerAdapter } from './server/worker/cloudflareAdapter.ts';
+import type { RemoteWorkerAdapter } from './server/worker/types.ts';
 import { processArtifactZip } from './server/worker/artifactProcessor.ts';
 import { applyRemotePollStatus, AWAITING_VERIFICATION_LOG, isMp4VerificationComplete } from './server/worker/completionGuard.ts';
 
@@ -289,10 +318,7 @@ function verifyCallbackToken(req: Request): boolean {
   if (!header.startsWith('Bearer ')) return false;
   const provided = header.slice('Bearer '.length).trim();
   if (!provided) return false;
-  const expectedBuf = Buffer.from(configured, 'utf-8');
-  const providedBuf = Buffer.from(provided, 'utf-8');
-  if (expectedBuf.length !== providedBuf.length) return false;
-  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  return constantTimeEqual(provided, configured);
 }
 
 const VALID_MODES = new Set<ProductionMode>(['2d_cartoon', 'realistic_cinematic']);
@@ -310,44 +336,237 @@ const VALID_PROVIDER_STATUSES = new Set<ProviderTestStatus>([
   'paid_only_blocked',
 ]);
 
-async function createServer() {
+const VALID_ROLES = new Set<UserRole>(['admin', 'operator', 'viewer']);
+
+export interface CreateAppOptions {
+  cloudflareAdapterOverride?: CloudflareWorkerAdapter;
+  loginMaxAttempts?: number;
+  loginWindowMs?: number;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  const activeCloudflareAdapter = options.cloudflareAdapterOverride ?? cloudflareAdapter;
+  const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
+
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '512kb' }));
 
+  // ------------------------------------------------------------------
+  // Public liveness endpoint (zero secrets or infrastructure details)
+  // ------------------------------------------------------------------
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, phase: 1, timestamp: new Date().toISOString() });
+    res.json({ ok: true, timestamp: new Date().toISOString() });
   });
 
-  app.get('/api/system/status', (_req: Request, res: Response) => {
+  // ------------------------------------------------------------------
+  // Dashboard authentication & session routes
+  // ------------------------------------------------------------------
+  app.get('/api/auth/session', (req: Request, res: Response) => {
+    const envAdmin = getEnvAdminConfig();
+    const session = resolveSessionFromRequest(req);
+    if (!session) {
+      res.json({
+        authenticated: false,
+        setupRequired: isSetupRequired(),
+        envAdminConfigured: envAdmin.configured,
+        user: null,
+        csrfToken: null,
+        expiresAt: null,
+      });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      setupRequired: false,
+      envAdminConfigured: envAdmin.configured,
+      user: getSanitizedUser(session.user),
+      csrfToken: session.csrfToken,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.post('/api/auth/setup', (req: Request, res: Response) => {
+    if (!verifySameOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const envAdmin = getEnvAdminConfig();
+    if (envAdmin.configured) {
+      res.status(409).json({
+        error: 'First-run setup is disabled because DASHBOARD_ADMIN_PASSWORD / DASHBOARD_ADMIN_PASSWORD_HASH is configured.',
+      });
+      return;
+    }
+    if (!isSetupRequired()) {
+      res.status(409).json({ error: 'Administrator account has already been initialized.' });
+      return;
+    }
+
+    const email = normalizeEmail(req.body?.email);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
+      return;
+    }
+
+    const created = createStoreUser({ email, password, role: 'admin' });
+    const sessionUser = { id: created.id, email: created.email, role: created.role, source: 'store' as const };
+    const session = createSessionForUser(sessionUser);
+    setSessionCookies(req, res, session.rawToken, session.csrfToken, session.ttlMs);
+
+    res.status(201).json({
+      authenticated: true,
+      user: getSanitizedUser(sessionUser),
+      csrfToken: session.csrfToken,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    if (!verifySameOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const email = normalizeEmail(req.body?.email);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rateKeys = [getClientKey(req), email ? `email:${email}` : 'email:empty'];
+    const limit = loginLimiter.check(rateKeys);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+      res.status(429).json({
+        error: `Too many failed sign-in attempts. Try again in ${limit.retryAfterSeconds} seconds.`,
+      });
+      return;
+    }
+
+    if (!email || !password) {
+      loginLimiter.recordFailure(rateKeys);
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const user = verifyCredentials(email, password);
+    if (!user) {
+      loginLimiter.recordFailure(rateKeys);
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    loginLimiter.reset(rateKeys);
+    const session = createSessionForUser(user);
+    setSessionCookies(req, res, session.rawToken, session.csrfToken, session.ttlMs);
+
+    res.json({
+      authenticated: true,
+      user: getSanitizedUser(user),
+      csrfToken: session.csrfToken,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req: Request, res: Response) => {
+    const cookies = parseCookies(req);
+    revokeSessionByToken(cookies[SESSION_COOKIE_NAME] ?? '');
+    clearSessionCookies(req, res);
+    res.json({ ok: true, authenticated: false });
+  });
+
+  app.get('/api/auth/users', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
+    const envAdmin = getEnvAdminConfig();
+    const storeUsers = (loadState().users ?? []).map((u) => ({
+      id: u.id,
+      email: u.email,
+      role: u.role,
+      createdAt: u.createdAt,
+      source: 'store' as const,
+    }));
+    const users = envAdmin.configured
+      ? [{ id: 'env_admin', email: envAdmin.email, role: 'admin' as const, createdAt: null, source: 'env' as const }, ...storeUsers]
+      : storeUsers;
+    res.json({ users });
+  });
+
+  app.post('/api/auth/users', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+    const email = normalizeEmail(req.body?.email);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const roleRaw = safeString(req.body?.role, 32) as UserRole;
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Valid email address is required.' });
+      return;
+    }
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
+      return;
+    }
+    if (!VALID_ROLES.has(roleRaw)) {
+      res.status(400).json({ error: 'Role must be "admin", "operator", or "viewer".' });
+      return;
+    }
+    const existing = (loadState().users ?? []).some((u) => normalizeEmail(u.email) === email);
+    if (existing) {
+      res.status(409).json({ error: 'A user with this email already exists.' });
+      return;
+    }
+    const created = createStoreUser({ email, password, role: roleRaw });
+    res.status(201).json({
+      user: {
+        id: created.id,
+        email: created.email,
+        role: created.role,
+        createdAt: created.createdAt,
+      },
+    });
+  });
+
+  app.get('/api/system/status', requireAuth, (req: Request, res: Response) => {
+    const user = req.authSession!.user;
     const state = loadState();
+    const visibleJobs = state.jobs.filter((j) => canAccessJob(user, j));
     const adapter = getActiveWorkerAdapter();
     const workerConfig = adapter.getConfiguration();
     const firebase = getFirebaseConfigStatus();
     const storage = getStorageStats();
 
-    const completedJobs = state.jobs.filter((j) => j.status === 'completed').length;
-    const runningJobs = state.jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
-    const failedJobs = state.jobs.filter((j) => j.status === 'failed' || j.status === 'blocked').length;
+    const completedJobs = visibleJobs.filter((j) => j.status === 'completed').length;
+    const runningJobs = visibleJobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
+    const failedJobs = visibleJobs.filter((j) => j.status === 'failed' || j.status === 'blocked').length;
 
     res.json({
       phase: 2,
       serverTime: new Date().toISOString(),
       jobCounts: {
-        total: state.jobs.length,
+        total: visibleJobs.length,
         completed: completedJobs,
         running: runningJobs,
         failed: failedJobs,
-        paused: state.jobs.filter((j) => j.status === 'paused').length,
+        paused: visibleJobs.filter((j) => j.status === 'paused').length,
       },
       worker: workerConfig,
       requestedProvider: getRequestedWorkerProvider(),
-      cloudflare: cloudflareAdapter.getConfiguration(),
+      cloudflare: activeCloudflareAdapter.getConfiguration(),
       availableAdapters: listWorkerAdapters().map((a) => a.getConfiguration()),
       firebase,
-      storage,
+      storage: user.role === 'admin'
+        ? storage
+        : { ...storage, artifactsDirectory: 'restricted' },
       costProtection: state.settings,
-      lastTestReport: state.lastTestReport,
+      lastTestReport: user.role === 'admin' ? state.lastTestReport : null,
       engineStatus: {
         cartoon2d: {
           primaryEngine: 'Synfig',
@@ -376,13 +595,13 @@ async function createServer() {
     });
   });
 
-  app.post('/api/worker/check', async (_req: Request, res: Response) => {
+  app.post('/api/worker/check', requireAuth, requireRole('admin', 'operator'), async (_req: Request, res: Response) => {
     const adapter = getActiveWorkerAdapter();
     const result = await adapter.checkAvailability();
     res.json(result);
   });
 
-  app.post('/api/worker/diagnostics', async (_req: Request, res: Response) => {
+  app.post('/api/worker/diagnostics', requireAuth, requireRole('admin', 'operator'), async (_req: Request, res: Response) => {
     const adapter = getActiveWorkerAdapter();
     const report = await adapter.runDiagnostics();
     res.json(report);
@@ -392,21 +611,33 @@ async function createServer() {
   // Phase 2: Cloudflare Worker -> GitHub Actions proxy routes
   // Secrets (CLOUDFLARE_WORKER_API_KEY, GITHUB_TOKEN) never leave server.
   // ------------------------------------------------------------------
-  app.get('/api/cloudflare/status', (_req: Request, res: Response) => {
+  app.get('/api/cloudflare/status', (req: Request, res: Response) => {
+    const cfg = activeCloudflareAdapter.getConfiguration();
+    const session = resolveSessionFromRequest(req);
+    if (!session) {
+      // Public deployment probe: reveal no worker URL, repo, missing env names, or internal notes.
+      res.json({
+        configured: cfg.configured,
+        provider: cfg.configured ? 'cloudflare' : 'unconfigured',
+        status: cfg.configured ? 'configured' : 'unconfigured',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
     res.json({
-      worker: cloudflareAdapter.getConfiguration(),
+      worker: cfg,
       apiVersion: '2.0.0',
       persistenceMode: 'stateless-github-correlated',
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.post('/api/cloudflare/health', async (_req: Request, res: Response) => {
-    const result = await cloudflareAdapter.checkCloudflareHealth();
+  app.post('/api/cloudflare/health', requireAuth, requireRole('admin', 'operator'), async (_req: Request, res: Response) => {
+    const result = await activeCloudflareAdapter.checkCloudflareHealth();
     res.json(result);
   });
 
-  app.post('/api/cloudflare/jobs', async (req: Request, res: Response) => {
+  app.post('/api/cloudflare/jobs', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const rawAction = safeString(req.body?.action, 64) || 'synfig-ffmpeg-smoke-test';
     if (rawAction !== 'synfig-ffmpeg-smoke-test' && rawAction !== 'probe-only') {
       res.status(400).json({ error: 'Only "synfig-ffmpeg-smoke-test" or "probe-only" are allowed.' });
@@ -419,10 +650,11 @@ async function createServer() {
       return;
     }
 
-    const cfg = cloudflareAdapter.getConfiguration();
+    const cfg = activeCloudflareAdapter.getConfiguration();
     const now = new Date().toISOString();
     const job: RenderJob = {
       id: createJobId(),
+      ownerId: req.authSession!.user.id,
       title:
         rawAction === 'probe-only'
           ? 'Cloudflare → 2D Worker Probe'
@@ -475,7 +707,7 @@ async function createServer() {
     job.checkpoints[0].updatedAt = now;
     job.checkpoints[0].detail = `Cloudflare Worker target: ${cfg.targetLabel}`;
 
-    const dispatch = await cloudflareAdapter.dispatchEngineTest(job, rawAction);
+    const dispatch = await activeCloudflareAdapter.dispatchEngineTest(job, rawAction);
     if (!dispatch.accepted) {
       job.status = 'failed';
       job.errorMessage = dispatch.message;
@@ -501,13 +733,17 @@ async function createServer() {
     res.status(202).json({ job, dispatched: true, message: dispatch.message });
   });
 
-  app.post('/api/cloudflare/jobs/:id/poll', async (req: Request, res: Response) => {
+  app.post('/api/cloudflare/jobs/:id/poll', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const job = loadState().jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
-    const remote = await cloudflareAdapter.fetchJobStatus(job);
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
+    const remote = await activeCloudflareAdapter.fetchJobStatus(job);
     const updated = updateState((s) => {
       const target = s.jobs.find((j) => j.id === job.id);
       if (!target) return null;
@@ -519,13 +755,17 @@ async function createServer() {
     res.json({ job: updated, remoteStatus: remote });
   });
 
-  app.get('/api/cloudflare/jobs/:id/artifacts', async (req: Request, res: Response) => {
+  app.get('/api/cloudflare/jobs/:id/artifacts', requireAuth, async (req: Request, res: Response) => {
     const job = loadState().jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
-    const listed = await cloudflareAdapter.fetchJobArtifacts(job.id);
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
+    const listed = await activeCloudflareAdapter.fetchJobArtifacts(job.id);
     res.status(listed.ok ? 200 : listed.httpStatus).json({
       jobId: job.id,
       ready: listed.ready,
@@ -547,14 +787,18 @@ async function createServer() {
     });
   });
 
-  app.post('/api/cloudflare/jobs/:id/artifacts', async (req: Request, res: Response) => {
+  app.post('/api/cloudflare/jobs/:id/artifacts', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const job = loadState().jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
 
-    const listed = await cloudflareAdapter.fetchJobArtifacts(job.id);
+    const listed = await activeCloudflareAdapter.fetchJobArtifacts(job.id);
     if (!listed.ok || !listed.ready) {
       res.status(listed.ok ? 409 : listed.httpStatus).json({
         error: listed.message,
@@ -579,7 +823,7 @@ async function createServer() {
       externalRunUrl: listed.githubRunUrl,
     };
 
-    const dl = await cloudflareAdapter.downloadJobArtifactViaWorker(job.id, candidate.id);
+    const dl = await activeCloudflareAdapter.downloadJobArtifactViaWorker(job.id, candidate.id);
     if (!dl.ok || !dl.data) {
       updateState((s) => {
         const target = s.jobs.find((j) => j.id === job.id);
@@ -619,6 +863,7 @@ async function createServer() {
         storedArtifact = {
           id: artifactId,
           jobId: target.id,
+          ownerId: target.ownerId ?? null,
           mode: target.mode,
           filename: 'test-animation.mp4',
           localPath: processed.mp4StoredFilename,
@@ -661,7 +906,7 @@ async function createServer() {
     });
   });
 
-  app.post('/api/worker/test-lab/run', async (req: Request, res: Response) => {
+  app.post('/api/worker/test-lab/run', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const rawAction = safeString(req.body?.action, 64) || 'synfig-ffmpeg-smoke-test';
     if (rawAction !== 'probe-only' && rawAction !== 'synfig-ffmpeg-smoke-test') {
       res.status(400).json({ error: 'Only "probe-only" or "synfig-ffmpeg-smoke-test" actions are permitted.' });
@@ -674,12 +919,16 @@ async function createServer() {
       return;
     }
 
-    const adapter = getActiveWorkerAdapter();
+    const adapter =
+      options.cloudflareAdapterOverride && getRequestedWorkerProvider() === 'cloudflare'
+        ? options.cloudflareAdapterOverride
+        : getActiveWorkerAdapter();
     const config = adapter.getConfiguration();
     const now = new Date().toISOString();
 
     const job: RenderJob = {
       id: createJobId(),
+      ownerId: req.authSession!.user.id,
       title:
         rawAction === 'probe-only'
           ? '2D Worker Environment Probe'
@@ -807,6 +1056,7 @@ async function createServer() {
           const artifactRecord: RenderArtifact = {
             id: createId('art'),
             jobId: job.id,
+            ownerId: job.ownerId ?? null,
             mode: job.mode,
             filename: report.artifact.filename,
             localPath: null,
@@ -848,11 +1098,11 @@ async function createServer() {
     res.json({ ok: true, jobId: updated.id, status: updated.status });
   });
 
-  app.get('/api/jobs', (req: Request, res: Response) => {
+  app.get('/api/jobs', requireAuth, (req: Request, res: Response) => {
     const statusFilter = safeString(req.query.status, 32);
     const modeFilter = safeString(req.query.mode, 32);
     const state = loadState();
-    let jobs = state.jobs;
+    let jobs = state.jobs.filter((j) => canAccessJob(req.authSession!.user, j));
     if (statusFilter && statusFilter !== 'all') {
       jobs = jobs.filter((j) => j.status === statusFilter);
     }
@@ -862,16 +1112,20 @@ async function createServer() {
     res.json({ jobs });
   });
 
-  app.get('/api/jobs/:id', (req: Request, res: Response) => {
+  app.get('/api/jobs/:id', requireAuth, (req: Request, res: Response) => {
     const job = loadState().jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
     res.json({ job });
   });
 
-  app.post('/api/jobs', async (req: Request, res: Response) => {
+  app.post('/api/jobs', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const title = safeString(req.body?.title, 120);
     const mode = safeString(req.body?.mode, 32) as ProductionMode;
     const action = safeString(req.body?.action, 64) as JobActionType;
@@ -899,7 +1153,10 @@ async function createServer() {
     }
 
     const now = new Date().toISOString();
-    const adapter = getActiveWorkerAdapter();
+    const adapter =
+      options.cloudflareAdapterOverride && getRequestedWorkerProvider() === 'cloudflare'
+        ? options.cloudflareAdapterOverride
+        : getActiveWorkerAdapter();
     const config = adapter.getConfiguration();
     const isRemote2DAction =
       mode === '2d_cartoon' &&
@@ -907,6 +1164,7 @@ async function createServer() {
 
     const job: RenderJob = {
       id: createJobId(),
+      ownerId: req.authSession!.user.id,
       title,
       mode,
       action,
@@ -997,11 +1255,15 @@ async function createServer() {
     res.status(201).json({ job, dispatched: false });
   });
 
-  app.post('/api/jobs/:id/refresh', async (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/refresh', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const state = loadState();
     const job = state.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
       return;
     }
     if (job.mode !== '2d_cartoon') {
@@ -1009,7 +1271,11 @@ async function createServer() {
       return;
     }
 
-    const status = await getAdapterForJob(job).fetchJobStatus(job);
+    const status = await (
+      job.workerProvider === 'cloudflare' && options.cloudflareAdapterOverride
+        ? options.cloudflareAdapterOverride
+        : getAdapterForJob(job)
+    ).fetchJobStatus(job);
     const updated = updateState((s) => {
       const target = s.jobs.find((j) => j.id === job.id);
       if (!target) return null;
@@ -1022,14 +1288,21 @@ async function createServer() {
     res.json({ job: updated, remoteStatus: status });
   });
 
-  app.post('/api/jobs/:id/logs', async (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/logs', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const state = loadState();
     const job = state.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
-    const adapter = getAdapterForJob(job);
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
+    const adapter: RemoteWorkerAdapter =
+      job.workerProvider === 'cloudflare' && options.cloudflareAdapterOverride
+        ? options.cloudflareAdapterOverride
+        : getAdapterForJob(job);
     if (!adapter.fetchJobLogs) {
       res.status(400).json({ error: 'Active worker adapter does not support remote log retrieval.' });
       return;
@@ -1063,11 +1336,15 @@ async function createServer() {
     });
   });
 
-  app.post('/api/jobs/:id/sync-artifacts', async (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/sync-artifacts', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const state = loadState();
     const job = state.jobs.find((j) => j.id === req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (!canAccessJob(req.authSession!.user, job)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
       return;
     }
     if (job.mode !== '2d_cartoon') {
@@ -1075,14 +1352,17 @@ async function createServer() {
       return;
     }
 
-    const adapter = getAdapterForJob(job);
+    const adapter =
+      job.workerProvider === 'cloudflare' && options.cloudflareAdapterOverride
+        ? options.cloudflareAdapterOverride
+        : getAdapterForJob(job);
     let runId = job.externalRunId;
     let externalRunUrl = job.externalRunUrl;
     let remoteStatusLabel: string = job.status;
     let dl: { ok: boolean; data?: Buffer; message: string };
 
     if (adapter.providerId === 'cloudflare') {
-      const listed = await cloudflareAdapter.fetchJobArtifacts(job.id);
+      const listed = await activeCloudflareAdapter.fetchJobArtifacts(job.id);
       runId = listed.githubRunId ?? runId;
       externalRunUrl = listed.githubRunUrl ?? externalRunUrl;
       remoteStatusLabel = listed.status ?? remoteStatusLabel;
@@ -1101,7 +1381,7 @@ async function createServer() {
         res.status(410).json({ error: 'The GitHub Actions artifact for this run has expired (7-day retention).' });
         return;
       }
-      dl = await cloudflareAdapter.downloadJobArtifactViaWorker(job.id, targetArtifact.id);
+      dl = await activeCloudflareAdapter.downloadJobArtifactViaWorker(job.id, targetArtifact.id);
     } else {
       if (!adapter.downloadArtifactArchive) {
         res.status(400).json({ error: 'Active worker adapter does not support artifact archive download.' });
@@ -1171,6 +1451,7 @@ async function createServer() {
         storedArtifact = {
           id: artifactId,
           jobId: target.id,
+          ownerId: target.ownerId ?? null,
           mode: target.mode,
           filename: 'test-animation.mp4',
           localPath: processed.mp4StoredFilename,
@@ -1221,7 +1502,16 @@ async function createServer() {
     });
   });
 
-  app.post('/api/jobs/:id/pause', (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/pause', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+    const existing = loadState().jobs.find((j) => j.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (!canAccessJob(req.authSession!.user, existing)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
     const updated = updateState((s) => {
       const job = s.jobs.find((j) => j.id === req.params.id);
       if (!job) return null;
@@ -1231,14 +1521,19 @@ async function createServer() {
       appendLog(job, 'info', 'Job paused by user. Completed checkpoints are preserved for resume.');
       return job;
     });
-    if (!updated) {
-      res.status(404).json({ error: 'Job not found.' });
-      return;
-    }
     res.json({ job: updated });
   });
 
-  app.post('/api/jobs/:id/resume', (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/resume', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
+    const existing = loadState().jobs.find((j) => j.id === req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (!canAccessJob(req.authSession!.user, existing)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
     const updated = updateState((s) => {
       const job = s.jobs.find((j) => j.id === req.params.id);
       if (!job) return null;
@@ -1250,17 +1545,17 @@ async function createServer() {
       appendLog(job, 'info', `Job resumed (${preserved} completed checkpoint(s) will be skipped).`);
       return job;
     });
-    if (!updated) {
-      res.status(404).json({ error: 'Job not found.' });
-      return;
-    }
     res.json({ job: updated });
   });
 
-  app.post('/api/jobs/:id/retry', async (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/retry', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const existing = loadState().jobs.find((j) => j.id === req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    if (!canAccessJob(req.authSession!.user, existing)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
       return;
     }
     if (existing.retryCount >= existing.maxRetries) {
@@ -1268,7 +1563,10 @@ async function createServer() {
       return;
     }
 
-    const adapter = getAdapterForJob(existing);
+    const adapter =
+      existing.workerProvider === 'cloudflare' && options.cloudflareAdapterOverride
+        ? options.cloudflareAdapterOverride
+        : getAdapterForJob(existing);
     const config = adapter.getConfiguration();
     const now = new Date().toISOString();
 
@@ -1341,15 +1639,23 @@ async function createServer() {
     res.json({ job: updated, dispatched: false });
   });
 
-  app.post('/api/jobs/:id/cancel', async (req: Request, res: Response) => {
+  app.post('/api/jobs/:id/cancel', requireAuth, requireRole('admin', 'operator'), async (req: Request, res: Response) => {
     const existing = loadState().jobs.find((j) => j.id === req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
+    if (!canAccessJob(req.authSession!.user, existing)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this job.' });
+      return;
+    }
     let cancelNote = 'Cancelled locally.';
     if (existing.mode === '2d_cartoon' && existing.externalRunId) {
-      const result = await getAdapterForJob(existing).cancelJob(existing);
+      const adapter =
+        existing.workerProvider === 'cloudflare' && options.cloudflareAdapterOverride
+          ? options.cloudflareAdapterOverride
+          : getAdapterForJob(existing);
+      const result = await adapter.cancelJob(existing);
       cancelNote = result.message;
     }
     const updated = updateState((s) => {
@@ -1364,17 +1670,33 @@ async function createServer() {
     res.json({ job: updated });
   });
 
-  app.get('/api/artifacts', (_req: Request, res: Response) => {
+  app.get('/api/artifacts', requireAuth, (req: Request, res: Response) => {
+    const user = req.authSession!.user;
     const state = loadState();
+    const visibleArtifacts = state.artifacts.filter((art) => {
+      const parentJob = state.jobs.find((j) => j.id === art.jobId);
+      return canAccessArtifact(user, art, parentJob);
+    });
+    const storage = getStorageStats();
     res.json({
-      artifacts: state.artifacts,
-      storage: getStorageStats(),
+      artifacts: visibleArtifacts,
+      storage: user.role === 'admin' ? storage : { ...storage, artifactsDirectory: 'restricted' },
     });
   });
 
-  app.get('/api/artifacts/:id/video', (req: Request, res: Response) => {
-    const artifact = loadState().artifacts.find((a) => a.id === req.params.id);
-    if (!artifact || !artifact.localPath) {
+  app.get('/api/artifacts/:id/video', requireAuth, (req: Request, res: Response) => {
+    const state = loadState();
+    const artifact = state.artifacts.find((a) => a.id === req.params.id);
+    if (!artifact) {
+      res.status(404).json({ error: 'No local video file stored for this artifact.' });
+      return;
+    }
+    const parentJob = state.jobs.find((j) => j.id === artifact.jobId);
+    if (!canAccessArtifact(req.authSession!.user, artifact, parentJob)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this artifact.' });
+      return;
+    }
+    if (!artifact.localPath) {
       res.status(404).json({ error: 'No local video file stored for this artifact.' });
       return;
     }
@@ -1391,6 +1713,7 @@ async function createServer() {
 
     res.setHeader('Content-Type', 'video/mp4');
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, no-store');
 
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -1415,11 +1738,11 @@ async function createServer() {
     fs.createReadStream(resolved).pipe(res);
   });
 
-  app.get('/api/providers', (_req: Request, res: Response) => {
+  app.get('/api/providers', requireAuth, (_req: Request, res: Response) => {
     res.json({ providers: loadState().providers });
   });
 
-  app.post('/api/providers', (req: Request, res: Response) => {
+  app.post('/api/providers', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
     const providerName = safeString(req.body?.providerName, 100);
     const modelName = safeString(req.body?.modelName, 120);
     if (!providerName || !modelName) {
@@ -1453,7 +1776,7 @@ async function createServer() {
     res.status(201).json({ provider: record });
   });
 
-  app.patch('/api/providers/:id', (req: Request, res: Response) => {
+  app.patch('/api/providers/:id', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
     const updated = updateState((s) => {
       const target = s.providers.find((p) => p.id === req.params.id);
       if (!target) return null;
@@ -1485,7 +1808,7 @@ async function createServer() {
     res.json({ provider: updated });
   });
 
-  app.delete('/api/providers/:id', (req: Request, res: Response) => {
+  app.delete('/api/providers/:id', requireAuth, requireRole('admin', 'operator'), (req: Request, res: Response) => {
     const removed = updateState((s) => {
       const idx = s.providers.findIndex((p) => p.id === req.params.id);
       if (idx === -1) return false;
@@ -1499,17 +1822,24 @@ async function createServer() {
     res.json({ deleted: true });
   });
 
-  app.get('/api/settings', (_req: Request, res: Response) => {
+  app.get('/api/settings', requireAuth, (req: Request, res: Response) => {
     const state = loadState();
+    const isAdmin = req.authSession!.user.role === 'admin';
     res.json({
       settings: state.settings,
-      worker: getActiveWorkerAdapter().getConfiguration(),
+      worker: isAdmin
+        ? getActiveWorkerAdapter().getConfiguration()
+        : {
+            ...getActiveWorkerAdapter().getConfiguration(),
+            targetLabel: null,
+            missingEnvVars: [],
+          },
       firebase: getFirebaseConfigStatus(),
       callbackEndpoint: '/api/worker/callback',
     });
   });
 
-  app.patch('/api/settings', (req: Request, res: Response) => {
+  app.patch('/api/settings', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
     const wantPaid = req.body?.paidApiCallsEnabled === true;
     const confirmation = safeString(req.body?.adminApprovalConfirmation, 64);
 
@@ -1543,7 +1873,7 @@ async function createServer() {
     res.json({ settings: updated });
   });
 
-  app.get('/api/worker/setup-bundle', (_req: Request, res: Response) => {
+  app.get('/api/worker/setup-bundle', requireAuth, requireRole('admin'), (_req: Request, res: Response) => {
     res.json({
       workflowPath: '.github/workflows/engine-test-lab.yml',
       scriptPath: 'worker/run_test_lab.sh',
@@ -1562,6 +1892,11 @@ async function createServer() {
         'GITHUB_BRANCH',
         'WORKER_CALLBACK_SECRET',
         'WORKER_ENDPOINT_URL',
+        'DASHBOARD_ADMIN_EMAIL',
+        'DASHBOARD_ADMIN_PASSWORD',
+        'DASHBOARD_ADMIN_PASSWORD_HASH',
+        'DASHBOARD_SESSION_TTL_MINUTES',
+        'ALLOWED_ORIGINS',
       ],
       githubRepoSecrets: [
         'WORKER_CALLBACK_URL',
@@ -1573,6 +1908,12 @@ async function createServer() {
   app.use('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.' });
   });
+
+  return app;
+}
+
+async function createServer() {
+  const app = createApp();
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -1590,11 +1931,17 @@ async function createServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Frameforge Phase 1 server listening on http://localhost:${PORT}`);
+    console.log(`Frameforge Phase 2 server listening on http://localhost:${PORT}`);
   });
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  createServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

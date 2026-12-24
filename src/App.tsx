@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AppShell } from './components/AppShell';
+import { AuthGate } from './components/AuthGate';
 import { EngineTestLabPage } from './components/EngineTestLabPage';
 import { JobQueuePage } from './components/JobQueuePage';
 import { OverviewPage } from './components/OverviewPage';
@@ -7,7 +8,7 @@ import { ProductionModesPage } from './components/ProductionModesPage';
 import { RenderHistoryPage } from './components/RenderHistoryPage';
 import { SettingsPage } from './components/SettingsPage';
 import { StoragePage } from './components/StoragePage';
-import { api } from './lib/api';
+import { api, onUnauthorized, type AuthUser } from './lib/api';
 import type {
   NavSection,
   ProviderEvaluation,
@@ -21,6 +22,10 @@ export default function App() {
   const [section, setSection] = useState<NavSection>('overview');
   const [testLabTab, setTestLabTab] = useState<'2d' | 'realistic'>('2d');
 
+  const [authChecked, setAuthChecked] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [jobs, setJobs] = useState<RenderJob[]>([]);
   const [artifacts, setArtifacts] = useState<RenderArtifact[]>([]);
@@ -31,7 +36,39 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const resetSessionState = useCallback(() => {
+    setCurrentUser(null);
+    setStatus(null);
+    setJobs([]);
+    setArtifacts([]);
+    setStorage(null);
+    setProviders([]);
+    setLoadError(null);
+  }, []);
+
+  const checkSession = useCallback(async () => {
+    try {
+      const session = await api.getSession();
+      setSetupRequired(session.setupRequired);
+      setCurrentUser(session.authenticated ? session.user : null);
+    } catch {
+      setCurrentUser(null);
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    onUnauthorized(() => {
+      resetSessionState();
+      void checkSession();
+    });
+    void checkSession();
+    return () => onUnauthorized(null);
+  }, [checkSession, resetSessionState]);
+
   const loadAll = useCallback(async (isInitial = false) => {
+    if (!currentUser) return;
     if (isInitial) setLoading(true);
     else setRefreshing(true);
     setLoadError(null);
@@ -55,16 +92,48 @@ export default function App() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [currentUser]);
 
   useEffect(() => {
-    void loadAll(true);
-  }, [loadAll]);
+    if (currentUser) {
+      void loadAll(true);
+    }
+  }, [currentUser, loadAll]);
+
+  const handleSignOut = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear client state regardless of server logout response.
+    }
+    resetSessionState();
+    await checkSession();
+  };
 
   const handleOpenTestLab = (tab: '2d' | 'realistic') => {
     setTestLabTab(tab);
     setSection('test-lab');
   };
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#0B0D10] text-[#94A3B8] flex items-center justify-center text-sm">
+        Checking session...
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthGate
+        setupRequired={setupRequired}
+        onAuthenticated={(user) => {
+          setSetupRequired(false);
+          setCurrentUser(user);
+        }}
+      />
+    );
+  }
 
   return (
     <AppShell
@@ -72,6 +141,8 @@ export default function App() {
       onNavigate={setSection}
       onRefresh={() => void loadAll(false)}
       refreshing={refreshing}
+      currentUser={currentUser}
+      onSignOut={() => void handleSignOut()}
     >
       {loadError && (
         <div className="mb-6 px-4 py-3 rounded-lg bg-[#231416] border border-[#5C2328] text-sm text-[#FCA5A5]">

@@ -39,6 +39,7 @@ export interface JobResourceLimits {
 
 export interface RenderJob {
   id: string;
+  ownerId?: string | null;
   title: string;
   mode: ProductionMode;
   action: JobActionType;
@@ -111,6 +112,7 @@ export interface WorkerTestReport {
 export interface RenderArtifact {
   id: string;
   jobId: string;
+  ownerId?: string | null;
   mode: ProductionMode;
   filename: string;
   localPath: string | null;
@@ -162,11 +164,34 @@ export interface CostProtectionSettings {
   artifactRetentionDays: number;
 }
 
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+export interface DashboardUser {
+  id: string;
+  email: string;
+  passwordHash: string;
+  role: UserRole;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredSession {
+  tokenHash: string;
+  userId: string;
+  email: string;
+  role: UserRole;
+  csrfToken: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface PlatformState {
   version: number;
   jobs: RenderJob[];
   artifacts: RenderArtifact[];
   providers: ProviderEvaluation[];
+  users?: DashboardUser[];
+  sessions?: StoredSession[];
   lastTestReport: WorkerTestReport | null;
   settings: CostProtectionSettings;
   updatedAt: string;
