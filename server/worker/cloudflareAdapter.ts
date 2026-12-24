@@ -55,6 +55,20 @@ function normalizeRawWorkerUrl(rawInput: string): string {
   return cleaned.replace(/\/+$/, '');
 }
 
+function normalizeRawApiKey(rawInput: string): string {
+  // Remove invisible zero-width / BOM characters and matching surrounding quotes
+  // while strictly preserving the 16-character minimum security requirement.
+  let cleaned = rawInput.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
 function getAllowedCustomHosts(): Set<string> {
   const raw = process.env.CLOUDFLARE_WORKER_ALLOWED_HOSTS ?? '';
   return new Set(
@@ -189,6 +203,13 @@ export function validateWorkerBaseUrl(rawUrl: string): {
   return { url: new URL(parsed.origin), reasonCode: null, reasonMessage: null };
 }
 
+export interface CloudflareConfigDiagnostics {
+  configured: boolean;
+  lengthValid: boolean;
+  workerUrlValid: boolean;
+  providerSelected: boolean;
+}
+
 export interface CloudflareHealthResult {
   configured: boolean;
   reachable: boolean;
@@ -208,6 +229,7 @@ export interface CloudflareHealthResult {
   } | null;
   persistenceMode: string | null;
   durableStorageConfigured: boolean | null;
+  diagnostics?: CloudflareConfigDiagnostics;
 }
 
 export interface CloudflareEnvState {
@@ -222,7 +244,7 @@ export interface CloudflareEnvState {
 
 export function readCloudflareEnv(): CloudflareEnvState {
   const rawUrl = normalizeRawWorkerUrl(process.env.CLOUDFLARE_WORKER_URL ?? '');
-  const apiKey = (process.env.CLOUDFLARE_WORKER_API_KEY ?? '').trim();
+  const apiKey = normalizeRawApiKey(process.env.CLOUDFLARE_WORKER_API_KEY ?? '');
   const validation = validateWorkerBaseUrl(rawUrl);
   const missingServerVars: string[] = [];
   if (!rawUrl) missingServerVars.push('CLOUDFLARE_WORKER_URL');
@@ -278,6 +300,31 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
     this.fetchImpl = fetchImpl;
   }
 
+  public getSafeDiagnostics(): CloudflareConfigDiagnostics {
+    const env = readCloudflareEnv();
+    const workerUrlValid = Boolean(env.baseUrl);
+    const lengthValid = env.apiKey.length >= 16;
+    const configured = workerUrlValid && lengthValid;
+
+    const requested = (process.env.WORKER_PROVIDER ?? '').trim().toLowerCase();
+    const hasGithub = Boolean(
+      (process.env.GITHUB_TOKEN ?? '').trim() &&
+        (process.env.GITHUB_REPO_OWNER ?? '').trim() &&
+        (process.env.GITHUB_REPO_NAME ?? '').trim(),
+    );
+    const hasCustomHttp = Boolean((process.env.WORKER_ENDPOINT_URL ?? '').trim());
+    const providerSelected =
+      requested === 'cloudflare' ||
+      (requested === '' && (configured || (!hasGithub && !hasCustomHttp)));
+
+    return {
+      configured,
+      lengthValid,
+      workerUrlValid,
+      providerSelected,
+    };
+  }
+
   public getConfiguration(): WorkerConfigurationSummary {
     const env = readCloudflareEnv();
     const configured = Boolean(env.baseUrl) && env.apiKey.length >= 16;
@@ -295,7 +342,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
       isTemporaryCandidate: false,
       missingEnvVars: env.missingServerVars,
       targetLabel: env.baseUrl ? env.baseUrl.origin : null,
-      callbackConfigured: Boolean(env.apiKey),
+      callbackConfigured: env.apiKey.length >= 16,
       notes,
     };
   }
@@ -303,6 +350,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
   public async checkCloudflareHealth(): Promise<CloudflareHealthResult> {
     const checkedAt = new Date().toISOString();
     const env = readCloudflareEnv();
+    const diagnostics = this.getSafeDiagnostics();
     if (!env.baseUrl) {
       return {
         configured: false,
@@ -320,6 +368,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
         target: null,
         persistenceMode: null,
         durableStorageConfigured: null,
+        diagnostics,
       };
     }
 
@@ -344,6 +393,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
           target: null,
           persistenceMode: null,
           durableStorageConfigured: null,
+          diagnostics,
         };
       }
 
@@ -391,6 +441,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
           typeof data.persistence?.durable_storage_configured === 'boolean'
             ? data.persistence.durable_storage_configured
             : null,
+        diagnostics,
       };
     } catch (error) {
       return {
@@ -410,6 +461,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
         target: null,
         persistenceMode: null,
         durableStorageConfigured: null,
+        diagnostics,
       };
     }
   }

@@ -511,6 +511,59 @@ test('[SIMULATED] Backend adapter handles wrong API key (401) and redacts secret
   });
 });
 
+test('Safe Cloudflare diagnostics report only 4 boolean flags and normalize quoted/BOM keys without weakening 16-char minimum', async () => {
+  const bridgeFetch: typeof fetch = async (input, init) =>
+    handleWorkerRequest(new Request(input, init), WORKER_ENV);
+  const adapter = new CloudflareWorkerAdapter(bridgeFetch);
+
+  // Quoted + zero-width key >= 16 chars normalizes cleanly and passes Worker Bearer auth
+  await withEnv(
+    {
+      WORKER_PROVIDER: 'cloudflare',
+      CLOUDFLARE_WORKER_URL: WORKER_URL,
+      CLOUDFLARE_WORKER_API_KEY: `"\u200b${SHARED_API_KEY}\uFEFF"`,
+    },
+    async () => {
+      const diag = adapter.getSafeDiagnostics();
+      assert.deepEqual(diag, {
+        configured: true,
+        lengthValid: true,
+        workerUrlValid: true,
+        providerSelected: true,
+      });
+      const h = await adapter.checkCloudflareHealth();
+      assert.equal(h.status, 'connected');
+      assert.deepEqual(h.diagnostics, diag);
+      const dispatch = await adapter.dispatchEngineTest(makeJob(), 'probe-only');
+      assert.notEqual(dispatch.errorCode, 'worker_not_configured');
+      assert.notEqual(dispatch.errorCode, 'insufficient_permissions');
+      assert.ok(!JSON.stringify(h).includes(SHARED_API_KEY));
+    },
+  );
+
+  // Quoted 14-char key (< 16 after unquoting!) must STILL fail lengthValid
+  await withEnv(
+    {
+      WORKER_PROVIDER: 'github-actions',
+      CLOUDFLARE_WORKER_URL: WORKER_URL,
+      CLOUDFLARE_WORKER_API_KEY: '"short_14_chars"',
+    },
+    async () => {
+      const diag = adapter.getSafeDiagnostics();
+      assert.deepEqual(diag, {
+        configured: false,
+        lengthValid: false,
+        workerUrlValid: true,
+        providerSelected: false,
+      });
+      const h = await adapter.checkCloudflareHealth();
+      assert.equal(h.status, 'configuration_incomplete');
+      assert.deepEqual(h.diagnostics, diag);
+      assert.ok(!JSON.stringify(h).includes('short_14_chars'));
+    },
+  );
+});
+
 async function main() {
   let passed = 0;
   let failed = 0;

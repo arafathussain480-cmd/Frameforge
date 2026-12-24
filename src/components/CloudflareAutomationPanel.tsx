@@ -49,6 +49,7 @@ export function CloudflareAutomationPanel({
         tone: res.status === 'connected' ? 'success' : 'error',
         message: res.message,
       });
+      await onDataChanged();
     } catch (error) {
       setFeedback({
         tone: 'error',
@@ -270,6 +271,34 @@ export function CloudflareAutomationPanel({
               {health.persistenceMode ?? 'stateless-github-correlated'}
             </dd>
           </div>
+        </dl>
+      )}
+
+      {(health?.diagnostics ?? status?.cloudflareDiagnostics) && (
+        <dl className="pt-3 border-t border-[#202630] grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          {(() => {
+            const diag = health?.diagnostics ?? status?.cloudflareDiagnostics!;
+            return (
+              <>
+                <div>
+                  <dt className="text-[#64748B]">configured</dt>
+                  <dd className="mt-0.5 text-[#F1F5F9] font-mono">{String(diag.configured)}</dd>
+                </div>
+                <div>
+                  <dt className="text-[#64748B]">lengthValid</dt>
+                  <dd className="mt-0.5 text-[#F1F5F9] font-mono">{String(diag.lengthValid)}</dd>
+                </div>
+                <div>
+                  <dt className="text-[#64748B]">workerUrlValid</dt>
+                  <dd className="mt-0.5 text-[#F1F5F9] font-mono">{String(diag.workerUrlValid)}</dd>
+                </div>
+                <div>
+                  <dt className="text-[#64748B]">providerSelected</dt>
+                  <dd className="mt-0.5 text-[#F1F5F9] font-mono">{String(diag.providerSelected)}</dd>
+                </div>
+              </>
+            );
+          })()}
         </dl>
       )}
 

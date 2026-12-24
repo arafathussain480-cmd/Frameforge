@@ -568,6 +568,57 @@ async function main() {
       assert.equal(validCb.json.ok, true);
     });
 
+    await runTest('13. Cloudflare status/health/dispatch return safe 4-boolean diagnostics without exposing keys', async () => {
+      const authStatus = await admin.request('GET', '/api/cloudflare/status');
+      assert.equal(authStatus.status, 200);
+      assert.deepEqual(authStatus.json.diagnostics, {
+        configured: true,
+        lengthValid: true,
+        workerUrlValid: true,
+        providerSelected: true,
+      });
+      assert.ok(!authStatus.text.includes(SHARED_WORKER_KEY));
+
+      const healthRes = await admin.request('POST', '/api/cloudflare/health');
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.json.status, 'connected');
+      assert.deepEqual(healthRes.json.diagnostics, {
+        configured: true,
+        lengthValid: true,
+        workerUrlValid: true,
+        providerSelected: true,
+      });
+      assert.ok(!healthRes.text.includes(SHARED_WORKER_KEY));
+
+      const restoreShortKey = setEnv({ CLOUDFLARE_WORKER_API_KEY: 'too_short_key' });
+      try {
+        const shortStatus = await anon.request('GET', '/api/cloudflare/status');
+        assert.equal(shortStatus.status, 200);
+        assert.deepEqual(shortStatus.json.diagnostics, {
+          configured: false,
+          lengthValid: false,
+          workerUrlValid: true,
+          providerSelected: true,
+        });
+        assert.ok(!shortStatus.text.includes('too_short_key'));
+
+        const shortJob = await admin.request('POST', '/api/cloudflare/jobs', {
+          body: { action: 'probe-only' },
+        });
+        assert.equal(shortJob.status, 409);
+        assert.match(String(shortJob.json.message), /at least 16 characters/i);
+        assert.deepEqual(shortJob.json.diagnostics, {
+          configured: false,
+          lengthValid: false,
+          workerUrlValid: true,
+          providerSelected: true,
+        });
+        assert.ok(!shortJob.text.includes('too_short_key'));
+      } finally {
+        restoreShortKey();
+      }
+    });
+
     // Sanity check: confirm state still contains no plaintext secrets.
     const finalState = JSON.stringify(loadState());
     assert.ok(!finalState.includes(SHARED_WORKER_KEY));

@@ -700,7 +700,9 @@ export function createApp(options: CreateAppOptions = {}) {
       repo.getLastTestReport(),
     ]);
     const visibleJobs = allJobs.filter((j) => canAccessJob(user, j));
-    const adapter = getActiveWorkerAdapter();
+    const selectedAdapter = getActiveWorkerAdapter();
+    const adapter =
+      selectedAdapter.providerId === 'cloudflare' ? activeCloudflareAdapter : selectedAdapter;
     const workerConfig = adapter.getConfiguration();
     const firebase = getFirebaseConfigStatus();
     const storage = getStorageStats();
@@ -723,6 +725,7 @@ export function createApp(options: CreateAppOptions = {}) {
       worker: workerConfig,
       requestedProvider: getRequestedWorkerProvider(),
       cloudflare: activeCloudflareAdapter.getConfiguration(),
+      cloudflareDiagnostics: activeCloudflareAdapter.getSafeDiagnostics(),
       availableAdapters: listWorkerAdapters().map((a) => a.getConfiguration()),
       firebase,
       storage: user.role === 'admin'
@@ -759,13 +762,15 @@ export function createApp(options: CreateAppOptions = {}) {
   }));
 
   app.post('/api/worker/check', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (_req: Request, res: Response) => {
-    const adapter = getActiveWorkerAdapter();
+    const selected = getActiveWorkerAdapter();
+    const adapter = selected.providerId === 'cloudflare' ? activeCloudflareAdapter : selected;
     const result = await adapter.checkAvailability();
     res.json(result);
   }));
 
   app.post('/api/worker/diagnostics', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (_req: Request, res: Response) => {
-    const adapter = getActiveWorkerAdapter();
+    const selected = getActiveWorkerAdapter();
+    const adapter = selected.providerId === 'cloudflare' ? activeCloudflareAdapter : selected;
     const report = await adapter.runDiagnostics();
     res.json(report);
   }));
@@ -776,6 +781,7 @@ export function createApp(options: CreateAppOptions = {}) {
   // ------------------------------------------------------------------
   app.get('/api/cloudflare/status', asyncHandler(async (req: Request, res: Response) => {
     const cfg = activeCloudflareAdapter.getConfiguration();
+    const diagnostics = activeCloudflareAdapter.getSafeDiagnostics();
     let session = null;
     try {
       session = await resolveSessionFromRequest(req, repo);
@@ -789,12 +795,14 @@ export function createApp(options: CreateAppOptions = {}) {
         configured: cfg.configured,
         provider: cfg.configured ? 'cloudflare' : 'unconfigured',
         status: cfg.configured ? 'configured' : 'unconfigured',
+        diagnostics,
         timestamp: new Date().toISOString(),
       });
       return;
     }
     res.json({
       worker: cfg,
+      diagnostics,
       apiVersion: '2.0.0',
       persistenceMode: 'stateless-github-correlated',
       timestamp: new Date().toISOString(),
@@ -877,7 +885,11 @@ export function createApp(options: CreateAppOptions = {}) {
     appendLog(job, 'info', `Created Cloudflare orchestration job (${rawAction}).`);
 
     if (!cfg.configured) {
-      const msg = `Cloudflare Worker not configured. Missing server env vars: ${cfg.missingEnvVars.join(', ')}.`;
+      const diagnostics = activeCloudflareAdapter.getSafeDiagnostics();
+      const msg =
+        cfg.missingEnvVars.length > 0
+          ? `Cloudflare Worker not configured. Missing server env vars: ${cfg.missingEnvVars.join(', ')}.`
+          : cfg.notes;
       job.status = 'blocked';
       job.errorMessage = msg;
       job.checkpoints[0].status = 'failed';
@@ -893,7 +905,7 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(200).json({ job: saved.job, dispatched: false, deduplicated: true, message: 'Duplicate request ignored.' });
         return;
       }
-      res.status(409).json({ job: saved.job, dispatched: false, message: msg });
+      res.status(409).json({ job: saved.job, dispatched: false, diagnostics, message: msg });
       return;
     }
 
@@ -1452,7 +1464,11 @@ export function createApp(options: CreateAppOptions = {}) {
     // (or active adapter is Cloudflare) and credentials are configured.
     if (isRemote2DAction && adapter.providerId === 'cloudflare' && shouldDispatch) {
       if (!config.configured) {
-        const msg = `Cloudflare Worker not configured. Missing server env vars: ${config.missingEnvVars.join(', ')}.`;
+        const diagnostics = activeCloudflareAdapter.getSafeDiagnostics();
+        const msg =
+          config.missingEnvVars.length > 0
+            ? `Cloudflare Worker not configured. Missing server env vars: ${config.missingEnvVars.join(', ')}.`
+            : config.notes;
         job.status = 'blocked';
         job.errorMessage = msg;
         job.checkpoints[0].status = 'failed';
@@ -1460,7 +1476,7 @@ export function createApp(options: CreateAppOptions = {}) {
         job.checkpoints[0].detail = msg;
         appendLog(job, 'warn', msg);
         const saved = await repo.createJob(job);
-        res.status(201).json({ job: saved.job, dispatched: false, message: msg });
+        res.status(201).json({ job: saved.job, dispatched: false, diagnostics, message: msg });
         return;
       }
 

@@ -80,6 +80,13 @@ export interface WorkerConfigurationSummary {
   notes: string;
 }
 
+export interface CloudflareConfigDiagnostics {
+  configured: boolean;
+  lengthValid: boolean;
+  workerUrlValid: boolean;
+  providerSelected: boolean;
+}
+
 export interface CloudflareHealthResult {
   configured: boolean;
   reachable: boolean;
@@ -99,6 +106,7 @@ export interface CloudflareHealthResult {
   } | null;
   persistenceMode: string | null;
   durableStorageConfigured: boolean | null;
+  diagnostics?: CloudflareConfigDiagnostics;
 }
 
 export interface WorkerAvailabilityResult {
@@ -269,6 +277,7 @@ export interface SystemStatus {
   };
   worker: WorkerConfigurationSummary;
   cloudflare?: WorkerConfigurationSummary;
+  cloudflareDiagnostics?: CloudflareConfigDiagnostics;
   availableAdapters: WorkerConfigurationSummary[];
   firebase: FirebaseStatus;
   storage: StorageStats;
