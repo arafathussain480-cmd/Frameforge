@@ -39,6 +39,8 @@ function validateWorkerBaseUrl(rawUrl: string): URL | null {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash) return null;
     if (isBlockedHost(parsed.hostname)) return null;
     return parsed;
   } catch {
@@ -91,13 +93,45 @@ export function readCloudflareEnv(): CloudflareEnvState {
   };
 }
 
+export interface CloudflareArtifactItem {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  expired: boolean;
+  createdAt: string | null;
+  expiresAt: string | null;
+  downloadPath: string | null;
+}
+
+export interface CloudflareArtifactsResult {
+  ok: boolean;
+  ready: boolean;
+  httpStatus: number;
+  jobId: string;
+  githubRunId: string | null;
+  githubRunUrl: string | null;
+  status: string | null;
+  conclusion: string | null;
+  artifacts: CloudflareArtifactItem[];
+  message: string;
+}
+
 function redactSecret(text: string, secret: string): string {
-  if (!secret) return text;
-  return text.split(secret).join('[REDACTED]');
+  let out = text;
+  if (secret) {
+    out = out.split(secret).join('[REDACTED]');
+  }
+  out = out.replace(/\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[REDACTED]');
+  return out;
 }
 
 export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
   public readonly providerId = 'cloudflare' as const;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(fetchImpl: typeof fetch = fetch) {
+    this.fetchImpl = fetchImpl;
+  }
 
   public getConfiguration(): WorkerConfigurationSummary {
     const env = readCloudflareEnv();
@@ -145,7 +179,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
     }
 
     try {
-      const res = await fetch(new URL('/health', env.baseUrl), {
+      const res = await this.fetchImpl(new URL('/health', env.baseUrl), {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(10_000),
@@ -179,15 +213,27 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
         persistence?: { mode?: string; durable_storage_configured?: boolean };
       };
 
-      const fullyReady = data.status === 'ok' && Boolean(data.github_configured) && Boolean(data.auth_configured);
+      const serverKeyReady = env.apiKey.length >= 16;
+      const workerReady = data.status === 'ok' && Boolean(data.github_configured) && Boolean(data.auth_configured);
+      const fullyReady = serverKeyReady && workerReady;
+
+      const healthStatus: CloudflareHealthResult['status'] = fullyReady
+        ? 'connected'
+        : workerReady && !serverKeyReady
+          ? 'configuration_incomplete'
+          : 'degraded';
+
+      const healthMessage = fullyReady
+        ? `Connected to Cloudflare Worker v${data.api_version ?? '?'} targeting ${data.target?.owner}/${data.target?.repo} (${data.target?.workflow_file}).`
+        : workerReady && !serverKeyReady
+          ? 'Cloudflare Worker is reachable and ready, but CLOUDFLARE_WORKER_API_KEY is missing or shorter than 16 characters on this backend server.'
+          : `Cloudflare Worker reachable, but configuration is incomplete on the Worker (missing: ${(data.missing_config ?? []).join(', ') || 'check auth/GitHub configuration'}).`;
 
       return {
-        configured: env.apiKey.length >= 16,
+        configured: serverKeyReady,
         reachable: true,
-        status: fullyReady ? 'connected' : 'degraded',
-        message: fullyReady
-          ? `Connected to Cloudflare Worker v${data.api_version ?? '?'} targeting ${data.target?.owner}/${data.target?.repo} (${data.target?.workflow_file}).`
-          : `Cloudflare Worker reachable, but configuration is incomplete on the Worker (missing: ${(data.missing_config ?? []).join(', ') || 'check auth/CORS'}).`,
+        status: healthStatus,
+        message: healthMessage,
         checkedAt,
         apiVersion: data.api_version ?? null,
         githubConfigured: typeof data.github_configured === 'boolean' ? data.github_configured : null,
@@ -348,7 +394,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
     }
 
     try {
-      const res = await fetch(new URL('/api/jobs', env.baseUrl), {
+      const res = await this.fetchImpl(new URL('/api/jobs', env.baseUrl), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -418,7 +464,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
     }
 
     try {
-      const res = await fetch(new URL(`/api/jobs/${encodeURIComponent(job.id)}`, env.baseUrl), {
+      const res = await this.fetchImpl(new URL(`/api/jobs/${encodeURIComponent(job.id)}`, env.baseUrl), {
         method: 'GET',
         headers: {
           Accept: 'application/json',
@@ -451,37 +497,16 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
 
       const artifacts: WorkerRunStatusResult['artifacts'] = [];
       if (data.status === 'completed' && data.conclusion === 'success') {
-        const artRes = await fetch(
-          new URL(`/api/jobs/${encodeURIComponent(job.id)}/artifacts`, env.baseUrl),
-          {
-            method: 'GET',
-            headers: {
-              Accept: 'application/json',
-              Authorization: `Bearer ${env.apiKey}`,
-            },
-            signal: AbortSignal.timeout(12_000),
-          },
-        );
-        if (artRes.ok) {
-          const artData = (await artRes.json()) as {
-            artifacts?: Array<{
-              id: string;
-              name: string;
-              size_bytes: number;
-              expired: boolean;
-              download_path: string | null;
-            }>;
-          };
-          for (const item of artData.artifacts ?? []) {
-            artifacts.push({
-              id: item.id,
-              name: item.name,
-              sizeBytes: item.size_bytes,
-              expired: Boolean(item.expired),
-              url: data.github_run_url ?? null,
-              downloadUrl: item.download_path,
-            });
-          }
+        const listed = await this.fetchJobArtifacts(job.id);
+        for (const item of listed.artifacts) {
+          artifacts.push({
+            id: item.id,
+            name: item.name,
+            sizeBytes: item.sizeBytes,
+            expired: item.expired,
+            url: data.github_run_url ?? listed.githubRunUrl,
+            downloadUrl: item.downloadPath,
+          });
         }
       }
 
@@ -510,6 +535,98 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
     }
   }
 
+  public async fetchJobArtifacts(jobId: string): Promise<CloudflareArtifactsResult> {
+    const env = readCloudflareEnv();
+    if (!env.baseUrl || env.apiKey.length < 16) {
+      return {
+        ok: false,
+        ready: false,
+        httpStatus: 503,
+        jobId,
+        githubRunId: null,
+        githubRunUrl: null,
+        status: null,
+        conclusion: null,
+        artifacts: [],
+        message: 'Cloudflare Worker not configured. Set CLOUDFLARE_WORKER_URL and CLOUDFLARE_WORKER_API_KEY on the server.',
+      };
+    }
+
+    try {
+      const res = await this.fetchImpl(
+        new URL(`/api/jobs/${encodeURIComponent(jobId)}/artifacts`, env.baseUrl),
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${env.apiKey}`,
+          },
+          signal: AbortSignal.timeout(12_000),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ready?: boolean;
+        github_run_id?: string | null;
+        github_run_url?: string | null;
+        status?: string | null;
+        conclusion?: string | null;
+        message?: string;
+        error?: string;
+        artifacts?: Array<{
+          id: string;
+          name: string;
+          size_bytes: number;
+          expired: boolean;
+          created_at?: string | null;
+          expires_at?: string | null;
+          download_path: string | null;
+        }>;
+      };
+
+      const artifacts: CloudflareArtifactItem[] = (data.artifacts ?? []).map((item) => ({
+        id: String(item.id),
+        name: item.name,
+        sizeBytes: Number(item.size_bytes ?? 0),
+        expired: Boolean(item.expired),
+        createdAt: item.created_at ?? null,
+        expiresAt: item.expires_at ?? null,
+        downloadPath: item.download_path ?? null,
+      }));
+
+      return {
+        ok: res.ok,
+        ready: res.ok && Boolean(data.ready),
+        httpStatus: res.status,
+        jobId,
+        githubRunId: data.github_run_id ?? null,
+        githubRunUrl: data.github_run_url ?? null,
+        status: data.status ?? null,
+        conclusion: data.conclusion ?? null,
+        artifacts,
+        message: redactSecret(
+          data.error ?? data.message ?? `Artifact query returned HTTP ${res.status}.`,
+          env.apiKey,
+        ),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        ready: false,
+        httpStatus: 504,
+        jobId,
+        githubRunId: null,
+        githubRunUrl: null,
+        status: null,
+        conclusion: null,
+        artifacts: [],
+        message: redactSecret(
+          `Error querying Cloudflare Worker artifacts: ${error instanceof Error ? error.message : 'network error'}.`,
+          env.apiKey,
+        ),
+      };
+    }
+  }
+
   public async downloadJobArtifactViaWorker(
     jobId: string,
     artifactId: string,
@@ -523,7 +640,7 @@ export class CloudflareWorkerAdapter implements RemoteWorkerAdapter {
         `/api/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(artifactId)}/download`,
         env.baseUrl,
       );
-      const res = await fetch(url, {
+      const res = await this.fetchImpl(url, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${env.apiKey}`,

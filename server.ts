@@ -14,7 +14,13 @@ import type {
   RenderJob,
   WorkerTestReport,
 } from './server/types.ts';
-import { cloudflareAdapter, getActiveWorkerAdapter, listWorkerAdapters } from './server/worker/manager.ts';
+import {
+  cloudflareAdapter,
+  getActiveWorkerAdapter,
+  getAdapterForJob,
+  getRequestedWorkerProvider,
+  listWorkerAdapters,
+} from './server/worker/manager.ts';
 import { processArtifactZip } from './server/worker/artifactProcessor.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -334,6 +340,7 @@ async function createServer() {
         paused: state.jobs.filter((j) => j.status === 'paused').length,
       },
       worker: workerConfig,
+      requestedProvider: getRequestedWorkerProvider(),
       cloudflare: cloudflareAdapter.getConfiguration(),
       availableAdapters: listWorkerAdapters().map((a) => a.getConfiguration()),
       firebase,
@@ -522,6 +529,34 @@ async function createServer() {
     res.json({ job: updated, remoteStatus: remote });
   });
 
+  app.get('/api/cloudflare/jobs/:id/artifacts', async (req: Request, res: Response) => {
+    const job = loadState().jobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.' });
+      return;
+    }
+    const listed = await cloudflareAdapter.fetchJobArtifacts(job.id);
+    res.status(listed.ok ? 200 : listed.httpStatus).json({
+      jobId: job.id,
+      ready: listed.ready,
+      githubRunId: listed.githubRunId,
+      githubRunUrl: listed.githubRunUrl,
+      status: listed.status,
+      conclusion: listed.conclusion,
+      artifacts: listed.artifacts.map((a) => ({
+        id: a.id,
+        name: a.name,
+        sizeBytes: a.sizeBytes,
+        expired: a.expired,
+        createdAt: a.createdAt,
+        expiresAt: a.expiresAt,
+        // Never expose direct credentialed links or Worker API keys to browsers.
+        downloadAvailable: !a.expired && listed.ready,
+      })),
+      message: listed.message,
+    });
+  });
+
   app.post('/api/cloudflare/jobs/:id/artifacts', async (req: Request, res: Response) => {
     const job = loadState().jobs.find((j) => j.id === req.params.id);
     if (!job) {
@@ -529,23 +564,30 @@ async function createServer() {
       return;
     }
 
-    const remote = await cloudflareAdapter.fetchJobStatus(job);
-    if (!remote.found || remote.status !== 'completed' || remote.conclusion !== 'success') {
-      res.status(409).json({
-        error: `Artifact not ready. Correlated GitHub Actions run status is "${remote.status}" (conclusion: ${remote.conclusion ?? 'pending'}).`,
-        remoteStatus: remote,
+    const listed = await cloudflareAdapter.fetchJobArtifacts(job.id);
+    if (!listed.ok || !listed.ready) {
+      res.status(listed.ok ? 409 : listed.httpStatus).json({
+        error: listed.message,
+        ready: false,
+        status: listed.status,
+        conclusion: listed.conclusion,
+        githubRunId: listed.githubRunId,
       });
       return;
     }
 
-    const candidate = remote.artifacts.find((a) => !a.expired);
+    const candidate = listed.artifacts.find((a) => !a.expired);
     if (!candidate) {
       res.status(404).json({
         error: 'Run completed successfully, but no non-expired artifact matching this job ID was found.',
-        remoteStatus: remote,
       });
       return;
     }
+
+    const remote = {
+      externalRunId: listed.githubRunId,
+      externalRunUrl: listed.githubRunUrl,
+    };
 
     const dl = await cloudflareAdapter.downloadJobArtifactViaWorker(job.id, candidate.id);
     if (!dl.ok || !dl.data) {
@@ -715,7 +757,7 @@ async function createServer() {
       return;
     }
 
-    job.status = 'running';
+    job.status = dispatch.externalRunId ? 'running' : 'queued';
     job.startedAt = new Date().toISOString();
     job.externalRunId = dispatch.externalRunId;
     job.externalRunUrl = dispatch.externalRunUrl;
@@ -825,10 +867,11 @@ async function createServer() {
     res.json({ job });
   });
 
-  app.post('/api/jobs', (req: Request, res: Response) => {
+  app.post('/api/jobs', async (req: Request, res: Response) => {
     const title = safeString(req.body?.title, 120);
     const mode = safeString(req.body?.mode, 32) as ProductionMode;
     const action = safeString(req.body?.action, 64) as JobActionType;
+    const shouldDispatch = req.body?.dispatch !== false;
 
     if (!title) {
       res.status(400).json({ error: 'Job title is required.' });
@@ -854,13 +897,21 @@ async function createServer() {
     const now = new Date().toISOString();
     const adapter = getActiveWorkerAdapter();
     const config = adapter.getConfiguration();
+    const isRemote2DAction =
+      mode === '2d_cartoon' &&
+      (action === 'synfig-ffmpeg-smoke-test' || action === 'probe-only');
 
     const job: RenderJob = {
       id: createJobId(),
       title,
       mode,
       action,
-      engine: mode === '2d_cartoon' ? 'Synfig CLI + FFmpeg' : 'Hosted AI Video Provider Tracker',
+      engine:
+        mode === '2d_cartoon'
+          ? config.provider === 'cloudflare'
+            ? 'Synfig CLI + FFmpeg (via Cloudflare → GitHub Actions)'
+            : 'Synfig CLI + FFmpeg'
+          : 'Hosted AI Video Provider Tracker',
       status: 'queued',
       retryCount: 0,
       maxRetries: 2,
@@ -891,10 +942,55 @@ async function createServer() {
       completedAt: null,
     };
 
+    // Route Job Queue 2D dispatch through Cloudflare when WORKER_PROVIDER=cloudflare
+    // (or active adapter is Cloudflare) and credentials are configured.
+    if (isRemote2DAction && adapter.providerId === 'cloudflare' && shouldDispatch) {
+      if (!config.configured) {
+        const msg = `Cloudflare Worker not configured. Missing server env vars: ${config.missingEnvVars.join(', ')}.`;
+        job.status = 'blocked';
+        job.errorMessage = msg;
+        job.checkpoints[0].status = 'failed';
+        job.checkpoints[0].updatedAt = now;
+        job.checkpoints[0].detail = msg;
+        appendLog(job, 'warn', msg);
+        updateState((s) => {
+          s.jobs.unshift(job);
+        });
+        res.status(201).json({ job, dispatched: false, message: msg });
+        return;
+      }
+
+      job.checkpoints[0].status = 'completed';
+      job.checkpoints[0].updatedAt = now;
+      job.checkpoints[0].detail = `Cloudflare Worker target: ${config.targetLabel}`;
+      const dispatch = await adapter.dispatchEngineTest(job, action);
+      if (!dispatch.accepted) {
+        job.status = 'failed';
+        job.errorMessage = dispatch.message;
+        appendLog(job, 'error', dispatch.message);
+        updateState((s) => {
+          s.jobs.unshift(job);
+        });
+        res.status(502).json({ job, dispatched: false, message: dispatch.message });
+        return;
+      }
+
+      job.status = dispatch.externalRunId ? 'running' : 'queued';
+      job.startedAt = new Date().toISOString();
+      job.externalRunId = dispatch.externalRunId;
+      job.externalRunUrl = dispatch.externalRunUrl;
+      appendLog(job, 'info', dispatch.message);
+      updateState((s) => {
+        s.jobs.unshift(job);
+      });
+      res.status(202).json({ job, dispatched: true, message: dispatch.message });
+      return;
+    }
+
     updateState((s) => {
       s.jobs.unshift(job);
     });
-    res.status(201).json({ job });
+    res.status(201).json({ job, dispatched: false });
   });
 
   app.post('/api/jobs/:id/refresh', async (req: Request, res: Response) => {
@@ -909,18 +1005,21 @@ async function createServer() {
       return;
     }
 
-    const status = await getActiveWorkerAdapter().fetchJobStatus(job);
+    const status = await getAdapterForJob(job).fetchJobStatus(job);
     const updated = updateState((s) => {
       const target = s.jobs.find((j) => j.id === job.id);
       if (!target) return null;
       target.updatedAt = new Date().toISOString();
       if (status.externalRunId) target.externalRunId = status.externalRunId;
       if (status.externalRunUrl) target.externalRunUrl = status.externalRunUrl;
-      appendLog(target, 'info', status.message);
+      appendLog(target, status.status === 'failed' ? 'error' : 'info', status.message);
       if (status.found && status.status !== 'unknown') {
         target.status = status.status;
         if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
           target.completedAt = new Date().toISOString();
+        }
+        if (status.status === 'failed') {
+          target.errorMessage = status.message;
         }
       }
       return target;
@@ -936,7 +1035,7 @@ async function createServer() {
       res.status(404).json({ error: 'Job not found.' });
       return;
     }
-    const adapter = getActiveWorkerAdapter();
+    const adapter = getAdapterForJob(job);
     if (!adapter.fetchJobLogs) {
       res.status(400).json({ error: 'Active worker adapter does not support remote log retrieval.' });
       return;
@@ -982,29 +1081,60 @@ async function createServer() {
       return;
     }
 
-    const adapter = getActiveWorkerAdapter();
-    if (!adapter.downloadArtifactArchive) {
-      res.status(400).json({ error: 'Active worker adapter does not support artifact archive download.' });
-      return;
+    const adapter = getAdapterForJob(job);
+    let runId = job.externalRunId;
+    let externalRunUrl = job.externalRunUrl;
+    let remoteStatusLabel: string = job.status;
+    let dl: { ok: boolean; data?: Buffer; message: string };
+
+    if (adapter.providerId === 'cloudflare') {
+      const listed = await cloudflareAdapter.fetchJobArtifacts(job.id);
+      runId = listed.githubRunId ?? runId;
+      externalRunUrl = listed.githubRunUrl ?? externalRunUrl;
+      remoteStatusLabel = listed.status ?? remoteStatusLabel;
+      if (!listed.ok || !listed.ready) {
+        res.status(listed.ok ? 409 : listed.httpStatus).json({
+          error: listed.message,
+          ready: false,
+          status: listed.status,
+          conclusion: listed.conclusion,
+          githubRunId: listed.githubRunId,
+        });
+        return;
+      }
+      const targetArtifact = listed.artifacts.find((a) => !a.expired);
+      if (!targetArtifact) {
+        res.status(410).json({ error: 'The GitHub Actions artifact for this run has expired (7-day retention).' });
+        return;
+      }
+      dl = await cloudflareAdapter.downloadJobArtifactViaWorker(job.id, targetArtifact.id);
+    } else {
+      if (!adapter.downloadArtifactArchive) {
+        res.status(400).json({ error: 'Active worker adapter does not support artifact archive download.' });
+        return;
+      }
+
+      const remoteStatus = await adapter.fetchJobStatus(job);
+      runId = remoteStatus.externalRunId ?? runId;
+      externalRunUrl = remoteStatus.externalRunUrl ?? externalRunUrl;
+      remoteStatusLabel = remoteStatus.status;
+      if (!remoteStatus.found || remoteStatus.artifacts.length === 0) {
+        res.status(404).json({
+          error: 'No uploaded artifacts found on GitHub Actions for this job yet.',
+          remoteStatus,
+        });
+        return;
+      }
+
+      const targetArtifact = remoteStatus.artifacts.find((a) => !a.expired);
+      if (!targetArtifact) {
+        res.status(410).json({ error: 'The GitHub Actions artifact for this run has expired (7-day retention).' });
+        return;
+      }
+
+      dl = await adapter.downloadArtifactArchive(targetArtifact.id);
     }
 
-    const remoteStatus = await adapter.fetchJobStatus(job);
-    const runId = remoteStatus.externalRunId ?? job.externalRunId;
-    if (!remoteStatus.found || remoteStatus.artifacts.length === 0) {
-      res.status(404).json({
-        error: 'No uploaded artifacts found on GitHub Actions for this job yet.',
-        remoteStatus,
-      });
-      return;
-    }
-
-    const targetArtifact = remoteStatus.artifacts.find((a) => !a.expired);
-    if (!targetArtifact) {
-      res.status(410).json({ error: 'The GitHub Actions artifact for this run has expired (7-day retention).' });
-      return;
-    }
-
-    const dl = await adapter.downloadArtifactArchive(targetArtifact.id);
     if (!dl.ok || !dl.data) {
       updateState((s) => {
         const j = s.jobs.find((item) => item.id === job.id);
@@ -1026,7 +1156,7 @@ async function createServer() {
       const target = s.jobs.find((j) => j.id === job.id);
       if (!target) return { job: null, artifact: null };
       if (runId) target.externalRunId = runId;
-      if (remoteStatus.externalRunUrl) target.externalRunUrl = remoteStatus.externalRunUrl;
+      if (externalRunUrl) target.externalRunUrl = externalRunUrl;
 
       if (processed.logTail) {
         for (const line of processed.logTail.split(/\r?\n/).slice(-35)) {
@@ -1049,14 +1179,17 @@ async function createServer() {
           mode: target.mode,
           filename: 'test-animation.mp4',
           localPath: processed.mp4StoredFilename,
-          externalUrl: remoteStatus.externalRunUrl ?? target.externalRunUrl,
+          externalUrl: externalRunUrl ?? target.externalRunUrl,
           sizeBytes: processed.mp4SizeBytes,
           codec: processed.mp4Probe.codec,
           width: processed.mp4Probe.width,
           height: processed.mp4Probe.height,
           durationSeconds: processed.mp4Probe.durationSeconds,
           verifiedPlayable: true,
-          validationNote: 'Downloaded from GitHub Actions and independently verified via server-side ffprobe.',
+          validationNote:
+            adapter.providerId === 'cloudflare'
+              ? 'Retrieved via Cloudflare Worker proxy and independently verified via server-side ffprobe.'
+              : 'Downloaded from GitHub Actions and independently verified via server-side ffprobe.',
           storageLocation: 'local',
           createdAt: now,
         };
@@ -1071,7 +1204,7 @@ async function createServer() {
         target.completedAt = now;
       } else if (!processed.ok) {
         target.errorMessage = processed.message;
-        if (remoteStatus.status === 'failed') {
+        if (remoteStatusLabel === 'failed') {
           target.status = 'failed';
         }
       }
@@ -1135,7 +1268,7 @@ async function createServer() {
       return;
     }
 
-    const adapter = getActiveWorkerAdapter();
+    const adapter = getAdapterForJob(existing);
     const config = adapter.getConfiguration();
     const now = new Date().toISOString();
 
@@ -1164,6 +1297,7 @@ async function createServer() {
       job.retryCount += 1;
       job.errorMessage = null;
       job.status = 'queued';
+      job.workerProvider = config.configured ? config.provider : job.workerProvider;
       job.updatedAt = now;
       let skipped = 0;
       for (const cp of job.checkpoints) {
@@ -1188,7 +1322,8 @@ async function createServer() {
         const target = s.jobs.find((j) => j.id === updated.id);
         if (!target) return null;
         if (dispatch.accepted) {
-          target.status = 'running';
+          target.status = dispatch.externalRunId ? 'running' : 'queued';
+          target.externalRunId = dispatch.externalRunId;
           target.externalRunUrl = dispatch.externalRunUrl;
           appendLog(target, 'info', dispatch.message);
         } else {
@@ -1214,7 +1349,7 @@ async function createServer() {
     }
     let cancelNote = 'Cancelled locally.';
     if (existing.mode === '2d_cartoon' && existing.externalRunId) {
-      const result = await getActiveWorkerAdapter().cancelJob(existing);
+      const result = await getAdapterForJob(existing).cancelJob(existing);
       cancelNote = result.message;
     }
     const updated = updateState((s) => {
@@ -1420,10 +1555,12 @@ async function createServer() {
         'GITHUB_REPO_NAME',
       ],
       optionalServerEnvVars: [
+        'WORKER_PROVIDER',
+        'CLOUDFLARE_WORKER_URL',
+        'CLOUDFLARE_WORKER_API_KEY',
         'GITHUB_WORKFLOW_FILE',
         'GITHUB_BRANCH',
         'WORKER_CALLBACK_SECRET',
-        'WORKER_PROVIDER',
         'WORKER_ENDPOINT_URL',
       ],
       githubRepoSecrets: [
