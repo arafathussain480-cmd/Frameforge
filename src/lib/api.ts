@@ -69,6 +69,7 @@ export interface StartProductionRunPayload {
   cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
   movementIntensity?: 'subtle' | 'balanced' | 'dynamic';
   ttsLanguage?: string;
+  voiceProvider?: string;
   durationSeconds: number;
   aspectRatio: '16:9' | '9:16';
   resolution: string;
@@ -601,6 +602,27 @@ export const api = {
     }),
   getCinematicCapacity: () =>
     requestJson<import('../types').CinematicCapacityReport>('/api/capacity/cinematic'),
+
+  // Voice Automation & Smart CPU/GPU Manager
+  getVoiceStatus: () =>
+    requestJson<import('../types').VoiceSystemStatusSnapshot>('/api/voice/status'),
+  updateVoiceSettings: (
+    patch: Partial<import('../types').VoiceAutomationSettings>,
+  ) =>
+    requestJson<import('../types').VoiceSystemStatusSnapshot>('/api/voice/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  checkVoiceWorkers: () =>
+    requestJson<{ workers: import('../types').VoiceWorkerHealth[]; checkedAt: string }>(
+      '/api/voice/workers/check',
+      { method: 'POST' },
+    ),
+  resumeVoiceJob: (voiceJobId: string) =>
+    requestJson<{ job: import('../types').VoiceJobRecord }>(
+      `/api/voice/jobs/${encodeURIComponent(voiceJobId)}/resume`,
+      { method: 'POST' },
+    ),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

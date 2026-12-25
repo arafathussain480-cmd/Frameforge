@@ -188,6 +188,18 @@ export interface PipelineAssetsState {
     approvalStatus: 'pending' | 'approved' | 'rejected';
   } | null;
   voiceAssets?: VoiceAssetSummary[];
+  voiceJobId?: string | null;
+  mixedVoiceWavPath?: string | null;
+  voiceJobSummary?: {
+    voiceJobId: string;
+    status: string;
+    completedSegments: number;
+    totalSegments: number;
+    retryCount: number;
+    actualAudioDurationSeconds: number;
+    totalGenerationMs: number;
+    pauseReason: string | null;
+  } | null;
   subtitles?: {
     language: 'bn-BD' | 'en-US';
     format: 'srt';
@@ -262,6 +274,7 @@ export interface ProductionRun {
   cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
   movementIntensity?: MovementIntensity;
   ttsLanguage?: string;
+  voiceProvider?: string;
   durationSeconds: number;
   aspectRatio: '16:9' | '9:16';
   resolution: string;
@@ -296,6 +309,7 @@ export interface StartProductionRunInput {
   cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
   movementIntensity?: MovementIntensity;
   ttsLanguage?: string;
+  voiceProvider?: string;
   durationSeconds: number;
   aspectRatio?: '16:9' | '9:16';
   resolution?: string;

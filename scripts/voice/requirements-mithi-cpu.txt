@@ -1,0 +1,19 @@
+# FrameForge Mithi Tiny (Oomni/mithi-tiny, Apache-2.0) — CPU-Only Python Requirements
+# Tested target: Python >= 3.10 (3.10, 3.11, 3.12)
+# Use PyTorch CPU wheel index to avoid multi-GB CUDA downloads on CPU hosts.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.4.0
+transformers>=5.0.0
+safetensors>=0.4.0
+numpy>=1.26.0
+soundfile>=0.12.0
+misaki[en]>=0.9.4
+espeakng-loader>=0.2.4
+phonemizer-fork>=3.3.2
+spacy>=3.8.0
+num2words>=0.5.0
+huggingface_hub>=0.26.0
+
+# Post-install language pipeline required by misaki[en] / Mithi Tiny English G2P:
+#   python -m spacy download en_core_web_sm

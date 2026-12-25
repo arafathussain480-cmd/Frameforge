@@ -1,0 +1,796 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { inspectWavBuffer, synthesizeDialogueLine } from '../cartoon2d/audioEngine.ts';
+import type { ProductionMode } from '../../types.ts';
+import {
+  detectVoiceDeliveryEmotion,
+  segmentDialogueText,
+  type SupportedVoiceLanguage,
+} from '../voiceLanguage.ts';
+import { SmartCpuGpuManager, type probeLocalMithiCpuEnvironment } from './gpuManager.ts';
+import {
+  GeminiTtsProvider,
+  MithiTinyProvider,
+  VoiceProviderRegistry,
+} from './providers.ts';
+import {
+  VoiceProviderError,
+  type VoiceAutomationSettings,
+  type VoiceEvaluationStatus,
+  type VoiceJobRecord,
+  type VoiceProviderCapability,
+  type VoiceProviderId,
+  type VoiceSegmentCheckpoint,
+  type VoiceSegmentInput,
+  type VoiceSynthesisProvider,
+  type VoiceSystemStatusSnapshot,
+  type VoiceWorkerHealth,
+} from './types.ts';
+import { defaultVoiceStore, type VoiceAutomationStore } from './voiceStore.ts';
+
+const execFileAsync = promisify(execFile);
+
+export interface VoiceDialogueLineRequest {
+  lineId: string;
+  sceneId: string;
+  speakerId: string;
+  characterName: string;
+  requestedVoiceId?: string | null;
+  characterVoiceStyle?: string | null;
+  isNarrator?: boolean;
+  emotionHint?: string | null;
+  text: string;
+  startOffsetSeconds?: number;
+  expectedDurationSeconds?: number;
+}
+
+export function computeVoiceSegmentCacheKey(input: {
+  providerId: VoiceProviderId;
+  voiceId: string;
+  language: SupportedVoiceLanguage;
+  emotion: string;
+  text: string;
+  style?: string | null;
+}): string {
+  const payload = JSON.stringify({
+    v: 1,
+    providerId: input.providerId,
+    voiceId: input.voiceId,
+    language: input.language,
+    emotion: input.emotion,
+    style: (input.style ?? '').trim(),
+    text: input.text.trim(),
+  });
+  return crypto.createHash('sha256').update(payload, 'utf-8').digest('hex').slice(0, 32);
+}
+
+function writeAtomic(filePath: string, data: Buffer | string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Mixes completed segment WAV files at their timeline timestamps (or sequentially with
+ * natural breathing pauses when timestamps overlap or aren't explicitly spread) into a
+ * single normalized stereo 48 kHz WAV for FFmpeg video assembly.
+ */
+export async function buildTimedEpisodeVoiceWav(input: {
+  segments: VoiceSegmentCheckpoint[];
+  outputWavPath: string;
+  totalDurationSeconds?: number;
+}): Promise<{ ok: boolean; outputWavPath: string; durationSeconds: number; error: string | null }> {
+  const ready = input.segments.filter(
+    (s) => s.status === 'completed' && s.wavPath && fs.existsSync(s.wavPath),
+  );
+  if (ready.length === 0) {
+    return {
+      ok: false,
+      outputWavPath: input.outputWavPath,
+      durationSeconds: 0,
+      error: 'No completed voice segment WAV files available to assemble.',
+    };
+  }
+
+  fs.mkdirSync(path.dirname(input.outputWavPath), { recursive: true });
+
+  const inputs: string[] = [];
+  const filters: string[] = [];
+  const mixLabels: string[] = [];
+
+  let cursorSeconds = 0;
+  let maxEndSeconds = 0;
+  ready.forEach((seg, idx) => {
+    const startSec = Math.max(cursorSeconds, seg.startOffsetSeconds || 0);
+    const delayMs = Math.round(startSec * 1000);
+    const dur = seg.durationSeconds ?? 1.5;
+    cursorSeconds = startSec + dur + Math.max(0.18, seg.pauseAfterMs / 1000);
+    if (cursorSeconds > maxEndSeconds) maxEndSeconds = cursorSeconds;
+
+    inputs.push('-i', path.resolve(seg.wavPath!));
+    const lbl = `[v${idx}]`;
+    filters.push(
+      `[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${delayMs}|${delayMs}${lbl}`,
+    );
+    mixLabels.push(lbl);
+  });
+
+  const targetDur = Math.max(maxEndSeconds, input.totalDurationSeconds ?? 0);
+  const durStr = targetDur.toFixed(3);
+  filters.push(
+    `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.89:attack=2:release=50:level=disabled,atrim=0:${durStr},apad=whole_dur=${durStr}[outa]`,
+  );
+
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        ...inputs,
+        '-filter_complex',
+        filters.join(';'),
+        '-map',
+        '[outa]',
+        '-c:a',
+        'pcm_s16le',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        input.outputWavPath,
+      ],
+      { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    const metrics = inspectWavBuffer(fs.readFileSync(input.outputWavPath));
+    return {
+      ok: metrics.durationSeconds > 0,
+      outputWavPath: input.outputWavPath,
+      durationSeconds: metrics.durationSeconds,
+      error: metrics.durationSeconds > 0 ? null : 'Assembled episode WAV has zero duration.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      outputWavPath: input.outputWavPath,
+      durationSeconds: 0,
+      error: err instanceof Error ? err.message : 'FFmpeg episode voice mix failed.',
+    };
+  }
+}
+
+export class VoiceAutomationManager {
+  public readonly store: VoiceAutomationStore;
+  public readonly gpuManager: SmartCpuGpuManager;
+  public readonly registry: VoiceProviderRegistry;
+  private readonly retryBaseMs: number;
+  private readonly customGeminiSynth?: typeof synthesizeDialogueLine;
+
+  constructor(options: {
+    store?: VoiceAutomationStore;
+    gpuManager?: SmartCpuGpuManager;
+    registry?: VoiceProviderRegistry;
+    fetchImpl?: typeof fetch;
+    localProbe?: typeof probeLocalMithiCpuEnvironment;
+    geminiSynthesizer?: typeof synthesizeDialogueLine;
+    retryBaseMs?: number;
+  } = {}) {
+    this.store = options.store ?? defaultVoiceStore;
+    this.gpuManager =
+      options.gpuManager ??
+      new SmartCpuGpuManager({
+        fetchImpl: options.fetchImpl,
+        localProbe: options.localProbe,
+      });
+    this.retryBaseMs = options.retryBaseMs ?? 300;
+    this.customGeminiSynth = options.geminiSynthesizer;
+
+    if (options.registry) {
+      this.registry = options.registry;
+    } else {
+      this.registry = new VoiceProviderRegistry();
+      this.registry.register(
+        new MithiTinyProvider({ gpuManager: this.gpuManager, fetchImpl: options.fetchImpl }),
+      );
+      this.registry.register(
+        new GeminiTtsProvider({ synthesizer: options.geminiSynthesizer }),
+      );
+    }
+  }
+
+  public registerProvider(provider: VoiceSynthesisProvider): void {
+    this.registry.register(provider);
+  }
+
+  public async probeWorkers(): Promise<VoiceWorkerHealth[]> {
+    return this.gpuManager.probeAllWorkers();
+  }
+
+  public async getCapabilities(workers?: VoiceWorkerHealth[]): Promise<VoiceProviderCapability[]> {
+    const activeWorkers = workers ?? (await this.gpuManager.probeAllWorkers());
+    const settings = await this.store.getSettings();
+    const caps: VoiceProviderCapability[] = [];
+
+    for (const provider of this.registry.list()) {
+      const usage = await this.store.getUsageSummary(provider.id);
+      const evalStatus = await this.store.getEvaluationStatus(provider.id);
+      const benchmark = await this.store.getQualityBenchmarkSummary(provider.id);
+      caps.push(
+        await provider.getCapability({
+          dailyMinutesUsed: usage.dailyMinutesUsed,
+          monthlyMinutesUsed: usage.monthlyMinutesUsed,
+          dailyRequestsUsed: usage.dailyRequestsUsed,
+          monthlyRequestsUsed: usage.monthlyRequestsUsed,
+          dailyMinuteLimit: settings.dailyFreeMinuteCap,
+          monthlyMinuteLimit: settings.monthlyFreeMinuteCap,
+          evaluationStatus: evalStatus,
+          qualityBenchmark: benchmark,
+          workers: activeWorkers,
+        }),
+      );
+    }
+    return caps;
+  }
+
+  public async getStatus(): Promise<VoiceSystemStatusSnapshot> {
+    const settings = await this.store.getSettings();
+    const workers = await this.gpuManager.probeAllWorkers();
+    const providers = await this.getCapabilities(workers);
+    const totalUsage = await this.store.getUsageSummary();
+    const recentJobs = await this.store.listJobs(20);
+
+    return {
+      settings,
+      providers,
+      workers,
+      quota: {
+        dayUtc: totalUsage.dayUtc,
+        monthUtc: totalUsage.monthUtc,
+        dailyMinutesUsed: totalUsage.dailyMinutesUsed,
+        monthlyMinutesUsed: totalUsage.monthlyMinutesUsed,
+        dailyFreeMinuteCap: settings.dailyFreeMinuteCap,
+        monthlyFreeMinuteCap: settings.monthlyFreeMinuteCap,
+        dailyRequestsUsed: totalUsage.dailyRequestsUsed,
+        monthlyRequestsUsed: totalUsage.monthlyRequestsUsed,
+        paidFallbackEnabled: false,
+      },
+      telemetry: {
+        totalCompletedJobs: recentJobs.filter((j) => j.status === 'completed').length,
+        totalPausedJobs: recentJobs.filter((j) => j.status === 'paused').length,
+        avgGenerationMsPerSegment: totalUsage.avgGenerationMsPerSegment,
+        avgAudioDurationSecondsPerSegment: totalUsage.avgAudioDurationSecondsPerSegment,
+        avgRealtimeFactor: totalUsage.avgRealtimeFactor,
+      },
+      recentJobs,
+    };
+  }
+
+  public async updateSettings(
+    patch: Partial<Omit<VoiceAutomationSettings, 'updatedAt' | 'updatedBy'>>,
+    actorUserId: string,
+  ): Promise<VoiceAutomationSettings> {
+    return this.store.updateSettings(patch, actorUserId);
+  }
+
+  public async setProviderEvaluationStatus(
+    providerId: VoiceProviderId,
+    status: VoiceEvaluationStatus,
+  ): Promise<void> {
+    await this.store.setEvaluationStatus(providerId, status);
+  }
+
+  private buildSegmentsFromLines(input: {
+    lines: VoiceDialogueLineRequest[];
+    language: SupportedVoiceLanguage;
+    settings: VoiceAutomationSettings;
+    previewProviderId: VoiceProviderId;
+    maxSegmentChars?: number;
+  }): VoiceSegmentInput[] {
+    const segments: VoiceSegmentInput[] = [];
+    const maxChars = input.maxSegmentChars ?? 220;
+
+    for (const line of input.lines) {
+      const cleaned = line.text.replace(/\s+/g, ' ').trim();
+      if (!cleaned) continue;
+      const chunks = segmentDialogueText(cleaned, input.language, maxChars);
+      const isNarrator = Boolean(line.isNarrator || line.speakerId === 'narrator');
+      const emotion = detectVoiceDeliveryEmotion(cleaned, line.emotionHint ?? null, isNarrator);
+      const requestedVoice =
+        line.requestedVoiceId?.trim() ||
+        (isNarrator ? input.settings.defaultVoices.narrator : input.settings.defaultVoices.female);
+
+      let chunkOffset = line.startOffsetSeconds ?? 0;
+      const totalDuration = line.expectedDurationSeconds ?? Math.max(1.5, chunks.length * 2.2);
+      const perChunkEst = totalDuration / Math.max(1, chunks.length);
+
+      chunks.forEach((chunkText, idx) => {
+        const segmentId = `${line.lineId}__seg${idx + 1}`;
+        segments.push({
+          segmentId,
+          lineId: line.lineId,
+          sceneId: line.sceneId,
+          segmentIndex: idx,
+          totalSegmentsForLine: chunks.length,
+          speakerId: line.speakerId,
+          characterName: line.characterName || line.speakerId,
+          requestedVoiceId: requestedVoice,
+          characterVoiceStyle: line.characterVoiceStyle ?? null,
+          isNarrator,
+          language: input.language,
+          emotion,
+          text: chunkText,
+          pauseAfterMs: idx === chunks.length - 1 ? 360 : 200,
+          startOffsetSeconds: Number(chunkOffset.toFixed(3)),
+          expectedDurationSeconds: Number(perChunkEst.toFixed(3)),
+        });
+        chunkOffset += perChunkEst + 0.2;
+      });
+    }
+    return segments;
+  }
+
+  public async synthesizeEpisodeScript(input: {
+    episodeId: string;
+    mode: ProductionMode;
+    language: SupportedVoiceLanguage;
+    lines: VoiceDialogueLineRequest[];
+    cacheDir: string;
+    idempotencyKey?: string;
+    preferredProvider?: 'auto' | VoiceProviderId;
+    expressive?: boolean;
+    assembleEpisodeAudio?: boolean;
+    onSegmentComplete?: (job: VoiceJobRecord) => Promise<void> | void;
+    synthesizerOverride?: typeof synthesizeDialogueLine;
+  }): Promise<VoiceJobRecord> {
+    const idempotencyKey =
+      input.idempotencyKey?.trim() || `voice:${input.episodeId}:${input.language}:v1`;
+    const existing = await this.store.findJobByIdempotencyKey(idempotencyKey);
+
+    if (existing && existing.status === 'completed') {
+      const allFilesExist = existing.segments.every(
+        (s) => s.status === 'completed' && s.wavPath && fs.existsSync(s.wavPath),
+      );
+      if (allFilesExist) {
+        return existing;
+      }
+    }
+
+    const settings = await this.store.getSettings();
+    const workers = await this.gpuManager.probeAllWorkers();
+
+    // If a test or caller explicitly passed a synthesizerOverride, temporarily wrap GeminiTtsProvider for this run.
+    const activeSynthOverride = input.synthesizerOverride ?? this.customGeminiSynth;
+    const runtimeGemini = activeSynthOverride
+      ? new GeminiTtsProvider({ synthesizer: activeSynthOverride })
+      : this.registry.get('gemini-tts');
+
+    const requestedProvider = input.preferredProvider ?? settings.preferredProvider;
+    const segmentInputs = this.buildSegmentsFromLines({
+      lines: input.lines,
+      language: input.language,
+      settings,
+      previewProviderId: requestedProvider === 'auto' ? 'mithi-tiny' : requestedProvider,
+    });
+
+    const now = new Date().toISOString();
+    let job: VoiceJobRecord;
+    if (existing) {
+      job = structuredClone(existing);
+      job.status = 'running';
+      job.pauseReason = null;
+      job.errorMessage = null;
+      job.updatedAt = now;
+    } else {
+      const checkpoints: VoiceSegmentCheckpoint[] = segmentInputs.map((seg) => ({
+        segmentId: seg.segmentId,
+        lineId: seg.lineId,
+        sceneId: seg.sceneId,
+        segmentIndex: seg.segmentIndex,
+        totalSegmentsForLine: seg.totalSegmentsForLine,
+        speakerId: seg.speakerId,
+        characterName: seg.characterName,
+        voiceId: seg.requestedVoiceId,
+        language: seg.language,
+        emotion: seg.emotion,
+        text: seg.text,
+        cacheKey: computeVoiceSegmentCacheKey({
+          providerId: requestedProvider === 'auto' ? 'any' : requestedProvider,
+          voiceId: seg.requestedVoiceId,
+          language: seg.language,
+          emotion: seg.emotion,
+          style: seg.characterVoiceStyle,
+          text: seg.text,
+        }),
+        status: 'pending',
+        providerUsed: null,
+        workerId: null,
+        executionDevice: null,
+        modelUsed: null,
+        wavPath: null,
+        durationSeconds: null,
+        elapsedGenerationMs: null,
+        pauseAfterMs: seg.pauseAfterMs,
+        startOffsetSeconds: seg.startOffsetSeconds ?? 0,
+        cached: false,
+        retryCount: 0,
+        error: null,
+        updatedAt: now,
+      }));
+      job = {
+        voiceJobId: `vjob_${crypto.randomBytes(6).toString('hex')}`,
+        idempotencyKey,
+        episodeId: input.episodeId,
+        mode: input.mode,
+        language: input.language,
+        preferredProvider: requestedProvider,
+        status: 'running',
+        completedSegments: 0,
+        totalSegments: checkpoints.length,
+        retryCount: 0,
+        pauseReason: null,
+        errorMessage: null,
+        actualAudioDurationSeconds: 0,
+        totalGenerationMs: 0,
+        mixedEpisodeWavPath: null,
+        segments: checkpoints,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+      };
+    }
+
+    job = await this.store.saveJob(job);
+
+    if (job.segments.length === 0) {
+      job.status = 'completed';
+      job.completedAt = new Date().toISOString();
+      job.updatedAt = job.completedAt;
+      return this.store.saveJob(job);
+    }
+
+    const excludedWorkers = new Set<string>();
+    const excludedProviders = new Set<VoiceProviderId>();
+
+    for (let i = 0; i < job.segments.length; i += 1) {
+      let cp = job.segments[i];
+      if (cp.status === 'completed' && cp.wavPath && fs.existsSync(cp.wavPath)) {
+        continue;
+      }
+
+      const segInput = segmentInputs[i] ?? {
+        segmentId: cp.segmentId,
+        lineId: cp.lineId,
+        sceneId: cp.sceneId,
+        segmentIndex: cp.segmentIndex,
+        totalSegmentsForLine: cp.totalSegmentsForLine,
+        speakerId: cp.speakerId,
+        characterName: cp.characterName,
+        requestedVoiceId: cp.voiceId,
+        characterVoiceStyle: null,
+        isNarrator: cp.speakerId === 'narrator',
+        language: cp.language,
+        emotion: cp.emotion,
+        text: cp.text,
+        pauseAfterMs: cp.pauseAfterMs,
+        startOffsetSeconds: cp.startOffsetSeconds,
+      };
+
+      // Check deterministic disk cache first before consuming any worker or quota.
+      const segmentCacheDir = path.join(input.cacheDir, 'voice-segments');
+      const cachedWavPath = path.join(segmentCacheDir, `${cp.cacheKey}.wav`);
+      const cachedMetaPath = path.join(segmentCacheDir, `${cp.cacheKey}.json`);
+      if (fs.existsSync(cachedWavPath)) {
+        const buf = fs.readFileSync(cachedWavPath);
+        const metrics = inspectWavBuffer(buf);
+        let meta: {
+          providerUsed?: string;
+          modelUsed?: string;
+          voiceId?: string;
+          workerId?: string;
+          durationSeconds?: number;
+        } = {};
+        if (fs.existsSync(cachedMetaPath)) {
+          try {
+            meta = JSON.parse(fs.readFileSync(cachedMetaPath, 'utf-8')) as typeof meta;
+          } catch {
+            meta = {};
+          }
+        }
+        const validRiff =
+          metrics.durationSeconds > 0.05 && !(metrics.rmsAmplitude <= 0.0005 && metrics.peakAmplitude <= 0.002);
+        const validMockCache =
+          Boolean(activeSynthOverride) && typeof meta.durationSeconds === 'number' && meta.durationSeconds > 0;
+        if (validRiff || validMockCache) {
+          cp.status = 'completed';
+          cp.wavPath = cachedWavPath;
+          cp.durationSeconds = validRiff ? metrics.durationSeconds : meta.durationSeconds!;
+          cp.elapsedGenerationMs = 0;
+          cp.providerUsed = meta.providerUsed ?? 'cache';
+          cp.modelUsed = meta.modelUsed ?? null;
+          cp.voiceId = meta.voiceId ?? cp.voiceId;
+          cp.workerId = meta.workerId ?? 'disk-cache';
+          cp.executionDevice = 'cpu';
+          cp.cached = true;
+          cp.error = null;
+          cp.updatedAt = new Date().toISOString();
+          this.recomputeJobTotals(job);
+          job = await this.store.saveJob(job);
+          if (input.onSegmentComplete) await input.onSegmentComplete(job);
+          continue;
+        }
+      }
+
+      cp.status = 'synthesizing';
+      cp.updatedAt = new Date().toISOString();
+      job = await this.store.saveJob(job);
+      cp = job.segments[i];
+
+      let segmentSynthesized = false;
+      let segmentFailureReason: string | null = null;
+
+      // Attempt eligible providers/workers in preference/fallback order with mid-job recovery.
+      while (!segmentSynthesized) {
+        const capabilities = await this.getCapabilities(workers);
+        // Replace gemini-tts capability with override readiness if test override was passed.
+        if (activeSynthOverride) {
+          const idx = capabilities.findIndex((c) => c.providerId === 'gemini-tts');
+          if (idx >= 0) {
+            capabilities[idx] = { ...capabilities[idx], configured: true, available: true };
+          }
+        }
+        const usage = await this.store.getUsageSummary();
+        const remainingDaily =
+          settings.dailyFreeMinuteCap > 0
+            ? settings.dailyFreeMinuteCap - usage.dailyMinutesUsed
+            : 9999;
+        const remainingMonthly =
+          settings.monthlyFreeMinuteCap > 0
+            ? settings.monthlyFreeMinuteCap - usage.monthlyMinutesUsed
+            : 9999;
+
+        const decision = this.gpuManager.selectExecutionPlan({
+          settings,
+          capabilities,
+          workers,
+          requestedProvider: input.preferredProvider,
+          estimatedAudioSeconds: segInput.expectedDurationSeconds ?? 3,
+          quotaRemainingDailyMinutes: remainingDaily,
+          quotaRemainingMonthlyMinutes: remainingMonthly,
+          excludedWorkerIds: excludedWorkers,
+          excludedProviderIds: excludedProviders,
+        });
+
+        if (!decision.eligible || !decision.chosenProviderId) {
+          segmentFailureReason =
+            decision.pauseReason ?? segmentFailureReason ?? 'No eligible free voice provider or worker.';
+          break;
+        }
+
+        const provider =
+          decision.chosenProviderId === 'gemini-tts' && runtimeGemini
+            ? runtimeGemini
+            : this.registry.get(decision.chosenProviderId);
+        if (!provider) {
+          excludedProviders.add(decision.chosenProviderId);
+          continue;
+        }
+
+        const maxAttempts = 2;
+        let attempt = 0;
+        let fallbackTriggered = false;
+
+        while (attempt < maxAttempts && !segmentSynthesized && !fallbackTriggered) {
+          attempt += 1;
+          try {
+            const res = await provider.synthesizeSegment({
+              segment: segInput,
+              worker: decision.chosenWorker,
+              preferredDevice: decision.executionDevice ?? 'cpu',
+              expressive: input.expressive,
+            });
+
+            writeAtomic(cachedWavPath, res.wavBuffer);
+            writeAtomic(
+              cachedMetaPath,
+              JSON.stringify({
+                cacheKey: cp.cacheKey,
+                providerUsed: res.providerId,
+                modelUsed: res.modelUsed,
+                voiceId: res.voiceUsed,
+                workerId: res.workerId,
+                executionDevice: res.executionDevice,
+                durationSeconds: res.durationSeconds,
+                createdAt: new Date().toISOString(),
+              }),
+            );
+
+            const completedAt = new Date().toISOString();
+            cp.status = 'completed';
+            cp.wavPath = cachedWavPath;
+            cp.durationSeconds = res.durationSeconds;
+            cp.elapsedGenerationMs = res.elapsedMs;
+            cp.providerUsed = res.providerId;
+            cp.modelUsed = res.modelUsed;
+            cp.voiceId = res.voiceUsed;
+            cp.workerId = res.workerId;
+            cp.executionDevice = res.executionDevice;
+            cp.cached = false;
+            cp.error = null;
+            cp.updatedAt = completedAt;
+
+            const metrics = inspectWavBuffer(res.wavBuffer);
+            await this.store.recordUsageEvent({
+              id: `vuse_${crypto.randomBytes(6).toString('hex')}`,
+              voiceJobId: job.voiceJobId,
+              episodeId: job.episodeId,
+              segmentId: cp.segmentId,
+              providerId: res.providerId,
+              workerId: res.workerId,
+              executionDevice: res.executionDevice,
+              language: cp.language,
+              audioDurationSeconds: res.durationSeconds,
+              generationMs: res.elapsedMs,
+              cached: false,
+              status: 'succeeded',
+              errorMessage: null,
+              createdAt: completedAt,
+            });
+
+            await this.store.recordBenchmarkSample({
+              id: `vbench_${crypto.randomBytes(5).toString('hex')}`,
+              providerId: res.providerId,
+              language: cp.language,
+              voiceId: res.voiceUsed,
+              executionDevice: res.executionDevice,
+              audioDurationSeconds: res.durationSeconds,
+              generationMs: res.elapsedMs,
+              realtimeFactor: Number(((res.elapsedMs / 1000) / Math.max(0.1, res.durationSeconds)).toFixed(3)),
+              rmsAmplitude: metrics.rmsAmplitude,
+              peakAmplitude: metrics.peakAmplitude,
+              humanListeningVerified: false,
+              notes: `Auto-recorded ${res.providerId} segment synthesis on ${res.executionDevice}`,
+              createdAt: completedAt,
+            });
+
+            this.recomputeJobTotals(job);
+            job = await this.store.saveJob(job);
+            cp = job.segments[i];
+            if (input.onSegmentComplete) await input.onSegmentComplete(job);
+            segmentSynthesized = true;
+          } catch (err) {
+            const vErr =
+              err instanceof VoiceProviderError
+                ? err
+                : new VoiceProviderError(err instanceof Error ? err.message : String(err), {
+                    code: 'SYNTHESIS_FAILED',
+                    recoverableWithFallback: true,
+                  });
+            cp.retryCount += 1;
+            job.retryCount += 1;
+            segmentFailureReason = vErr.message;
+
+            if (vErr.transient && attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, this.retryBaseMs * attempt));
+              continue;
+            }
+
+            // Exclude failing worker/provider and fall back cleanly (e.g., GPU worker dropped -> CPU fallback).
+            if (decision.chosenWorker) {
+              excludedWorkers.add(decision.chosenWorker.workerId);
+              this.gpuManager.markWorkerUnhealthy(decision.chosenWorker.workerId, vErr.message);
+            } else {
+              excludedProviders.add(decision.chosenProviderId);
+            }
+            fallbackTriggered = true;
+          }
+        }
+      }
+
+      if (!segmentSynthesized) {
+        cp.status = 'paused';
+        cp.error = segmentFailureReason ?? 'Voice synthesis paused due to unavailable free resources.';
+        cp.updatedAt = new Date().toISOString();
+        job.status = 'paused';
+        job.pauseReason =
+          segmentFailureReason ?? 'Free voice providers/workers unavailable; job paused cleanly with completed checkpoints.';
+        job.errorMessage = job.pauseReason;
+        job.updatedAt = new Date().toISOString();
+        this.recomputeJobTotals(job);
+        await this.store.recordUsageEvent({
+          id: `vuse_${crypto.randomBytes(6).toString('hex')}`,
+          voiceJobId: job.voiceJobId,
+          episodeId: job.episodeId,
+          segmentId: cp.segmentId,
+          providerId: requestedProvider === 'auto' ? 'mithi-tiny' : requestedProvider,
+          workerId: 'none',
+          executionDevice: 'cpu',
+          language: cp.language,
+          audioDurationSeconds: 0,
+          generationMs: 0,
+          cached: false,
+          status: 'paused_no_capacity',
+          errorMessage: job.pauseReason,
+          createdAt: job.updatedAt,
+        });
+        return this.store.saveJob(job);
+      }
+    }
+
+    if (input.assembleEpisodeAudio !== false && job.segments.length > 0) {
+      const episodeWav = path.join(input.cacheDir, 'voice-episodes', `${input.episodeId}_dialogue.wav`);
+      const assembled = await buildTimedEpisodeVoiceWav({
+        segments: job.segments,
+        outputWavPath: episodeWav,
+      });
+      if (assembled.ok) {
+        job.mixedEpisodeWavPath = assembled.outputWavPath;
+      }
+    }
+
+    const doneAt = new Date().toISOString();
+    job.status = 'completed';
+    job.pauseReason = null;
+    job.errorMessage = null;
+    job.completedAt = doneAt;
+    job.updatedAt = doneAt;
+    this.recomputeJobTotals(job);
+    return this.store.saveJob(job);
+  }
+
+  public async resumeVoiceJob(
+    voiceJobId: string,
+    options: { cacheDir: string; synthesizerOverride?: typeof synthesizeDialogueLine },
+  ): Promise<VoiceJobRecord | null> {
+    const existing = await this.store.getJobById(voiceJobId);
+    if (!existing) return null;
+    if (existing.status === 'completed') return existing;
+
+    const lines: VoiceDialogueLineRequest[] = [];
+    const seenLineIds = new Map<string, { segs: VoiceSegmentCheckpoint[] }>();
+    for (const seg of existing.segments) {
+      const entry = seenLineIds.get(seg.lineId) ?? { segs: [] };
+      entry.segs.push(seg);
+      seenLineIds.set(seg.lineId, entry);
+    }
+
+    for (const [lineId, group] of seenLineIds.entries()) {
+      const sorted = [...group.segs].sort((a, b) => a.segmentIndex - b.segmentIndex);
+      lines.push({
+        lineId,
+        sceneId: sorted[0].sceneId,
+        speakerId: sorted[0].speakerId,
+        characterName: sorted[0].characterName,
+        requestedVoiceId: sorted[0].voiceId,
+        isNarrator: sorted[0].speakerId === 'narrator',
+        emotionHint: sorted[0].emotion,
+        text: sorted.map((s) => s.text).join(' '),
+        startOffsetSeconds: sorted[0].startOffsetSeconds,
+      });
+    }
+
+    return this.synthesizeEpisodeScript({
+      episodeId: existing.episodeId,
+      mode: existing.mode,
+      language: existing.language,
+      lines,
+      cacheDir: options.cacheDir,
+      idempotencyKey: existing.idempotencyKey,
+      preferredProvider: existing.preferredProvider,
+      synthesizerOverride: options.synthesizerOverride,
+    });
+  }
+
+  private recomputeJobTotals(job: VoiceJobRecord): void {
+    const completed = job.segments.filter((s) => s.status === 'completed');
+    job.completedSegments = completed.length;
+    job.actualAudioDurationSeconds = Number(
+      completed.reduce((sum, s) => sum + (s.durationSeconds ?? 0), 0).toFixed(3),
+    );
+    job.totalGenerationMs = completed.reduce((sum, s) => sum + (s.elapsedGenerationMs ?? 0), 0);
+  }
+}
+
+export const defaultVoiceManager = new VoiceAutomationManager();

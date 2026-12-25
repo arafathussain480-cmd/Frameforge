@@ -57,6 +57,7 @@ export function ProductionStudioPage({
   const [movementIntensity, setMovementIntensity] = useState<'subtle' | 'balanced' | 'dynamic'>('balanced');
   const [cartoonLanguage, setCartoonLanguage] = useState<'bn-BD' | 'en-US'>('bn-BD');
   const [cinematicLanguage, setCinematicLanguage] = useState<'en-US' | 'bn-BD'>('en-US');
+  const [voiceProvider, setVoiceProvider] = useState<'auto' | 'mithi-tiny' | 'gemini-tts'>('auto');
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [durationSeconds, setDurationSeconds] = useState<number>(30);
@@ -230,6 +231,7 @@ export function ProductionStudioPage({
         cinematicEngine: mode === 'realistic_cinematic' ? cinematicEngine : undefined,
         movementIntensity: mode === 'realistic_cinematic' ? movementIntensity : undefined,
         ttsLanguage: mode === '2d_cartoon' ? cartoonLanguage : cinematicLanguage,
+        voiceProvider,
         durationSeconds,
         aspectRatio,
         resolution,
@@ -469,10 +471,25 @@ export function ProductionStudioPage({
                 </span>
               </button>
             </div>
+            <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="cartoon-voice-provider" className="text-[11px] font-medium text-[#CBD5E1]">
+                Voice Engine ($0 Free Policy)
+              </label>
+              <select
+                id="cartoon-voice-provider"
+                value={voiceProvider}
+                onChange={(e) => setVoiceProvider(e.target.value as 'auto' | 'mithi-tiny' | 'gemini-tts')}
+                className="min-h-[36px] px-2.5 bg-[#0D121E] border border-[#1E2A40] rounded-lg text-xs text-[#F1F5F9]"
+              >
+                <option value="auto">Auto Free (Mithi Tiny -&gt; Gemini Free)</option>
+                <option value="mithi-tiny">Mithi Tiny (Apache-2.0 CPU/GPU)</option>
+                <option value="gemini-tts">Gemini TTS (Optional Free)</option>
+              </select>
+            </div>
             <p className="text-[11px] text-[#94A3B8]">
               {cartoonLanguage === 'en-US'
-                ? 'Applies natural English narration, character dialogue, voiceovers, subtitles, script planning, and Gemini TTS (not word-for-word Bangla translation).'
-                : 'Preserves default Bangladeshi Bangla narration, character dialogue, voiceovers, subtitles, script planning, and Gemini TTS.'}
+                ? 'Applies natural English narration, character dialogue, voiceovers, subtitles, script planning, and selected free voice engine.'
+                : 'Preserves default Bangladeshi Bangla narration, character dialogue, voiceovers, subtitles, script planning, and selected free voice engine.'}
             </p>
           </div>
         )}
@@ -524,6 +541,21 @@ export function ProductionStudioPage({
                   <option value="bn-BD">Bangla (বাংলা / bn-BD)</option>
                 </select>
               </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="cinematic-voice-provider" className="text-[11px] font-medium text-[#CBD5E1]">
+                Voice Engine ($0 Free Policy)
+              </label>
+              <select
+                id="cinematic-voice-provider"
+                value={voiceProvider}
+                onChange={(e) => setVoiceProvider(e.target.value as 'auto' | 'mithi-tiny' | 'gemini-tts')}
+                className="min-h-[36px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+              >
+                <option value="auto">Auto Free (Mithi Tiny -&gt; Gemini Free)</option>
+                <option value="mithi-tiny">Mithi Tiny (Apache-2.0 CPU/GPU)</option>
+                <option value="gemini-tts">Gemini TTS (Optional Free)</option>
+              </select>
             </div>
             {cinematicEngine === 'still_image_cinematic' ? (
               <p className="text-xs text-[#94A3B8]">

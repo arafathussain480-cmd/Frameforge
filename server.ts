@@ -158,6 +158,10 @@ import {
   getRemoteEpisodeRenderConfig,
   verifyManifestAccessToken,
 } from './server/orchestration/remoteRender.ts';
+import {
+  VoiceAutomationManager,
+  defaultVoiceManager,
+} from './server/engines/voice/voiceManager.ts';
 import type { ProductionRun } from './server/orchestration/types.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -485,6 +489,7 @@ export interface CreateAppOptions {
   imageQuotaLedgerOverride?: ImageQuotaLedger;
   characterStoreOverride?: CharacterReferenceStore;
   thumbnailServiceOverride?: ThumbnailStudioService;
+  voiceManagerOverride?: VoiceAutomationManager;
   repoOverride?: StateRepository;
   youtubeFetchOverride?: typeof fetch;
   loginMaxAttempts?: number;
@@ -502,6 +507,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const activeImageQuotaLedger = options.imageQuotaLedgerOverride ?? defaultImageQuotaLedger;
   const activeCharacterStore = options.characterStoreOverride ?? defaultCharacterStore;
   const activeThumbnailService = options.thumbnailServiceOverride ?? defaultThumbnailService;
+  const activeVoiceManager = options.voiceManagerOverride ?? defaultVoiceManager;
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
 
   const safeAudit = async (
@@ -2487,6 +2493,120 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
+  app.get('/api/voice/status', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const snapshot = await activeVoiceManager.getStatus();
+    res.json(snapshot);
+  }));
+
+  app.patch('/api/voice/settings', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+
+    const patch: Parameters<VoiceAutomationManager['updateSettings']>[0] = {};
+    if (typeof body.preferredProvider === 'string' && body.preferredProvider.trim()) {
+      patch.preferredProvider = safeString(body.preferredProvider, 48);
+    }
+    if (body.defaultCartoonLanguage === 'bn-BD' || body.defaultCartoonLanguage === 'en-US') {
+      patch.defaultCartoonLanguage = body.defaultCartoonLanguage;
+    }
+    if (body.defaultCinematicLanguage === 'bn-BD' || body.defaultCinematicLanguage === 'en-US') {
+      patch.defaultCinematicLanguage = body.defaultCinematicLanguage;
+    }
+    if (
+      body.gpuPolicy === 'prefer_cpu_for_mithi' ||
+      body.gpuPolicy === 'prefer_gpu_when_healthy' ||
+      body.gpuPolicy === 'cpu_only'
+    ) {
+      patch.gpuPolicy = body.gpuPolicy;
+    }
+    if (body.defaultVoices && typeof body.defaultVoices === 'object') {
+      const dv = body.defaultVoices as Record<string, unknown>;
+      patch.defaultVoices = {
+        female: safeString(dv.female, 32) || 'charvi',
+        male: safeString(dv.male, 32) || 'satvik',
+        narrator: safeString(dv.narrator, 32) || 'Charon',
+      };
+    }
+
+    const adminOnlyFieldsRequested =
+      typeof body.dailyFreeMinuteCap === 'number' ||
+      typeof body.monthlyFreeMinuteCap === 'number' ||
+      typeof body.allowGeminiOptionalFallback === 'boolean' ||
+      typeof body.pauseWhenCapacityUnavailable === 'boolean';
+
+    if (adminOnlyFieldsRequested && user.role !== 'admin') {
+      res.status(403).json({
+        error: 'Administrator role required to alter voice quota caps or fallback guardrails.',
+      });
+      return;
+    }
+
+    if (typeof body.dailyFreeMinuteCap === 'number') {
+      patch.dailyFreeMinuteCap = body.dailyFreeMinuteCap;
+    }
+    if (typeof body.monthlyFreeMinuteCap === 'number') {
+      patch.monthlyFreeMinuteCap = body.monthlyFreeMinuteCap;
+    }
+    if (typeof body.allowGeminiOptionalFallback === 'boolean') {
+      patch.allowGeminiOptionalFallback = body.allowGeminiOptionalFallback;
+    }
+    if (typeof body.pauseWhenCapacityUnavailable === 'boolean') {
+      patch.pauseWhenCapacityUnavailable = body.pauseWhenCapacityUnavailable;
+    }
+
+    const updated = await activeVoiceManager.updateSettings(patch, user.id);
+    await safeAudit(req, 'voice.settings.update', {
+      targetType: 'voice_settings',
+      targetId: 'global',
+      metadata: { preferredProvider: updated.preferredProvider, gpuPolicy: updated.gpuPolicy },
+    });
+    const status = await activeVoiceManager.getStatus();
+    res.json(status);
+  }));
+
+  app.post('/api/voice/workers/check', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const workers = await activeVoiceManager.probeWorkers();
+    await safeAudit(req, 'voice.workers.check', {
+      targetType: 'voice_workers',
+      metadata: {
+        healthyCount: workers.filter((w) => w.healthy).length,
+        total: workers.length,
+      },
+    });
+    res.json({ workers, checkedAt: new Date().toISOString() });
+  }));
+
+  app.get('/api/voice/jobs', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const jobs = await activeVoiceManager.store.listJobs(30);
+    res.json({ jobs });
+  }));
+
+  app.get('/api/voice/jobs/:id', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const job = await activeVoiceManager.store.getJobById(req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Voice job not found.' });
+      return;
+    }
+    res.json({ job });
+  }));
+
+  app.post('/api/voice/jobs/:id/resume', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const existing = await activeVoiceManager.store.getJobById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Voice job not found.' });
+      return;
+    }
+    const resumed = await activeVoiceManager.resumeVoiceJob(existing.voiceJobId, {
+      cacheDir: path.join(ARTIFACTS_DIR, 'voice_cache', existing.episodeId),
+    });
+    await safeAudit(req, 'voice.job.resume', {
+      targetType: 'voice_job',
+      targetId: existing.voiceJobId,
+      metadata: { status: resumed?.status ?? 'unknown' },
+    });
+    res.json({ job: resumed });
+  }));
+
   app.get('/api/orchestration/queue', requireAuth, (_req: Request, res: Response) => {
     res.json({
       queue: defaultOrchestrationQueue.getSnapshot(),
@@ -3034,6 +3154,9 @@ export function createApp(options: CreateAppOptions = {}) {
           localVideoAvailable && run.assets.localVideoPath
             ? path.basename(run.assets.localVideoPath)
             : null,
+        mixedVoiceWavPath: run.assets.mixedVoiceWavPath
+          ? path.basename(run.assets.mixedVoiceWavPath)
+          : null,
         localVideoAvailable,
         manifest2d: includeManifest ? run.assets.manifest2d : undefined,
         manifestCinematic: includeManifest ? run.assets.manifestCinematic : undefined,
@@ -3201,6 +3324,7 @@ export function createApp(options: CreateAppOptions = {}) {
         ? rawIntensity
         : 'balanced';
     const ttsLanguage = normalizeVoiceLanguage(safeString(req.body?.ttsLanguage, 16), modeRaw);
+    const voiceProvider = safeString(req.body?.voiceProvider, 40) || undefined;
 
     const outcome = await activePipelineEngine.startProductionRun({
       ownerUserId: user.id,
@@ -3212,6 +3336,7 @@ export function createApp(options: CreateAppOptions = {}) {
       cinematicEngine,
       movementIntensity,
       ttsLanguage,
+      voiceProvider,
       durationSeconds,
       aspectRatio,
       resolution,

@@ -49,6 +49,12 @@ import { probeMediaStreams, type FullMediaProbe } from '../worker/artifactProces
 import { defaultOrchestrationQueue, type OrchestrationQueue } from './queue.ts';
 import { ProductionRunStore, defaultProductionStore } from './productionStore.ts';
 import { dispatchAndAwaitRemote2dEpisodeRender } from './remoteRender.ts';
+import {
+  VoiceAutomationManager,
+  defaultVoiceManager,
+  type VoiceDialogueLineRequest,
+} from '../engines/voice/voiceManager.ts';
+import { VoiceAutomationStore } from '../engines/voice/voiceStore.ts';
 import type {
   CharacterRefAssetSummary,
   FinalCompletionReport,
@@ -97,6 +103,7 @@ export interface PipelineRuntimeDeps {
     settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
   }) => Promise<CinematicProjectManifest>;
   synthesizeTts: typeof synthesizeDialogueLine;
+  voiceManager?: VoiceAutomationManager;
   render2dEpisode: (run: ProductionRun, deps: {
     shouldAbort: () => boolean;
     onProgress: (msg: string, extRunId?: string | null, extRunUrl?: string | null) => Promise<void>;
@@ -504,6 +511,7 @@ export function createDefaultPipelineDeps(): PipelineRuntimeDeps {
     plan2d: async (input) => planCartoonEpisodeWithAi(input),
     planCinematic: async (input) => planCinematicProject(input),
     synthesizeTts: synthesizeDialogueLine,
+    voiceManager: defaultVoiceManager,
     render2dEpisode: async (run, helpers) =>
       dispatchAndAwaitRemote2dEpisodeRender({
         runId: run.id,
@@ -898,6 +906,7 @@ export class PipelineEngine {
       movementIntensity:
         input.mode === 'realistic_cinematic' ? (input.movementIntensity ?? 'balanced') : undefined,
       ttsLanguage: normalizeVoiceLanguage(input.ttsLanguage, input.mode),
+      voiceProvider: input.voiceProvider?.trim() || 'auto',
       durationSeconds,
       aspectRatio,
       resolution,
@@ -2169,207 +2178,236 @@ export class PipelineEngine {
       }
 
       case 'voice_generation': {
-        const assets: VoiceAssetSummary[] = [];
+        const lineRequests: VoiceDialogueLineRequest[] = [];
+        let ttsLang: SupportedVoiceLanguage = normalizeVoiceLanguage(run.ttsLanguage, run.mode);
+
         if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
           const manifest = run.assets.manifest2d;
+          ttsLang = normalizeVoiceLanguage(run.ttsLanguage ?? manifest.language, '2d_cartoon');
           const charMap = new Map<string, CharacterDesign>(manifest.characters.map((c) => [c.id, c]));
-          const allLines: Array<{ line: DialogueLine; char?: CharacterDesign }> = [];
-          for (const scene of manifest.scenes) {
-            for (const line of scene.dialogue) {
-              allLines.push({ line, char: charMap.get(line.speakerId) });
-            }
-          }
-          if (allLines.length === 0) {
-            run.assets.voiceAssets = [];
-            stage.progressPercent = 100;
-            stage.progressDetail = '0 dialogue lines (instrumental scene)';
-            stage.activityMessage = 'No spoken dialogue lines in manifest; music & SFX path preserved';
-            await this.deps.store.save(run, 'stage_update');
-            return;
-          }
-
-          const ttsLang = normalizeVoiceLanguage(run.ttsLanguage ?? manifest.language, '2d_cartoon');
           const castVoicesInUse = manifest.characters.map((c) => c.voiceId);
           const voiceRegistry = new Map<string, VoiceId>();
           for (const c of manifest.characters) {
             voiceRegistry.set(c.id.trim().toLowerCase(), normalizeGeminiVoice(c.voiceId, 'Kore'));
           }
-          let done = 0;
-          for (const item of allLines) {
-            const isNarrator = item.line.speakerId === 'narrator' || !item.char;
-            const direction = buildVoiceDirectionForLanguage({
-              text: item.line.text,
-              language: ttsLang,
-              speakerId: item.line.speakerId,
-              speakerVoiceId: item.char?.voiceId ?? null,
-              characterVoiceStyle: item.char?.voiceStyle ?? null,
-              emotionHint: item.line.emotion,
-              isNarrator,
-              expressiveModel: false,
-              enableVocalBursts: false,
-              narratorVoiceId: DEFAULT_NARRATOR_VOICE,
-              castVoicesInUse,
-              voiceRegistry,
-            });
-            const ttsRes = await this.deps.synthesizeTts(
-              { ...item.line, text: direction.directedText },
-              item.char ?? {
-                id: item.line.speakerId,
-                name: 'Narrator',
-                role: 'narrator',
-                description: 'Episode narrator',
-                personality: direction.emotion,
-                voiceId: direction.voiceId,
-                voiceStyle: direction.style,
-                heightScale: 1,
-                buildScale: 1,
-                palette: {
-                  skinHex: '#F1C7A3',
-                  hairHex: '#1F2937',
-                  shirtHex: '#3B82F6',
-                  pantsHex: '#1E293B',
-                  accentHex: '#F59E0B',
-                },
-                rigVersion: 'narrator-vo',
-              },
-              {
-                expressive: false,
-                language: direction.language,
-                deliveryStyle: direction.style,
-              },
-            );
-            const isCached = 'cached' in ttsRes && Boolean((ttsRes as { cached?: boolean }).cached);
-            assets.push({
-              lineId: item.line.id,
-              speakerId: item.line.speakerId,
-              voiceId: direction.voiceId,
-              language: direction.language,
-              emotion: direction.emotion,
-              textPreview: item.line.text.slice(0, 80),
-              modelUsed: ttsRes.modelUsed,
-              durationSeconds: ttsRes.durationSeconds,
-              cached: isCached,
-              status: isCached ? 'cached' : 'synthesized',
-            });
-            done += 1;
-            stage.progressPercent = Math.round((done / allLines.length) * 100);
-            stage.progressDetail = `${done}/${allLines.length} voice clips ready (${ttsLang})`;
+
+          let sceneBaseSec = 0;
+          for (const scene of manifest.scenes) {
+            for (const line of scene.dialogue) {
+              const char = charMap.get(line.speakerId);
+              const isNarrator = line.speakerId === 'narrator' || !char;
+              const direction = buildVoiceDirectionForLanguage({
+                text: line.text,
+                language: ttsLang,
+                speakerId: line.speakerId,
+                speakerVoiceId: char?.voiceId ?? null,
+                characterVoiceStyle: char?.voiceStyle ?? null,
+                emotionHint: line.emotion,
+                isNarrator,
+                expressiveModel: false,
+                enableVocalBursts: false,
+                narratorVoiceId: DEFAULT_NARRATOR_VOICE,
+                castVoicesInUse,
+                voiceRegistry,
+              });
+              lineRequests.push({
+                lineId: line.id,
+                sceneId: scene.id,
+                speakerId: line.speakerId,
+                characterName: char?.name ?? 'Narrator',
+                requestedVoiceId: direction.voiceId,
+                characterVoiceStyle: direction.style,
+                isNarrator,
+                emotionHint: direction.emotion,
+                text: line.text,
+                startOffsetSeconds: sceneBaseSec + Math.max(0, line.startOffsetSeconds),
+                expectedDurationSeconds: line.estimatedDurationSeconds,
+              });
+            }
+            sceneBaseSec += scene.durationSeconds;
           }
         } else if (run.assets.manifestCinematic) {
           const cinematicChars = run.assets.manifestCinematic.characters;
-          const shotsWithDialogue = run.assets.manifestCinematic.shots.filter(
-            (s) => s.dialogueText && s.dialogueText.trim(),
+          ttsLang = normalizeVoiceLanguage(
+            run.ttsLanguage ?? run.assets.manifestCinematic.language,
+            'realistic_cinematic',
           );
-          if (shotsWithDialogue.length === 0) {
-            run.assets.voiceAssets = [];
-            stage.progressPercent = 100;
-            stage.progressDetail = '0 voiceover cues';
-            stage.activityMessage = 'No voiceover lines required for cinematic shots';
-            await this.deps.store.save(run, 'stage_update');
-            return;
-          }
           const castVoicesInUse = cinematicChars.map((c) => c.voiceId);
           const voiceRegistry = new Map<string, VoiceId>();
           for (const c of cinematicChars) {
             voiceRegistry.set(c.id.trim().toLowerCase(), normalizeGeminiVoice(c.voiceId, 'Kore'));
           }
-          const ttsLang = normalizeVoiceLanguage(
-            run.ttsLanguage ?? run.assets.manifestCinematic.language,
-            'realistic_cinematic',
-          );
-          let done = 0;
-          for (const shot of shotsWithDialogue) {
-            const speaker = cinematicChars.find(
-              (c) =>
-                c.id === shot.speakerId ||
-                c.name.trim().toLowerCase() === (shot.speakerId ?? '').trim().toLowerCase(),
-            );
-            const isNarrator = !speaker;
-            const direction = buildVoiceDirectionForLanguage({
-              text: shot.dialogueText,
-              language: ttsLang,
-              speakerId: speaker?.id ?? shot.speakerId ?? 'narrator',
-              speakerVoiceId: speaker?.voiceId ?? null,
-              isNarrator,
-              expressiveModel: false,
-              enableVocalBursts: false,
-              narratorVoiceId: DEFAULT_NARRATOR_VOICE,
-              castVoicesInUse,
-              voiceRegistry,
-            });
-            const synthChar: CharacterDesign = {
-              id: speaker?.id ?? shot.speakerId ?? 'narrator',
-              name: speaker?.name ?? shot.speakerId ?? 'Narrator',
-              role: isNarrator ? 'narrator' : 'lead',
-              description: speaker?.appearanceAnchor ?? 'Cinematic narrator',
-              personality: direction.emotion,
-              voiceId: direction.voiceId,
-              voiceStyle: direction.style,
-              heightScale: 1,
-              buildScale: 1,
-              palette: {
-                skinHex: '#F1C7A3',
-                hairHex: '#1F2937',
-                shirtHex: '#3B82F6',
-                pantsHex: '#1E293B',
-                accentHex: '#F59E0B',
-              },
-              rigVersion: 'cinematic-vo',
-            };
-            const ttsRes = await this.deps.synthesizeTts(
-              {
-                id: `${shot.id}_vo`,
-                speakerId: synthChar.id,
-                text: direction.directedText,
-                startOffsetSeconds: 0,
-                estimatedDurationSeconds: Math.min(shot.durationSeconds, 4),
-                emotion: 'neutral',
-              },
-              synthChar,
-              {
-                expressive: false,
-                language: direction.language,
-                deliveryStyle: direction.style,
-              },
-            );
-            const isCached = 'cached' in ttsRes && Boolean((ttsRes as { cached?: boolean }).cached);
-            assets.push({
-              lineId: `${shot.id}_vo`,
-              speakerId: synthChar.id,
-              voiceId: direction.voiceId,
-              language: direction.language,
-              emotion: direction.emotion,
-              textPreview: shot.dialogueText.slice(0, 80),
-              modelUsed: ttsRes.modelUsed,
-              durationSeconds: ttsRes.durationSeconds,
-              cached: isCached,
-              status: isCached ? 'cached' : 'synthesized',
-            });
-            done += 1;
-            stage.progressPercent = Math.round((done / shotsWithDialogue.length) * 100);
-            stage.progressDetail = `${done}/${shotsWithDialogue.length} voiceover clips ready (${ttsLang})`;
+          let shotBaseSec = 0;
+          for (const shot of run.assets.manifestCinematic.shots) {
+            if (shot.dialogueText && shot.dialogueText.trim()) {
+              const speaker = cinematicChars.find(
+                (c) =>
+                  c.id === shot.speakerId ||
+                  c.name.trim().toLowerCase() === (shot.speakerId ?? '').trim().toLowerCase(),
+              );
+              const isNarrator = !speaker;
+              const direction = buildVoiceDirectionForLanguage({
+                text: shot.dialogueText,
+                language: ttsLang,
+                speakerId: speaker?.id ?? shot.speakerId ?? 'narrator',
+                speakerVoiceId: speaker?.voiceId ?? null,
+                isNarrator,
+                expressiveModel: false,
+                enableVocalBursts: false,
+                narratorVoiceId: DEFAULT_NARRATOR_VOICE,
+                castVoicesInUse,
+                voiceRegistry,
+              });
+              lineRequests.push({
+                lineId: `${shot.id}_vo`,
+                sceneId: shot.id,
+                speakerId: speaker?.id ?? shot.speakerId ?? 'narrator',
+                characterName: speaker?.name ?? shot.speakerId ?? 'Narrator',
+                requestedVoiceId: direction.voiceId,
+                characterVoiceStyle: direction.style,
+                isNarrator,
+                emotionHint: direction.emotion,
+                text: shot.dialogueText,
+                startOffsetSeconds: shotBaseSec,
+                expectedDurationSeconds: Math.min(shot.durationSeconds, 4),
+              });
+            }
+            shotBaseSec += shot.durationSeconds;
           }
         }
+
+        if (lineRequests.length === 0) {
+          run.assets.voiceAssets = [];
+          run.assets.mixedVoiceWavPath = null;
+          stage.progressPercent = 100;
+          stage.progressDetail =
+            run.mode === '2d_cartoon' ? '0 dialogue lines (instrumental scene)' : '0 voiceover cues';
+          stage.activityMessage =
+            run.mode === '2d_cartoon'
+              ? 'No spoken dialogue lines in manifest; music & SFX path preserved'
+              : 'No voiceover lines required for cinematic shots';
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+
+        const hasInjectedSynth =
+          Boolean(this.deps.synthesizeTts) && this.deps.synthesizeTts !== synthesizeDialogueLine;
+        const runCacheDir = path.join(ARTIFACTS_DIR, 'voice_cache', run.id);
+        const voiceMgr =
+          this.deps.voiceManager !== defaultVoiceManager && this.deps.voiceManager
+            ? this.deps.voiceManager
+            : hasInjectedSynth
+              ? new VoiceAutomationManager({
+                  store: new VoiceAutomationStore({
+                    filePath: path.join(runCacheDir, 'voice-store.json'),
+                    usePostgres: false,
+                  }),
+                  geminiSynthesizer: this.deps.synthesizeTts,
+                })
+              : this.deps.voiceManager ?? defaultVoiceManager;
+
+        const voiceJob = await voiceMgr.synthesizeEpisodeScript({
+          episodeId: run.id,
+          mode: run.mode,
+          language: ttsLang,
+          lines: lineRequests,
+          cacheDir: runCacheDir,
+          idempotencyKey: `pipeline:${run.id}:voice:v1`,
+          preferredProvider: run.voiceProvider ?? (hasInjectedSynth ? 'gemini-tts' : 'auto'),
+          assembleEpisodeAudio: run.mode === 'realistic_cinematic',
+          synthesizerOverride: hasInjectedSynth ? this.deps.synthesizeTts : undefined,
+          onSegmentComplete: async (jobSnapshot) => {
+            await this.deps.store.mutate(
+              runId,
+              (latest) => {
+                latest.assets.voiceJobId = jobSnapshot.voiceJobId;
+                latest.assets.voiceJobSummary = {
+                  voiceJobId: jobSnapshot.voiceJobId,
+                  status: jobSnapshot.status,
+                  completedSegments: jobSnapshot.completedSegments,
+                  totalSegments: jobSnapshot.totalSegments,
+                  retryCount: jobSnapshot.retryCount,
+                  actualAudioDurationSeconds: jobSnapshot.actualAudioDurationSeconds,
+                  totalGenerationMs: jobSnapshot.totalGenerationMs,
+                  pauseReason: jobSnapshot.pauseReason,
+                };
+                const st = latest.stages.find((s) => s.id === 'voice_generation');
+                if (st) {
+                  st.progressPercent =
+                    jobSnapshot.totalSegments > 0
+                      ? Math.round((jobSnapshot.completedSegments / jobSnapshot.totalSegments) * 100)
+                      : 0;
+                  st.progressDetail = `${jobSnapshot.completedSegments}/${jobSnapshot.totalSegments} voice segments ready (${ttsLang})`;
+                  st.lastActivityAt = new Date().toISOString();
+                }
+              },
+              'stage_update',
+            );
+          },
+        });
+
+        const completedAssets: VoiceAssetSummary[] = voiceJob.segments
+          .filter((s) => s.status === 'completed')
+          .map((s) => ({
+            lineId: s.totalSegmentsForLine > 1 ? s.segmentId : s.lineId,
+            speakerId: s.speakerId,
+            voiceId: s.voiceId,
+            language: s.language,
+            emotion: s.emotion,
+            textPreview: s.text.slice(0, 80),
+            modelUsed: s.modelUsed ?? s.providerUsed,
+            durationSeconds: s.durationSeconds ?? 0,
+            cached: s.cached,
+            status: s.cached ? 'cached' : 'synthesized',
+          }));
+
         await this.deps.store.mutate(
           runId,
           (latest) => {
-            latest.assets.voiceAssets = assets;
+            latest.assets.voiceAssets = completedAssets;
+            latest.assets.voiceJobId = voiceJob.voiceJobId;
+            latest.assets.mixedVoiceWavPath = voiceJob.mixedEpisodeWavPath;
+            latest.assets.voiceJobSummary = {
+              voiceJobId: voiceJob.voiceJobId,
+              status: voiceJob.status,
+              completedSegments: voiceJob.completedSegments,
+              totalSegments: voiceJob.totalSegments,
+              retryCount: voiceJob.retryCount,
+              actualAudioDurationSeconds: voiceJob.actualAudioDurationSeconds,
+              totalGenerationMs: voiceJob.totalGenerationMs,
+              pauseReason: voiceJob.pauseReason,
+            };
             const st = latest.stages.find((s) => s.id === 'voice_generation');
             if (st) {
-              st.progressPercent = 100;
-              st.activityMessage = `Generated/reused ${assets.length} Gemini TTS voice clip(s)`;
+              st.progressPercent =
+                voiceJob.totalSegments > 0
+                  ? Math.round((voiceJob.completedSegments / voiceJob.totalSegments) * 100)
+                  : 100;
+              st.progressDetail = `${voiceJob.completedSegments}/${voiceJob.totalSegments} segments (${ttsLang})`;
+              st.activityMessage =
+                voiceJob.status === 'completed'
+                  ? `Ready: ${completedAssets.length} voice segment(s) (${voiceJob.actualAudioDurationSeconds.toFixed(1)}s audio)`
+                  : voiceJob.pauseReason ?? 'Voice generation paused cleanly with checkpoints preserved';
               st.outputPreview = {
                 kind: 'audio',
-                summary: `${assets.length} WAV dialogue clips ready`,
-                items: assets.slice(0, 4).map((a) => ({
-                  label: `${a.speakerId} (${a.modelUsed ?? 'tts'})`,
-                  value: `${a.durationSeconds.toFixed(2)}s · ${a.cached ? 'cached' : 'synthesized'}`,
+                summary: `${voiceJob.completedSegments}/${voiceJob.totalSegments} WAV segments (${voiceJob.actualAudioDurationSeconds.toFixed(1)}s)`,
+                items: voiceJob.segments.slice(0, 4).map((a) => ({
+                  label: `${a.speakerId} (${a.providerUsed ?? 'voice'}/${a.executionDevice ?? 'cpu'})`,
+                  value: `${(a.durationSeconds ?? 0).toFixed(2)}s · ${a.cached ? 'cached' : a.status}`,
                 })),
               };
             }
           },
           'stage_update',
         );
+
+        if (voiceJob.status !== 'completed') {
+          throw new StageExecutionError(
+            voiceJob.pauseReason ??
+              `Voice automation paused (${voiceJob.completedSegments}/${voiceJob.totalSegments} segments saved).`,
+            { blocked: true },
+          );
+        }
         return;
       }
 
@@ -2532,6 +2570,7 @@ export class PipelineEngine {
           const outMp4 = path.join(ARTIFACTS_DIR, `${run.id}.mp4`);
           const assembled = await assembleCinematicEpisode({
             segments,
+            audioWavPath: run.assets.mixedVoiceWavPath ?? undefined,
             outputMp4Path: outMp4,
             width,
             height,

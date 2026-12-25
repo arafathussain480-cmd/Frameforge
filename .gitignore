@@ -8,4 +8,9 @@ coverage/
 !.env.example
 data/
 out/
-
+.venv-voice/
+.local/
+models/
+*.safetensors
+*.onnx
+scripts/voice/diagnostics-output/

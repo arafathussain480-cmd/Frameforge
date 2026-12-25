@@ -11,7 +11,9 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "db:migrate": "node --import tsx server/db/migrate.ts",
-    "db:check": "node --import tsx scripts/check-db.ts"
+    "db:check": "node --import tsx scripts/check-db.ts",
+    "voice:check": "node --import tsx scripts/voice/diagnose-mithi.ts --check-only",
+    "voice:diagnose": "node --import tsx scripts/voice/diagnose-mithi.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

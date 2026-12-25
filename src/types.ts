@@ -1032,5 +1032,137 @@ export interface CinematicCapacityReport {
   distinctionNote: string;
 }
 
+export type VoiceEvaluationStatus = 'not_evaluated' | 'benchmark_pending' | 'ready' | 'failed';
+export type GpuResourcePolicy = 'prefer_cpu_for_mithi' | 'prefer_gpu_when_healthy' | 'cpu_only';
+
+export interface VoiceProviderCapability {
+  providerId: string;
+  displayName: string;
+  modelName: string;
+  license: {
+    spdx: string;
+    commercialUseAllowed: boolean;
+    attributionRequired: boolean;
+    notes: string;
+  };
+  configured: boolean;
+  available: boolean;
+  requiresPaidCredits: boolean;
+  freeTierOnly: boolean;
+  executionModes: Array<'cpu' | 'gpu'>;
+  supportedLanguages: Array<'bn-BD' | 'en-US'>;
+  voices: Array<{
+    id: string;
+    label: string;
+    gender: 'female' | 'male' | 'neutral';
+    languages: Array<'bn-BD' | 'en-US'>;
+  }>;
+  evaluationStatus: VoiceEvaluationStatus;
+  qualityBenchmark: {
+    sampleCount: number;
+    lastEvaluatedAt: string | null;
+    avgRealtimeFactor: number | null;
+    avgLatencyMs: number | null;
+    banglaSampleCount: number;
+    englishSampleCount: number;
+    humanListeningVerified: boolean;
+    notes: string;
+  };
+  quota: {
+    dailyMinuteLimit: number;
+    monthlyMinuteLimit: number;
+    dailyMinutesUsed: number;
+    monthlyMinutesUsed: number;
+    dailyRequestsUsed: number;
+    monthlyRequestsUsed: number;
+    quotaVerified: boolean;
+    resetsNote: string;
+  };
+  missingPrerequisites: string[];
+  notes: string;
+}
+
+export interface VoiceWorkerHealth {
+  workerId: string;
+  type: 'local_cpu' | 'http_cpu' | 'kaggle_gpu_notebook' | 'colab_gpu_notebook';
+  displayName: string;
+  device: 'cpu' | 'gpu';
+  configured: boolean;
+  available: boolean;
+  healthy: boolean;
+  endpointHost: string | null;
+  gpuName: string | null;
+  vramMb: number | null;
+  freeQuotaRemainingMinutes: number | null;
+  supportedProviders: string[];
+  lastCheckedAt: string | null;
+  error: string | null;
+  lifecycleNote: string;
+}
+
+export interface VoiceAutomationSettings {
+  preferredProvider: string;
+  defaultCartoonLanguage: 'bn-BD' | 'en-US';
+  defaultCinematicLanguage: 'bn-BD' | 'en-US';
+  defaultVoices: {
+    female: string;
+    male: string;
+    narrator: string;
+  };
+  gpuPolicy: GpuResourcePolicy;
+  pauseWhenCapacityUnavailable: boolean;
+  allowGeminiOptionalFallback: boolean;
+  dailyFreeMinuteCap: number;
+  monthlyFreeMinuteCap: number;
+  updatedAt: string;
+  updatedBy: string | null;
+}
+
+export interface VoiceJobRecord {
+  voiceJobId: string;
+  idempotencyKey: string;
+  episodeId: string;
+  mode: ProductionMode;
+  language: 'bn-BD' | 'en-US';
+  preferredProvider: string;
+  status: 'queued' | 'running' | 'paused' | 'completed' | 'failed';
+  completedSegments: number;
+  totalSegments: number;
+  retryCount: number;
+  pauseReason: string | null;
+  errorMessage: string | null;
+  actualAudioDurationSeconds: number;
+  totalGenerationMs: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface VoiceSystemStatusSnapshot {
+  settings: VoiceAutomationSettings;
+  providers: VoiceProviderCapability[];
+  workers: VoiceWorkerHealth[];
+  quota: {
+    dayUtc: string;
+    monthUtc: string;
+    dailyMinutesUsed: number;
+    monthlyMinutesUsed: number;
+    dailyFreeMinuteCap: number;
+    monthlyFreeMinuteCap: number;
+    dailyRequestsUsed: number;
+    monthlyRequestsUsed: number;
+    paidFallbackEnabled: false;
+  };
+  telemetry: {
+    totalCompletedJobs: number;
+    totalPausedJobs: number;
+    avgGenerationMsPerSegment: number | null;
+    avgAudioDurationSecondsPerSegment: number | null;
+    avgRealtimeFactor: number | null;
+  };
+  recentJobs: VoiceJobRecord[];
+}
+
+
 
 

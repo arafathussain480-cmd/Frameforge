@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { api, type AuthUser } from '../lib/api';
-import type { FluxProviderConfigStatus, ImageUsageSummary, SetupBundle, SystemStatus } from '../types';
+import type {
+  FluxProviderConfigStatus,
+  GpuResourcePolicy,
+  ImageUsageSummary,
+  SetupBundle,
+  SystemStatus,
+  VoiceSystemStatusSnapshot,
+} from '../types';
 import { GitHubSetupGuide } from './GitHubSetupGuide';
 import { QuotaGovernanceCard } from './QuotaGovernanceCard';
 import { StatusText } from './StatusText';
@@ -28,10 +35,15 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
     status?.costProtection.stopOnQuotaExhaustion ?? true,
   );
   const [saving, setSaving] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceSystemStatusSnapshot | null>(null);
+  const [savingVoice, setSavingVoice] = useState(false);
+  const [checkingVoiceWorkers, setCheckingVoiceWorkers] = useState(false);
+  const [resumingVoiceJobId, setResumingVoiceJobId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; message: string } | null>(null);
 
   useEffect(() => {
     api.getSetupBundle().then(setSetup).catch(() => {});
+    api.getVoiceStatus().then(setVoiceStatus).catch(() => {});
     api.getImageStatus().then((res) => {
       setFluxConfig(res.config);
       setFluxQuota(res.quota);
@@ -377,6 +389,281 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
 
       {/* Unified 10-Category Free-Tier Quota Governance & Capacity */}
       <QuotaGovernanceCard isAdmin={isAdmin} />
+
+      {/* Voice Automation & Smart CPU/GPU Resource Manager */}
+      <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#202630]">
+          <div>
+            <h3 className="text-base font-semibold text-[#F8FAFC]">Voice Automation &amp; Smart CPU/GPU Manager</h3>
+            <p className="text-xs text-[#94A3B8] mt-0.5">
+              Provider-agnostic $0 speech pipeline (Mithi Tiny Apache-2.0 CPU/GPU + optional Gemini TTS free tier). Paid fallback blocked.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <StatusText
+              label={
+                voiceStatus?.providers.some((p) => p.available)
+                  ? 'Free Provider Ready'
+                  : 'Worker Setup Required'
+              }
+              tone={voiceStatus?.providers.some((p) => p.available) ? 'success' : 'warning'}
+            />
+            <button
+              type="button"
+              disabled={checkingVoiceWorkers || !currentUser || currentUser.role === 'viewer'}
+              onClick={async () => {
+                setCheckingVoiceWorkers(true);
+                try {
+                  await api.checkVoiceWorkers();
+                  const next = await api.getVoiceStatus();
+                  setVoiceStatus(next);
+                } catch (err) {
+                  setFeedback({
+                    tone: 'error',
+                    message: err instanceof Error ? err.message : 'Failed to probe voice workers.',
+                  });
+                } finally {
+                  setCheckingVoiceWorkers(false);
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg border border-[#2A3342] bg-[#0B0F1A] hover:border-[#3B82F6] text-xs text-[#E2E8F0] disabled:opacity-50 cursor-pointer"
+            >
+              {checkingVoiceWorkers ? 'Checking...' : 'Check CPU/GPU Workers'}
+            </button>
+          </div>
+        </div>
+
+        {voiceStatus && (
+          <>
+            {/* Quota & Telemetry Summary */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B]">
+                <div className="text-[#64748B]">Daily Voice Used</div>
+                <div className="text-sm font-mono text-[#F1F5F9] mt-0.5">
+                  {voiceStatus.quota.dailyMinutesUsed.toFixed(2)} / {voiceStatus.quota.dailyFreeMinuteCap} min
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B]">
+                <div className="text-[#64748B]">Monthly Voice Used</div>
+                <div className="text-sm font-mono text-[#F1F5F9] mt-0.5">
+                  {voiceStatus.quota.monthlyMinutesUsed.toFixed(2)} / {voiceStatus.quota.monthlyFreeMinuteCap} min
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B]">
+                <div className="text-[#64748B]">Avg Gen Latency / Seg</div>
+                <div className="text-sm font-mono text-[#F1F5F9] mt-0.5">
+                  {voiceStatus.telemetry.avgGenerationMsPerSegment !== null
+                    ? `${voiceStatus.telemetry.avgGenerationMsPerSegment} ms`
+                    : 'Not measured'}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B]">
+                <div className="text-[#64748B]">Jobs (Done / Paused)</div>
+                <div className="text-sm font-mono text-[#F1F5F9] mt-0.5">
+                  {voiceStatus.telemetry.totalCompletedJobs} / {voiceStatus.telemetry.totalPausedJobs}
+                </div>
+              </div>
+            </div>
+
+            {/* Settings Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-2">
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">Preferred Voice Provider</span>
+                <select
+                  value={voiceStatus.settings.preferredProvider}
+                  disabled={!currentUser || currentUser.role === 'viewer' || savingVoice}
+                  onChange={async (e) => {
+                    setSavingVoice(true);
+                    try {
+                      const next = await api.updateVoiceSettings({ preferredProvider: e.target.value });
+                      setVoiceStatus(next);
+                      setFeedback({ tone: 'success', message: 'Voice provider preference saved.' });
+                    } catch (err) {
+                      setFeedback({
+                        tone: 'error',
+                        message: err instanceof Error ? err.message : 'Failed to update voice provider.',
+                      });
+                    } finally {
+                      setSavingVoice(false);
+                    }
+                  }}
+                  className="w-full min-h-[40px] px-2.5 bg-[#0B0F1A] border border-[#243047] rounded-lg text-[#F1F5F9]"
+                >
+                  <option value="auto">Auto Free (Mithi Tiny CPU/GPU -&gt; Gemini Free)</option>
+                  <option value="mithi-tiny">Mithi Tiny (Apache-2.0 CPU/GPU)</option>
+                  <option value="gemini-tts">Gemini TTS (Optional Free Tier)</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">CPU / GPU Resource Policy</span>
+                <select
+                  value={voiceStatus.settings.gpuPolicy}
+                  disabled={!currentUser || currentUser.role === 'viewer' || savingVoice}
+                  onChange={async (e) => {
+                    setSavingVoice(true);
+                    try {
+                      const next = await api.updateVoiceSettings({
+                        gpuPolicy: e.target.value as GpuResourcePolicy,
+                      });
+                      setVoiceStatus(next);
+                      setFeedback({ tone: 'success', message: 'CPU/GPU execution policy saved.' });
+                    } catch (err) {
+                      setFeedback({
+                        tone: 'error',
+                        message: err instanceof Error ? err.message : 'Failed to update CPU/GPU policy.',
+                      });
+                    } finally {
+                      setSavingVoice(false);
+                    }
+                  }}
+                  className="w-full min-h-[40px] px-2.5 bg-[#0B0F1A] border border-[#243047] rounded-lg text-[#F1F5F9]"
+                >
+                  <option value="prefer_cpu_for_mithi">Prefer CPU for Mithi Tiny (Recommended)</option>
+                  <option value="prefer_gpu_when_healthy">Prefer Healthy Kaggle/Colab GPU Worker</option>
+                  <option value="cpu_only">CPU Only (Never Dispatch GPU)</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">Default Female / Male / Narrator</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <input
+                    type="text"
+                    value={voiceStatus.settings.defaultVoices.female}
+                    readOnly
+                    className="px-2 py-2 bg-[#0B0F1A] border border-[#1E293B] rounded text-[#CBD5E1] font-mono text-[11px]"
+                    title="Female default voice"
+                  />
+                  <input
+                    type="text"
+                    value={voiceStatus.settings.defaultVoices.male}
+                    readOnly
+                    className="px-2 py-2 bg-[#0B0F1A] border border-[#1E293B] rounded text-[#CBD5E1] font-mono text-[11px]"
+                    title="Male default voice"
+                  />
+                  <input
+                    type="text"
+                    value={voiceStatus.settings.defaultVoices.narrator}
+                    readOnly
+                    className="px-2 py-2 bg-[#0B0F1A] border border-[#1E293B] rounded text-[#CBD5E1] font-mono text-[11px]"
+                    title="Narrator default voice"
+                  />
+                </div>
+              </label>
+            </div>
+
+            {/* Providers (License + Honest Evaluation Status) */}
+            <div className="space-y-2 pt-2">
+              <div className="text-xs font-medium text-[#E2E8F0]">Voice Providers &amp; Evaluation Status</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                {voiceStatus.providers.map((p) => (
+                  <div key={p.providerId} className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B] space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#F1F5F9]">{p.displayName}</span>
+                      <StatusText
+                        label={p.available ? 'Available' : 'Not Ready'}
+                        tone={p.available ? 'success' : 'warning'}
+                      />
+                    </div>
+                    <div className="text-[#94A3B8] font-mono text-[11px]">
+                      {p.modelName} · License: {p.license.spdx} · Eval: {p.evaluationStatus}
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      Languages: {p.supportedLanguages.join(', ')} · Voices: {p.voices.map((v) => v.id).join(', ')}
+                    </div>
+                    <div className="text-[11px] text-[#64748B]">
+                      {p.qualityBenchmark.sampleCount > 0
+                        ? `${p.qualityBenchmark.sampleCount} sample(s) (bn:${p.qualityBenchmark.banglaSampleCount}, en:${p.qualityBenchmark.englishSampleCount}), RTF ${p.qualityBenchmark.avgRealtimeFactor ?? '?'} — ${p.qualityBenchmark.humanListeningVerified ? 'Listening verified' : 'Listening pending'}`
+                        : p.qualityBenchmark.notes}
+                    </div>
+                    {!p.available && p.missingPrerequisites.length > 0 && (
+                      <div className="text-[11px] text-[#FCD34D]">{p.missingPrerequisites[0]}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* CPU & Temporary GPU Notebook Workers */}
+            <div className="space-y-2 pt-2">
+              <div className="text-xs font-medium text-[#E2E8F0]">CPU &amp; Optional Temporary GPU Workers</div>
+              <div className="divide-y divide-[#1E293B] border border-[#1E293B] rounded-lg bg-[#0B0F1A] text-xs">
+                {voiceStatus.workers.map((w) => (
+                  <div key={w.workerId} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-[#F1F5F9]">
+                        {w.displayName}{' '}
+                        <span className="font-mono text-[10px] text-[#94A3B8]">
+                          [{w.device.toUpperCase()}{w.gpuName ? ` · ${w.gpuName}` : ''}]
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#64748B] mt-0.5">{w.error ?? w.lifecycleNote}</div>
+                    </div>
+                    <StatusText
+                      label={w.healthy ? 'Healthy' : w.configured ? 'Unreachable' : 'Not Configured'}
+                      tone={w.healthy ? 'success' : w.configured ? 'error' : 'muted'}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Recent Voice Jobs & Checkpoints */}
+            {voiceStatus.recentJobs.length > 0 && (
+              <div className="space-y-2 pt-2">
+                <div className="text-xs font-medium text-[#E2E8F0]">Recent Voice Jobs &amp; Checkpoints</div>
+                <div className="divide-y divide-[#1E293B] border border-[#1E293B] rounded-lg bg-[#0B0F1A] text-xs">
+                  {voiceStatus.recentJobs.slice(0, 5).map((job) => (
+                    <div key={job.voiceJobId} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-mono text-[#F1F5F9]">
+                          {job.voiceJobId} · {job.language} · {job.completedSegments}/{job.totalSegments} segs
+                        </div>
+                        <div className="text-[11px] text-[#94A3B8]">
+                          Audio: {job.actualAudioDurationSeconds.toFixed(1)}s · Gen: {job.totalGenerationMs}ms · Retries: {job.retryCount}
+                          {job.pauseReason ? ` · ${job.pauseReason}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <StatusText
+                          label={job.status}
+                          tone={
+                            job.status === 'completed'
+                              ? 'success'
+                              : job.status === 'paused'
+                                ? 'warning'
+                                : 'muted'
+                          }
+                        />
+                        {job.status === 'paused' && currentUser && currentUser.role !== 'viewer' && (
+                          <button
+                            type="button"
+                            disabled={resumingVoiceJobId === job.voiceJobId}
+                            onClick={async () => {
+                              setResumingVoiceJobId(job.voiceJobId);
+                              try {
+                                await api.resumeVoiceJob(job.voiceJobId);
+                                const next = await api.getVoiceStatus();
+                                setVoiceStatus(next);
+                              } finally {
+                                setResumingVoiceJobId(null);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] cursor-pointer"
+                          >
+                            {resumingVoiceJobId === job.voiceJobId ? 'Resuming...' : 'Resume'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
 
       {/* Mobile-Friendly Setup Guide */}
       <GitHubSetupGuide defaultOpen={!status?.worker.configured} />
