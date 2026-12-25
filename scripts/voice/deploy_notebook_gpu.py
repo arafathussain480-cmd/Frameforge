@@ -75,9 +75,17 @@ if res_deps.returncode != 0:
     print(f"ERROR: Dependency installation failed:\n{res_deps.stderr}", file=sys.stderr)
     sys.exit(res_deps.returncode)
 
-res_spacy = subprocess.run([str(venv_python), "-m", "spacy", "download", "en_core_web_sm"], capture_output=True, text=True)
+# Install the official English spaCy model wheel directly.
+# This avoids the spaCy CLI entry-point loading failure seen in the Kaggle environment.
+spacy_model_wheel = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
+print("Installing en_core_web_sm directly (bypassing spaCy CLI)...")
+res_spacy = subprocess.run(
+    ["uv", "pip", "install", "--python", str(venv_python), spacy_model_wheel],
+    capture_output=True,
+    text=True
+)
 if res_spacy.returncode != 0:
-    print(f"ERROR: spaCy model download failed:\n{res_spacy.stderr}", file=sys.stderr)
+    print(f"ERROR: Direct spaCy model installation failed:\n{res_spacy.stderr}", file=sys.stderr)
     sys.exit(res_spacy.returncode)
 
 print("[PASS] Python 3.12 virtual environment and dependencies installed successfully.")
