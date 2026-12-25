@@ -51,6 +51,43 @@ export async function runMigrations(poolOverride?: Pool): Promise<{
   return { applied, skipped };
 }
 
+export interface MigrationRunResult {
+  applied: string[];
+  skipped: string[];
+}
+
+export function buildMigrationRunReport(result: MigrationRunResult): string {
+  const lines: string[] = ['=== Neon Database Migration Report ==='];
+  lines.push(`Applied in this run (${result.applied.length}):`);
+  if (result.applied.length === 0) {
+    lines.push('  (none)');
+  } else {
+    for (const v of result.applied) {
+      lines.push(`  - ${v}`);
+    }
+  }
+  lines.push(`Already applied / skipped (${result.skipped.length}):`);
+  if (result.skipped.length === 0) {
+    lines.push('  (none)');
+  } else {
+    for (const v of result.skipped) {
+      lines.push(`  - ${v}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function buildMigrationRunStepSummary(result: MigrationRunResult): string {
+  const lines: string[] = [
+    '### Neon Database Schema Migration Report',
+    '',
+    `- **Applied in this run (${result.applied.length}):** ${result.applied.length ? result.applied.map((v) => `\`${v}\``).join(', ') : 'None'}`,
+    `- **Already applied / skipped (${result.skipped.length}):** ${result.skipped.length ? result.skipped.map((v) => `\`${v}\``).join(', ') : 'None'}`,
+    '',
+  ];
+  return lines.join('\n');
+}
+
 async function main() {
   try {
     const result = await runMigrations();
@@ -61,6 +98,17 @@ async function main() {
         skipped: result.skipped,
       }),
     );
+    console.log('');
+    console.log(buildMigrationRunReport(result));
+
+    const summaryPath = (process.env.GITHUB_STEP_SUMMARY ?? '').trim();
+    if (summaryPath) {
+      try {
+        fs.appendFileSync(summaryPath, `${buildMigrationRunStepSummary(result)}\n`, 'utf-8');
+      } catch {
+        // Never fail migration reporting if GitHub summary path is unwritable.
+      }
+    }
   } catch (err) {
     console.error(
       JSON.stringify({

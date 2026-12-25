@@ -7,7 +7,6 @@ import { getPersistenceBackend } from '../server/db/index.ts';
 
 export const TARGET_MIGRATION_VERSIONS = [
   '005_character_references_and_images',
-  '005_youtube_oauth',
   '006_youtube_oauth',
 ] as const;
 
@@ -19,7 +18,6 @@ export function getTargetMigrationPresence(
   const appliedSet = new Set(appliedMigrations);
   return {
     '005_character_references_and_images': appliedSet.has('005_character_references_and_images'),
-    '005_youtube_oauth': appliedSet.has('005_youtube_oauth'),
     '006_youtube_oauth': appliedSet.has('006_youtube_oauth'),
   };
 }

@@ -551,9 +551,9 @@ async function run() {
       delete process.env.YOUTUBE_REFRESH_TOKEN;
     });
 
-    await test('Migration 005 SQL is strictly additive and stores no access tokens', () => {
+    await test('Migration 006 SQL is strictly additive and stores no access tokens', () => {
       const sql = fs.readFileSync(
-        path.resolve(process.cwd(), 'server/db/migrations/005_youtube_oauth.sql'),
+        path.resolve(process.cwd(), 'server/db/migrations/006_youtube_oauth.sql'),
         'utf-8',
       );
       const statementsOnly = sql.replace(/--.*$/gm, '');

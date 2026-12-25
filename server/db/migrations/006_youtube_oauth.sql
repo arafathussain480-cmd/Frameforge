@@ -1,4 +1,4 @@
--- Migration 005: YouTube OAuth 2.0 encrypted refresh-token connections
+-- Migration 006: YouTube OAuth 2.0 encrypted refresh-token connections
 -- Strictly additive migration: creates youtube_connections table only; preserves all existing data.
 -- Access tokens are never stored permanently in the database.
 

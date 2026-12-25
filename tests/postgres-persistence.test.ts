@@ -512,7 +512,9 @@ async function runTests() {
 
     const { getPersistenceBackend } = await import(path.join(origCwd, 'server/db/index.ts'));
     const { checkDbHealth, sanitizeDbError } = await import(path.join(origCwd, 'server/db/client.ts'));
-    const { runMigrations } = await import(path.join(origCwd, 'server/db/migrate.ts'));
+    const { runMigrations, buildMigrationRunReport, buildMigrationRunStepSummary } = await import(
+      path.join(origCwd, 'server/db/migrate.ts')
+    );
     const { buildMigrationStatusReport, buildGitHubStepSummary, getTargetMigrationPresence } = await import(
       path.join(origCwd, 'scripts/check-db.ts')
     );
@@ -570,24 +572,64 @@ async function runTests() {
       assert.ok(!stdout.includes('postgres://'));
     });
 
-    await check('runMigrations runs additive SQL migrations transactionally and is idempotent', async () => {
-      const { pool, state } = createFakePgPool();
-      const first = await runMigrations(pool);
+    await check('runMigrations runs additive SQL migrations in exact dependency order, skips applied ones, and rolls back on failure', async () => {
       const expectedMigrations = [
         '001_initial',
         '002_production_foundation',
         '003_facebook_publishing',
         '004_automated_production_pipeline',
         '005_character_references_and_images',
-        '005_youtube_oauth',
+        '006_youtube_oauth',
       ];
+
+      // Confirm 005_youtube_oauth.sql no longer exists on disk and 006_youtube_oauth.sql is present.
+      const diskFiles = fs
+        .readdirSync(path.join(origCwd, 'server/db/migrations'))
+        .filter((f) => f.endsWith('.sql'))
+        .sort();
+      assert.deepEqual(
+        diskFiles,
+        expectedMigrations.map((v) => `${v}.sql`),
+      );
+
+      // Fresh run applies all 6 in exact dependency order.
+      const { pool, state } = createFakePgPool();
+      const first = await runMigrations(pool);
       assert.deepEqual(first.applied, expectedMigrations);
       assert.ok(state.txEvents.includes('BEGIN'));
       assert.ok(state.txEvents.includes('COMMIT'));
 
+      // Re-run is idempotent.
       const second = await runMigrations(pool);
       assert.deepEqual(second.applied, []);
       assert.deepEqual(second.skipped, expectedMigrations);
+
+      // Simulate live Neon state: 001_initial already applied, 002..006 pending.
+      const liveSim = createFakePgPool();
+      liveSim.state.appliedMigrations.add('001_initial');
+      const incremental = await runMigrations(liveSim.pool);
+      assert.deepEqual(incremental.skipped, ['001_initial']);
+      assert.deepEqual(incremental.applied, expectedMigrations.slice(1));
+
+      const runReport = buildMigrationRunReport(incremental);
+      assert.ok(runReport.includes('Applied in this run (5):'));
+      assert.ok(runReport.includes('  - 005_character_references_and_images'));
+      assert.ok(runReport.includes('  - 006_youtube_oauth'));
+      assert.ok(runReport.includes('Already applied / skipped (1):'));
+      assert.ok(runReport.includes('  - 001_initial'));
+      const runMd = buildMigrationRunStepSummary(incremental);
+      assert.ok(runMd.includes('`006_youtube_oauth`'));
+
+      // Failure during a migration rolls back transaction and halts subsequent migrations.
+      const failSim = createFakePgPool();
+      failSim.state.appliedMigrations.add('001_initial');
+      failSim.state.failOnSql = /CREATE TABLE IF NOT EXISTS facebook_connections/i;
+      await assert.rejects(() => runMigrations(failSim.pool));
+      failSim.state.failOnSql = null;
+      assert.ok(failSim.state.txEvents.includes('ROLLBACK'));
+      assert.ok(failSim.state.appliedMigrations.has('002_production_foundation'));
+      assert.ok(!failSim.state.appliedMigrations.has('003_facebook_publishing'));
+      assert.ok(!failSim.state.appliedMigrations.has('006_youtube_oauth'));
 
       const health = await checkDbHealth(pool);
       assert.equal(health.ok, true);
@@ -604,7 +646,7 @@ async function runTests() {
       const { pool, state } = createFakePgPool();
       state.appliedMigrations.add('001_initial');
       state.appliedMigrations.add('005_character_references_and_images');
-      state.appliedMigrations.add('005_youtube_oauth');
+      state.appliedMigrations.add('006_youtube_oauth');
       state.queries.length = 0;
 
       const healthWithTable = await checkDbHealth(pool);
@@ -613,7 +655,7 @@ async function runTests() {
       assert.deepEqual(healthWithTable.appliedMigrations, [
         '001_initial',
         '005_character_references_and_images',
-        '005_youtube_oauth',
+        '006_youtube_oauth',
       ]);
       // Confirm checkDbHealth executes strictly read-only SELECT queries only.
       assert.ok(
@@ -623,24 +665,21 @@ async function runTests() {
       const targets = getTargetMigrationPresence(healthWithTable.appliedMigrations);
       assert.deepEqual(targets, {
         '005_character_references_and_images': true,
-        '005_youtube_oauth': true,
-        '006_youtube_oauth': false,
+        '006_youtube_oauth': true,
       });
 
       const report = buildMigrationStatusReport(healthWithTable);
       assert.ok(report.includes('schema_migrations table: EXISTS'));
       assert.ok(report.includes('  - 001_initial'));
       assert.ok(report.includes('  - 005_character_references_and_images'));
-      assert.ok(report.includes('  - 005_youtube_oauth'));
+      assert.ok(report.includes('  - 006_youtube_oauth'));
       assert.ok(report.includes('005_character_references_and_images: YES (applied)'));
-      assert.ok(report.includes('005_youtube_oauth: YES (applied)'));
-      assert.ok(report.includes('006_youtube_oauth: NO (not recorded in schema_migrations)'));
+      assert.ok(report.includes('006_youtube_oauth: YES (applied)'));
       assert.ok(!report.includes('postgres://'));
 
       const mdSummary = buildGitHubStepSummary(healthWithTable, 'postgres');
       assert.ok(mdSummary.includes('`005_character_references_and_images` | YES'));
-      assert.ok(mdSummary.includes('`005_youtube_oauth` | YES'));
-      assert.ok(mdSummary.includes('`006_youtube_oauth` | NO'));
+      assert.ok(mdSummary.includes('`006_youtube_oauth` | YES'));
 
       // Verify COUNT(*) failure on another table does not erase schema_migrations results.
       state.failOnSql = /SELECT COUNT\(\*\)::text AS cnt FROM audit_logs/i;
@@ -650,7 +689,7 @@ async function runTests() {
       assert.deepEqual(healthCountFail.appliedMigrations, [
         '001_initial',
         '005_character_references_and_images',
-        '005_youtube_oauth',
+        '006_youtube_oauth',
       ]);
       assert.equal(healthCountFail.tableCounts, null);
 
@@ -669,7 +708,6 @@ async function runTests() {
       const missingReport = buildMigrationStatusReport(healthMissingTable);
       assert.ok(missingReport.includes('schema_migrations table: DOES NOT EXIST'));
       assert.ok(missingReport.includes('005_character_references_and_images: NO'));
-      assert.ok(missingReport.includes('005_youtube_oauth: NO'));
       assert.ok(missingReport.includes('006_youtube_oauth: NO'));
     });
 

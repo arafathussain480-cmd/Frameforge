@@ -490,7 +490,7 @@ export async function saveYouTubeConnection(conn: StoredYouTubeConnection): Prom
         ],
       );
     } catch {
-      // Allow ephemeral operation if migration 005 has not been applied yet.
+      // Allow ephemeral operation if migration 006 has not been applied yet.
     }
   }
 }
@@ -623,7 +623,7 @@ export async function disconnectYouTubeConnection(ownerUserId?: string): Promise
         await pool.query('DELETE FROM youtube_connections');
       }
     } catch {
-      // Ignore if migration 005 has not been applied yet.
+      // Ignore if migration 006 has not been applied yet.
     }
   }
 
