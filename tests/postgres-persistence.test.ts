@@ -28,6 +28,7 @@ interface FakePoolState {
   auditLogs: Array<Record<string, unknown>>;
   settings: Record<string, unknown>;
   failOnSql?: RegExp | null;
+  existingTables?: Set<string> | null;
 }
 
 function makeFakeResult(rows: Array<Record<string, unknown>> = [], rowCount?: number): QueryResult {
@@ -68,6 +69,7 @@ function createFakePgPool() {
       last_test_report_json: null,
     },
     failOnSql: null,
+    existingTables: null,
   };
 
   const handleQuery = async (sqlRaw: string, params: unknown[] = []): Promise<QueryResult> => {
@@ -119,7 +121,10 @@ function createFakePgPool() {
     // Schema table existence check in checkDbHealth
     if (/FROM information_schema\.tables/i.test(sql)) {
       const requested = (params[0] as string[]) ?? [];
-      return makeFakeResult(requested.map((table_name) => ({ table_name })));
+      const filtered = state.existingTables
+        ? requested.filter((table_name) => state.existingTables!.has(table_name))
+        : requested;
+      return makeFakeResult(filtered.map((table_name) => ({ table_name })));
     }
 
     // Per-table COUNT(*) queries in checkDbHealth
@@ -508,6 +513,9 @@ async function runTests() {
     const { getPersistenceBackend } = await import(path.join(origCwd, 'server/db/index.ts'));
     const { checkDbHealth, sanitizeDbError } = await import(path.join(origCwd, 'server/db/client.ts'));
     const { runMigrations } = await import(path.join(origCwd, 'server/db/migrate.ts'));
+    const { buildMigrationStatusReport, buildGitHubStepSummary, getTargetMigrationPresence } = await import(
+      path.join(origCwd, 'scripts/check-db.ts')
+    );
     const { PostgresRepository } = await import(path.join(origCwd, 'server/db/postgresRepository.ts'));
     const { importStateJsonToPostgres } = await import(path.join(origCwd, 'scripts/import-state-to-postgres.ts'));
     const { createApp } = await import(path.join(origCwd, 'server.ts'));
@@ -565,32 +573,104 @@ async function runTests() {
     await check('runMigrations runs additive SQL migrations transactionally and is idempotent', async () => {
       const { pool, state } = createFakePgPool();
       const first = await runMigrations(pool);
-      assert.deepEqual(first.applied, [
+      const expectedMigrations = [
         '001_initial',
         '002_production_foundation',
         '003_facebook_publishing',
         '004_automated_production_pipeline',
-      ]);
+        '005_character_references_and_images',
+        '005_youtube_oauth',
+      ];
+      assert.deepEqual(first.applied, expectedMigrations);
       assert.ok(state.txEvents.includes('BEGIN'));
       assert.ok(state.txEvents.includes('COMMIT'));
 
       const second = await runMigrations(pool);
       assert.deepEqual(second.applied, []);
-      assert.deepEqual(second.skipped, [
-        '001_initial',
-        '002_production_foundation',
-        '003_facebook_publishing',
-        '004_automated_production_pipeline',
-      ]);
+      assert.deepEqual(second.skipped, expectedMigrations);
 
       const health = await checkDbHealth(pool);
       assert.equal(health.ok, true);
+      assert.equal(health.schemaMigrationsTableExists, true);
       assert.equal(health.schemaComplete, true);
       assert.equal(health.migration001Recorded, true);
       assert.deepEqual(health.missingTables, []);
       assert.equal(health.existingTables.length, 11);
       assert.equal(health.tableCounts?.platform_settings, 1);
-      assert.equal(health.tableCounts?.schema_migrations, 4);
+      assert.equal(health.tableCounts?.schema_migrations, expectedMigrations.length);
+    });
+
+    await check('db:check migration report is strictly read-only, lists all applied versions, and handles missing schema_migrations', async () => {
+      const { pool, state } = createFakePgPool();
+      state.appliedMigrations.add('001_initial');
+      state.appliedMigrations.add('005_character_references_and_images');
+      state.appliedMigrations.add('005_youtube_oauth');
+      state.queries.length = 0;
+
+      const healthWithTable = await checkDbHealth(pool);
+      assert.equal(healthWithTable.ok, true);
+      assert.equal(healthWithTable.schemaMigrationsTableExists, true);
+      assert.deepEqual(healthWithTable.appliedMigrations, [
+        '001_initial',
+        '005_character_references_and_images',
+        '005_youtube_oauth',
+      ]);
+      // Confirm checkDbHealth executes strictly read-only SELECT queries only.
+      assert.ok(
+        state.queries.every((q) => !/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)\b/i.test(q.sql)),
+      );
+
+      const targets = getTargetMigrationPresence(healthWithTable.appliedMigrations);
+      assert.deepEqual(targets, {
+        '005_character_references_and_images': true,
+        '005_youtube_oauth': true,
+        '006_youtube_oauth': false,
+      });
+
+      const report = buildMigrationStatusReport(healthWithTable);
+      assert.ok(report.includes('schema_migrations table: EXISTS'));
+      assert.ok(report.includes('  - 001_initial'));
+      assert.ok(report.includes('  - 005_character_references_and_images'));
+      assert.ok(report.includes('  - 005_youtube_oauth'));
+      assert.ok(report.includes('005_character_references_and_images: YES (applied)'));
+      assert.ok(report.includes('005_youtube_oauth: YES (applied)'));
+      assert.ok(report.includes('006_youtube_oauth: NO (not recorded in schema_migrations)'));
+      assert.ok(!report.includes('postgres://'));
+
+      const mdSummary = buildGitHubStepSummary(healthWithTable, 'postgres');
+      assert.ok(mdSummary.includes('`005_character_references_and_images` | YES'));
+      assert.ok(mdSummary.includes('`005_youtube_oauth` | YES'));
+      assert.ok(mdSummary.includes('`006_youtube_oauth` | NO'));
+
+      // Verify COUNT(*) failure on another table does not erase schema_migrations results.
+      state.failOnSql = /SELECT COUNT\(\*\)::text AS cnt FROM audit_logs/i;
+      const healthCountFail = await checkDbHealth(pool);
+      state.failOnSql = null;
+      assert.equal(healthCountFail.schemaMigrationsTableExists, true);
+      assert.deepEqual(healthCountFail.appliedMigrations, [
+        '001_initial',
+        '005_character_references_and_images',
+        '005_youtube_oauth',
+      ]);
+      assert.equal(healthCountFail.tableCounts, null);
+
+      // Verify clear reporting when schema_migrations table does not exist.
+      const missingPoolBundle = createFakePgPool();
+      missingPoolBundle.state.existingTables = new Set(['users']);
+      const healthMissingTable = await checkDbHealth(missingPoolBundle.pool);
+      assert.equal(healthMissingTable.ok, true);
+      assert.equal(healthMissingTable.schemaMigrationsTableExists, false);
+      assert.deepEqual(healthMissingTable.appliedMigrations, []);
+      assert.ok(
+        missingPoolBundle.state.queries.every(
+          (q) => !/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)\b/i.test(q.sql),
+        ),
+      );
+      const missingReport = buildMigrationStatusReport(healthMissingTable);
+      assert.ok(missingReport.includes('schema_migrations table: DOES NOT EXIST'));
+      assert.ok(missingReport.includes('005_character_references_and_images: NO'));
+      assert.ok(missingReport.includes('005_youtube_oauth: NO'));
+      assert.ok(missingReport.includes('006_youtube_oauth: NO'));
     });
 
     await check('PostgresRepository handles env_admin NULL FKs, parameterized SQL, idempotency, retries, and audit logs', async () => {
@@ -970,7 +1050,7 @@ async function runTests() {
       }
     });
 
-    console.log(`\npostgres-persistence.test.ts: ${passed}/8 checks passed (simulated fake pg.Pool; live Neon NOT TESTED in this container).`);
+    console.log(`\npostgres-persistence.test.ts: ${passed}/9 checks passed (simulated fake pg.Pool; live Neon NOT TESTED in this container).`);
   } finally {
     process.chdir(origCwd);
     for (const k of Object.keys(process.env)) {

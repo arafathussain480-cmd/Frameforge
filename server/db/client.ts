@@ -158,10 +158,11 @@ const COUNT_QUERIES: Record<(typeof EXPECTED_SCHEMA_TABLES)[number], string> = {
   audit_logs: 'SELECT COUNT(*)::text AS cnt FROM audit_logs',
 };
 
-export async function checkDbHealth(poolOverride?: Pool): Promise<{
+export interface DbHealthResult {
   ok: boolean;
   ssl: boolean;
   latencyMs: number;
+  schemaMigrationsTableExists: boolean;
   schemaVersion: string | null;
   appliedMigrations: string[];
   migration001Recorded: boolean;
@@ -171,7 +172,9 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
   schemaComplete: boolean;
   tableCounts: Record<string, number> | null;
   error: string | null;
-}> {
+}
+
+export async function checkDbHealth(poolOverride?: Pool): Promise<DbHealthResult> {
   const start = Date.now();
   let useSsl = false;
   try {
@@ -185,6 +188,7 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
     await pool.query('SELECT 1 AS ok');
     const latencyMs = Date.now() - start;
 
+    let schemaMigrationsTableExists = false;
     let schemaVersion: string | null = null;
     let appliedMigrations: string[] = [];
     let migration001Recorded = false;
@@ -192,6 +196,7 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
     let missingTables: string[] = [...EXPECTED_SCHEMA_TABLES];
     let tableCounts: Record<string, number> | null = null;
 
+    let foundSet = new Set<string>();
     try {
       const tableRes = await pool.query<{ table_name: string }>(
         `SELECT table_name
@@ -201,11 +206,19 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
            AND table_name = ANY($1::text[])`,
         [[...EXPECTED_SCHEMA_TABLES]],
       );
-      const foundSet = new Set(tableRes.rows.map((r) => String(r.table_name)));
+      foundSet = new Set(tableRes.rows.map((r) => String(r.table_name)));
       existingTables = EXPECTED_SCHEMA_TABLES.filter((t) => foundSet.has(t));
       missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !foundSet.has(t));
+      schemaMigrationsTableExists = foundSet.has('schema_migrations');
+    } catch {
+      // Schema inspection failed — connectivity itself succeeded.
+      schemaMigrationsTableExists = false;
+      existingTables = [];
+      missingTables = [...EXPECTED_SCHEMA_TABLES];
+    }
 
-      if (foundSet.has('schema_migrations')) {
+    if (schemaMigrationsTableExists) {
+      try {
         const migRes = await pool.query<{ version: string }>(
           'SELECT version FROM schema_migrations ORDER BY version ASC',
         );
@@ -214,9 +227,15 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
         migration001Recorded = appliedMigrations.some(
           (v) => v === '001_initial' || v === '001' || v.startsWith('001_'),
         );
+      } catch {
+        schemaVersion = null;
+        appliedMigrations = [];
+        migration001Recorded = false;
       }
+    }
 
-      if (existingTables.length > 0) {
+    if (existingTables.length > 0) {
+      try {
         const countsMap: Record<string, number> = {};
         for (const table of EXPECTED_SCHEMA_TABLES) {
           if (!foundSet.has(table)) continue;
@@ -224,15 +243,9 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
           countsMap[table] = Number(cntRes.rows[0]?.cnt ?? 0);
         }
         tableCounts = countsMap;
+      } catch {
+        tableCounts = null;
       }
-    } catch {
-      // Schema inspection failed or not migrated yet — connectivity itself succeeded.
-      schemaVersion = null;
-      appliedMigrations = [];
-      migration001Recorded = false;
-      existingTables = [];
-      missingTables = [...EXPECTED_SCHEMA_TABLES];
-      tableCounts = null;
     }
 
     const schemaComplete = missingTables.length === 0 && migration001Recorded;
@@ -241,6 +254,7 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
       ok: true,
       ssl: useSsl,
       latencyMs,
+      schemaMigrationsTableExists,
       schemaVersion,
       appliedMigrations,
       migration001Recorded,
@@ -256,6 +270,7 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<{
       ok: false,
       ssl: useSsl,
       latencyMs: Date.now() - start,
+      schemaMigrationsTableExists: false,
       schemaVersion: null,
       appliedMigrations: [],
       migration001Recorded: false,
