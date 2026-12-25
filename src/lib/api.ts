@@ -30,6 +30,7 @@ import type {
   WorkerAvailabilityResult,
   WorkerConfigurationSummary,
   WorkerDiagnosticsReport,
+  YouTubeConnectionStatus,
 } from '../types';
 
 export interface PipelineCapabilities {
@@ -50,6 +51,7 @@ export interface PipelineCapabilities {
     autoPublishAllowed: boolean;
   };
   facebook: FacebookConnectionStatus;
+  youtube?: YouTubeConnectionStatus;
   cinematicProviders: CinematicCapabilityReport[];
   fluxImage?: {
     config: FluxProviderConfigStatus;
@@ -333,6 +335,14 @@ export const api = {
     }),
   disconnectFacebook: () =>
     requestJson<FacebookConnectionStatus>('/api/publishing/facebook/disconnect', {
+      method: 'POST',
+    }),
+  getYouTubeStatus: () =>
+    requestJson<YouTubeConnectionStatus>('/api/publishing/youtube/status'),
+  getYouTubeAuthUrl: () =>
+    requestJson<{ url: string; redirectUri: string }>('/auth/youtube?format=json'),
+  disconnectYouTube: () =>
+    requestJson<YouTubeConnectionStatus>('/api/publishing/youtube/disconnect', {
       method: 'POST',
     }),
   getPublishJobs: () =>

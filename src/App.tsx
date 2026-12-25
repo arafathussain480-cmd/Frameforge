@@ -216,7 +216,12 @@ export default function App() {
       )}
 
       {section === 'storage' && (
-        <StoragePage status={status} storage={storage} artifacts={artifacts} />
+        <StoragePage
+          status={status}
+          storage={storage}
+          artifacts={artifacts}
+          currentUser={currentUser}
+        />
       )}
 
       {section === 'settings' && (

@@ -337,6 +337,7 @@ async function runSingleDestination(params: {
 
   if (params.platform === 'youtube') {
     const ytRes = await publishToYouTube({
+      ownerUserId: params.ownerUserId,
       videoUrl: params.videoUrl,
       localVideoPath: params.localVideoPath,
       title: params.title,

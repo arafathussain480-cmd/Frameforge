@@ -384,6 +384,39 @@ export interface FacebookConnectionStatus {
   note: string;
 }
 
+export interface YouTubeApiQuotaSummary {
+  dayUtc: string;
+  dailyLimitUnits: number;
+  dailyUsedUnits: number;
+  dailyRemainingUnits: number;
+  operationsToday: {
+    videosInsert: number;
+    thumbnailsSet: number;
+    playlistItemsInsert: number;
+    channelsList: number;
+  };
+  note: string;
+}
+
+export interface YouTubeConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  oauthConnected: boolean;
+  envRefreshTokenConfigured: boolean;
+  channelId: string | null;
+  channelTitle: string | null;
+  scopes: string[];
+  requiredScopes: string[];
+  redirectUri: string;
+  callbackPath: string;
+  missingEnvVars: string[];
+  encryptionConfigured: boolean;
+  connectedAt: string | null;
+  updatedAt: string | null;
+  apiQuota: YouTubeApiQuotaSummary;
+  note: string;
+}
+
 export interface PublishDestinationResult {
   platform: PublishPlatform;
   status:

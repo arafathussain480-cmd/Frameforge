@@ -5,7 +5,7 @@ import { planCartoonEpisodeWithAi } from '../engines/cartoon2d/storyPlanner.ts';
 import { compileSceneToSynfigXml } from '../engines/cartoon2d/rigCompiler.ts';
 import { generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
 import { synthesizeDialogueLine } from '../engines/cartoon2d/audioEngine.ts';
-import type { CharacterDesign, DialogueLine, EpisodeManifest } from '../engines/cartoon2d/types.ts';
+import type { CharacterDesign, DialogueLine, EpisodeManifest, VoiceId } from '../engines/cartoon2d/types.ts';
 import { planCinematicProject } from '../engines/cinematic/orchestrator.ts';
 import { getCinematicProvider } from '../engines/cinematic/providers.ts';
 import type { CinematicProjectManifest, CinematicProviderId } from '../engines/cinematic/types.ts';
@@ -23,6 +23,7 @@ import {
   DEFAULT_NARRATOR_VOICE,
   buildVoiceDirectionForLanguage,
   formatSubtitlesSrt,
+  normalizeGeminiVoice,
   normalizeVoiceLanguage,
   type SupportedVoiceLanguage,
 } from '../engines/voiceLanguage.ts';
@@ -2189,12 +2190,17 @@ export class PipelineEngine {
 
           const ttsLang = normalizeVoiceLanguage(run.ttsLanguage ?? manifest.language, '2d_cartoon');
           const castVoicesInUse = manifest.characters.map((c) => c.voiceId);
+          const voiceRegistry = new Map<string, VoiceId>();
+          for (const c of manifest.characters) {
+            voiceRegistry.set(c.id.trim().toLowerCase(), normalizeGeminiVoice(c.voiceId, 'Kore'));
+          }
           let done = 0;
           for (const item of allLines) {
             const isNarrator = item.line.speakerId === 'narrator' || !item.char;
             const direction = buildVoiceDirectionForLanguage({
               text: item.line.text,
               language: ttsLang,
+              speakerId: item.line.speakerId,
               speakerVoiceId: item.char?.voiceId ?? null,
               characterVoiceStyle: item.char?.voiceStyle ?? null,
               emotionHint: item.line.emotion,
@@ -2203,6 +2209,7 @@ export class PipelineEngine {
               enableVocalBursts: false,
               narratorVoiceId: DEFAULT_NARRATOR_VOICE,
               castVoicesInUse,
+              voiceRegistry,
             });
             const ttsRes = await this.deps.synthesizeTts(
               { ...item.line, text: direction.directedText },
@@ -2262,6 +2269,10 @@ export class PipelineEngine {
             return;
           }
           const castVoicesInUse = cinematicChars.map((c) => c.voiceId);
+          const voiceRegistry = new Map<string, VoiceId>();
+          for (const c of cinematicChars) {
+            voiceRegistry.set(c.id.trim().toLowerCase(), normalizeGeminiVoice(c.voiceId, 'Kore'));
+          }
           const ttsLang = normalizeVoiceLanguage(
             run.ttsLanguage ?? run.assets.manifestCinematic.language,
             'realistic_cinematic',
@@ -2277,12 +2288,14 @@ export class PipelineEngine {
             const direction = buildVoiceDirectionForLanguage({
               text: shot.dialogueText,
               language: ttsLang,
+              speakerId: speaker?.id ?? shot.speakerId ?? 'narrator',
               speakerVoiceId: speaker?.voiceId ?? null,
               isNarrator,
               expressiveModel: false,
               enableVocalBursts: false,
               narratorVoiceId: DEFAULT_NARRATOR_VOICE,
               castVoicesInUse,
+              voiceRegistry,
             });
             const synthChar: CharacterDesign = {
               id: speaker?.id ?? shot.speakerId ?? 'narrator',

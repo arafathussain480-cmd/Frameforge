@@ -1,7 +1,14 @@
 import fs from 'node:fs';
-import { getPublishingConfiguration } from './adapters.ts';
+import {
+  getActiveYouTubeConnection,
+  getCachedYouTubeAccessToken,
+  recordYouTubeApiQuotaUsage,
+  redactYouTubeSecrets,
+  refreshYouTubeAccessTokenForConnection,
+} from './youtubeOAuth.ts';
 
 export interface YouTubePublishInput {
+  ownerUserId?: string | null;
   videoUrl: string;
   localVideoPath?: string | null;
   title: string;
@@ -26,13 +33,7 @@ export interface YouTubePublishResult {
 }
 
 function redactSecrets(message: string, secrets: string[]): string {
-  let out = message;
-  for (const s of secrets) {
-    if (s && s.length >= 6) {
-      out = out.split(s).join('[REDACTED]');
-    }
-  }
-  return out.replace(/\bya29\.[0-9A-Za-z._-]+\b/g, '[REDACTED]');
+  return redactYouTubeSecrets(message, secrets);
 }
 
 function readYouTubeEnv() {
@@ -41,40 +42,6 @@ function readYouTubeEnv() {
     clientSecret: (process.env.YOUTUBE_CLIENT_SECRET ?? '').trim(),
     refreshToken: (process.env.YOUTUBE_REFRESH_TOKEN ?? '').trim(),
   };
-}
-
-async function fetchOAuthAccessToken(
-  env: { clientId: string; clientSecret: string; refreshToken: string },
-  fetchImpl: typeof fetch,
-): Promise<{ ok: true; accessToken: string } | { ok: false; error: string; permanent: boolean }> {
-  const res = await fetchImpl('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: env.clientId,
-      client_secret: env.clientSecret,
-      refresh_token: env.refreshToken,
-      grant_type: 'refresh_token',
-    }).toString(),
-    signal: AbortSignal.timeout(20_000),
-  });
-
-  const payload = (await res.json().catch(() => ({}))) as {
-    access_token?: string;
-    error?: string;
-    error_description?: string;
-  };
-  if (!res.ok || !payload.access_token) {
-    const raw = payload.error_description || payload.error || `HTTP ${res.status}`;
-    const safe = redactSecrets(raw, [env.clientId, env.clientSecret, env.refreshToken]);
-    const permanent = res.status === 400 || res.status === 401 || res.status === 403;
-    return {
-      ok: false,
-      error: `YouTube OAuth token refresh failed: ${safe}`,
-      permanent,
-    };
-  }
-  return { ok: true, accessToken: payload.access_token };
 }
 
 async function resolveVideoBytes(
@@ -104,38 +71,50 @@ async function resolveVideoBytes(
 
 /**
  * Publishes a verified MP4 video using the official YouTube Data API v3 resumable upload flow.
- * Requires YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REFRESH_TOKEN on the server.
+ * Uses encrypted server-side YouTube OAuth connection first, with YOUTUBE_REFRESH_TOKEN env fallback.
  */
 export async function publishToYouTube(input: YouTubePublishInput): Promise<YouTubePublishResult> {
-  const cfg = getPublishingConfiguration().find((c) => c.platform === 'youtube');
-  if (!cfg?.configured) {
+  const env = readYouTubeEnv();
+  const storedConn = await getActiveYouTubeConnection(input.ownerUserId);
+  const missing: string[] = [];
+  if (!env.clientId) missing.push('YOUTUBE_CLIENT_ID');
+  if (!env.clientSecret) missing.push('YOUTUBE_CLIENT_SECRET');
+  if (!storedConn && !env.refreshToken) missing.push('YOUTUBE_REFRESH_TOKEN (or connect YouTube OAuth)');
+
+  if (missing.length > 0) {
     return {
       ok: false,
       status: 'failed',
       postId: null,
       postUrl: null,
       attempts: 0,
-      error: `YouTube API credentials not configured: ${(cfg?.missingEnvVars ?? []).join(', ')}.`,
+      error: `YouTube API credentials not configured: ${missing.join(', ')}.`,
       permanentError: true,
     };
   }
 
-  const env = readYouTubeEnv();
   const fetchImpl = input.fetchImpl ?? fetch;
   const secrets = [env.clientId, env.clientSecret, env.refreshToken];
 
   try {
-    const tokenRes = await fetchOAuthAccessToken(env, fetchImpl);
-    if (!tokenRes.ok) {
-      return {
-        ok: false,
-        status: 'failed',
-        postId: null,
-        postUrl: null,
-        attempts: 1,
-        error: tokenRes.error,
-        permanentError: tokenRes.permanent,
-      };
+    let accessToken = storedConn ? getCachedYouTubeAccessToken(storedConn.ownerUserId) : null;
+    if (!accessToken) {
+      const tokenRes = await refreshYouTubeAccessTokenForConnection({
+        ownerUserId: input.ownerUserId,
+        fetchImpl,
+      });
+      if (!tokenRes.ok) {
+        return {
+          ok: false,
+          status: 'failed',
+          postId: null,
+          postUrl: null,
+          attempts: 1,
+          error: tokenRes.error,
+          permanentError: tokenRes.permanent,
+        };
+      }
+      accessToken = tokenRes.accessToken;
     }
 
     const mediaRes = await resolveVideoBytes(input, fetchImpl);
@@ -172,7 +151,7 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
       {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${tokenRes.accessToken}`,
+          Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json; charset=UTF-8',
           'X-Upload-Content-Length': String(mediaRes.bytes.byteLength),
           'X-Upload-Content-Type': 'video/mp4',
@@ -186,7 +165,7 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
       const errBody = await initRes.json().catch(() => ({})) as { error?: { message?: string } };
       const msg = redactSecrets(
         errBody.error?.message ?? `YouTube resumable upload initialization failed (HTTP ${initRes.status}).`,
-        [...secrets, tokenRes.accessToken],
+        [...secrets, accessToken],
       );
       return {
         ok: false,
@@ -215,7 +194,7 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
     const uploadRes = await fetchImpl(uploadUrl, {
       method: 'PUT',
       headers: {
-        Authorization: `Bearer ${tokenRes.accessToken}`,
+        Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'video/mp4',
         'Content-Length': String(mediaRes.bytes.byteLength),
       },
@@ -230,7 +209,7 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
     if (!uploadRes.ok || !uploadJson.id) {
       const msg = redactSecrets(
         uploadJson.error?.message ?? `YouTube video upload failed (HTTP ${uploadRes.status}).`,
-        [...secrets, tokenRes.accessToken],
+        [...secrets, accessToken],
       );
       return {
         ok: false,
@@ -244,6 +223,7 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
     }
 
     const videoId = uploadJson.id;
+    recordYouTubeApiQuotaUsage('videos.insert');
 
     // Best-effort optional thumbnail upload if provided.
     if (input.thumbnailUrl) {
@@ -252,18 +232,21 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
         if (thumbRes.ok) {
           const thumbBytes = new Uint8Array(await thumbRes.arrayBuffer());
           const contentType = thumbRes.headers.get('content-type') || 'image/jpeg';
-          await fetchImpl(
+          const thumbSetRes = await fetchImpl(
             `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}`,
             {
               method: 'POST',
               headers: {
-                Authorization: `Bearer ${tokenRes.accessToken}`,
+                Authorization: `Bearer ${accessToken}`,
                 'Content-Type': contentType,
               },
               body: thumbBytes,
               signal: AbortSignal.timeout(30_000),
             },
           );
+          if (thumbSetRes.ok) {
+            recordYouTubeApiQuotaUsage('thumbnails.set');
+          }
         }
       } catch {
         // Non-fatal: primary video upload already succeeded.
@@ -273,10 +256,10 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
     // Best-effort optional playlist insertion if provided.
     if (input.playlistId) {
       try {
-        await fetchImpl('https://www.googleapis.com/youtube/v3/playlistItems?part=snippet', {
+        const plRes = await fetchImpl('https://www.googleapis.com/youtube/v3/playlistItems?part=snippet', {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${tokenRes.accessToken}`,
+            Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -287,6 +270,9 @@ export async function publishToYouTube(input: YouTubePublishInput): Promise<YouT
           }),
           signal: AbortSignal.timeout(20_000),
         });
+        if (plRes.ok) {
+          recordYouTubeApiQuotaUsage('playlistItems.insert');
+        }
       } catch {
         // Non-fatal: primary video upload already succeeded.
       }

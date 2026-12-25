@@ -80,11 +80,12 @@ import { listMovementProfiles } from './server/engines/cinematic/movementEngine.
 import {
   BANGLA_DEFAULT_LANGUAGE,
   NARRATOR_DEFAULT_VOICE,
-  listBanglaDeliveryProfiles,
 } from './server/engines/cinematic/banglaTts.ts';
 import {
+  BANGLA_VOICE_PROFILES,
   DEFAULT_VOICE_LANGUAGE_BY_MODE,
   ENGLISH_DELIVERY_PROFILES,
+  SUPPORTED_GEMINI_VOICES,
   listSupportedVoiceLanguages,
   normalizeVoiceLanguage,
 } from './server/engines/voiceLanguage.ts';
@@ -110,6 +111,23 @@ import {
   saveFacebookConnection,
   selectFacebookPage,
 } from './server/publishing/metaOAuth.ts';
+import {
+  YOUTUBE_OAUTH_STATE_COOKIE,
+  buildYouTubeAuthUrl,
+  buildYouTubeStateCookieHeader,
+  clearYouTubeStateCookieHeader,
+  consumeYouTubeOAuthState,
+  createYouTubeOAuthState,
+  disconnectYouTubeConnection,
+  exchangeCodeForYouTubeConnection,
+  getActiveYouTubeConnection,
+  getSanitizedYouTubeStatus,
+  getYouTubeRedirectUri,
+  isYouTubeOAuthConfigured,
+  redactYouTubeSecrets,
+  renderYouTubeOAuthCallbackHtml,
+  saveYouTubeConnection,
+} from './server/publishing/youtubeOAuth.ts';
 import {
   executePublishJob,
   getPublishJobById,
@@ -468,6 +486,7 @@ export interface CreateAppOptions {
   characterStoreOverride?: CharacterReferenceStore;
   thumbnailServiceOverride?: ThumbnailStudioService;
   repoOverride?: StateRepository;
+  youtubeFetchOverride?: typeof fetch;
   loginMaxAttempts?: number;
   loginWindowMs?: number;
 }
@@ -2309,6 +2328,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const storageProviders = listStorageProviders();
     const cloudinaryConfigured = storageProviders.some((s) => s.provider === 'cloudinary' && s.configured);
     const facebookOAuthConfigured = isMetaOAuthConfigured();
+    const youtubeOAuthConfigured = isYouTubeOAuthConfigured();
     res.json({
       checkedAt: new Date().toISOString(),
       persistenceBackend: repo.backend,
@@ -2322,6 +2342,7 @@ export function createApp(options: CreateAppOptions = {}) {
         durableStorageConfigured: cloudinaryConfigured,
         cloudinaryConfigured,
         facebookOAuthConfigured,
+        youtubeOAuthConfigured,
         allowedOriginsConfigured: Boolean((process.env.ALLOWED_ORIGINS ?? '').trim()),
         csrfProtectionEnforced: true,
         rbacEnforced: true,
@@ -2343,6 +2364,9 @@ export function createApp(options: CreateAppOptions = {}) {
           : []),
         ...(!facebookOAuthConfigured
           ? ['Meta OAuth for Facebook Page publishing is not configured yet (META_APP_ID, META_APP_SECRET).']
+          : []),
+        ...(!youtubeOAuthConfigured
+          ? ['YouTube OAuth 2.0 is not configured yet (YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET).']
           : []),
       ],
     });
@@ -2449,13 +2473,16 @@ export function createApp(options: CreateAppOptions = {}) {
       defaultLanguage: BANGLA_DEFAULT_LANGUAGE,
       defaultLanguageByMode: DEFAULT_VOICE_LANGUAGE_BY_MODE,
       supportedLanguages: listSupportedVoiceLanguages(),
+      supportedVoices: [...SUPPORTED_GEMINI_VOICES],
       defaultNarratorVoice: NARRATOR_DEFAULT_VOICE,
+      equalQualityPolicy: true,
+      humanListeningRequired: true,
       models: {
         standard: 'gemini-3.8-flash-lite-tts',
         expressive: 'gemini-3.8-flash-tts',
       },
-      profiles: listBanglaDeliveryProfiles(),
-      banglaProfiles: listBanglaDeliveryProfiles(),
+      profiles: BANGLA_VOICE_PROFILES,
+      banglaProfiles: BANGLA_VOICE_PROFILES,
       englishProfiles: ENGLISH_DELIVERY_PROFILES,
     });
   });
@@ -2708,6 +2735,121 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(await getSanitizedFacebookStatus(req.authSession!.user.id));
   }));
 
+  // ------------------------------------------------------------------
+  // Google / YouTube OAuth 2.0 Web Server routes
+  // Refresh tokens are AES-256-GCM encrypted server-side and NEVER returned to clients.
+  // ------------------------------------------------------------------
+  const isHttpsTransport = (req: Request): boolean => {
+    if (req.secure) return true;
+    const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+    return proto === 'https' || isProduction;
+  };
+
+  app.get('/auth/youtube', requireAuth, requireRole('admin'), (req: Request, res: Response) => {
+    if (!isYouTubeOAuthConfigured()) {
+      res.status(409).json({
+        error: 'YouTube OAuth is not configured on this server. Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET.',
+      });
+      return;
+    }
+    const { state, nonce } = createYouTubeOAuthState(req.authSession!.user.id);
+    const url = buildYouTubeAuthUrl(state);
+    const redirectUri = getYouTubeRedirectUri();
+    res.setHeader('Set-Cookie', buildYouTubeStateCookieHeader(nonce, isHttpsTransport(req)));
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.query.format === 'json' || req.query.mode === 'json') {
+      res.json({ url, redirectUri });
+      return;
+    }
+    res.redirect(302, url);
+  });
+
+  const handleYouTubeOAuthCallback = asyncHandler(async (req: Request, res: Response) => {
+    res.setHeader('Set-Cookie', clearYouTubeStateCookieHeader(isHttpsTransport(req)));
+    res.setHeader('Cache-Control', 'no-store');
+
+    const errorParam = safeString(req.query.error_description ?? req.query.error, 240);
+    if (errorParam) {
+      const safeErr = redactYouTubeSecrets(errorParam);
+      res.status(400).type('html').send(renderYouTubeOAuthCallbackHtml(false, safeErr));
+      return;
+    }
+
+    const code = safeString(req.query.code, 2048);
+    const state = safeString(req.query.state, 256);
+    const cookies = parseCookies(req);
+    const nonceCookie = cookies[YOUTUBE_OAUTH_STATE_COOKIE];
+
+    const stateCheck = consumeYouTubeOAuthState(state || undefined, nonceCookie || undefined);
+    if (!stateCheck.ok) {
+      res.status(400).type('html').send(renderYouTubeOAuthCallbackHtml(false, stateCheck.error));
+      return;
+    }
+
+    if (!code) {
+      res.status(400).type('html').send(renderYouTubeOAuthCallbackHtml(false, 'Missing authorization code from Google.'));
+      return;
+    }
+
+    if (!isYouTubeOAuthConfigured()) {
+      res.status(409).type('html').send(
+        renderYouTubeOAuthCallbackHtml(false, 'YouTube OAuth is not configured on this server.'),
+      );
+      return;
+    }
+
+    try {
+      const connection = await exchangeCodeForYouTubeConnection({
+        code,
+        ownerUserId: stateCheck.ownerUserId,
+        fetchImpl: options.youtubeFetchOverride,
+      });
+      await saveYouTubeConnection(connection);
+      await repo.appendAuditLog({
+        actorUserId: stateCheck.ownerUserId,
+        actorEmail: null,
+        action: 'publishing.youtube.connect',
+        targetType: 'youtube_connection',
+        targetId: connection.channelId,
+        ipHash: hashIp(req),
+        metadata: {
+          channelTitle: connection.channelTitle,
+          scopeCount: connection.scopes.length,
+        },
+      }).catch(() => undefined);
+
+      res.status(200).type('html').send(
+        renderYouTubeOAuthCallbackHtml(true, undefined, connection.channelTitle),
+      );
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Unable to complete YouTube authorization.';
+      const safeMsg = redactYouTubeSecrets(rawMsg);
+      // Never return 502/503/504 from /auth/callback routes.
+      res.status(500).type('html').send(renderYouTubeOAuthCallbackHtml(false, safeMsg));
+    }
+  });
+
+  app.get('/auth/youtube/callback', handleYouTubeOAuthCallback);
+  app.get('/auth/youtube/callback/', handleYouTubeOAuthCallback);
+
+  app.get('/api/publishing/youtube/status', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    const status = await getSanitizedYouTubeStatus(req.authSession!.user.id);
+    res.json(status);
+  }));
+
+  app.post('/api/publishing/youtube/disconnect', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    const active = await getActiveYouTubeConnection(req.authSession!.user.id);
+    await disconnectYouTubeConnection(req.authSession!.user.id);
+    if (active && active.ownerUserId !== req.authSession!.user.id) {
+      await disconnectYouTubeConnection(active.ownerUserId);
+    }
+    await safeAudit(req, 'publishing.youtube.disconnect', {
+      targetType: 'youtube_connection',
+      targetId: active?.channelId ?? req.authSession!.user.id,
+    });
+    res.json(await getSanitizedYouTubeStatus(req.authSession!.user.id));
+  }));
+
   app.get('/api/publishing/jobs', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authSession!.user;
     const jobs = user.role === 'admin'
@@ -2902,6 +3044,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/api/pipeline/capabilities', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const settings = await repo.getSettings();
     const facebook = await getSanitizedFacebookStatus(req.authSession!.user.id);
+    const youtube = await getSanitizedYouTubeStatus(req.authSession!.user.id);
     const cloudinaryCfg = activeCloudinaryAdapter.getConfiguration();
     const remote2d = getRemoteEpisodeRenderConfig();
     const publishing = getPublishingConfiguration();
@@ -2918,6 +3061,7 @@ export function createApp(options: CreateAppOptions = {}) {
       cloudinary: cloudinaryCfg,
       publishing,
       facebook,
+      youtube,
       cinematicProviders: listCinematicCapabilities({
         paidApiCallsEnabled: settings.paidApiCallsEnabled,
         freeFirstOnly: settings.freeFirstOnly,

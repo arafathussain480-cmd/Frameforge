@@ -7,6 +7,7 @@ import { GoogleGenAI } from '@google/genai';
 import { extractWavRmsEnvelope } from './lipSync.ts';
 import {
   buildVoiceDirectionForLanguage,
+  normalizeGeminiVoice,
   normalizeVoiceLanguage,
 } from '../voiceLanguage.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, MusicCue, VoiceId } from './types.ts';
@@ -280,7 +281,7 @@ export async function synthesizeDialogueLine(
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const voice: VoiceId = character?.voiceId ?? 'Kore';
+  const voice: VoiceId = normalizeGeminiVoice(character?.voiceId, 'Kore');
   const language = (options.language ?? 'en-US').trim() || 'en-US';
   const style = options.deliveryStyle?.trim()
     ? options.deliveryStyle.trim()
@@ -643,6 +644,10 @@ export async function prepareEpisodeAudioAssets(
 
       try {
         const castVoicesInUse = manifest.characters.map((c) => c.voiceId);
+        const episodeVoiceRegistry = new Map<string, VoiceId>();
+        for (const c of manifest.characters) {
+          episodeVoiceRegistry.set(c.id.trim().toLowerCase(), normalizeGeminiVoice(c.voiceId, 'Kore'));
+        }
         const resolvedLanguage = options.language
           ? normalizeVoiceLanguage(options.language, '2d_cartoon')
           : manifest.language
@@ -652,6 +657,7 @@ export async function prepareEpisodeAudioAssets(
           ? buildVoiceDirectionForLanguage({
               text: line.text,
               language: resolvedLanguage,
+              speakerId: line.speakerId,
               speakerVoiceId: character?.voiceId ?? null,
               characterVoiceStyle: character?.voiceStyle ?? null,
               emotionHint: line.emotion,
@@ -659,6 +665,7 @@ export async function prepareEpisodeAudioAssets(
               expressiveModel: Boolean(options.expressive),
               enableVocalBursts: false,
               castVoicesInUse,
+              voiceRegistry: episodeVoiceRegistry,
             })
           : null;
         const res = await synthesizeDialogueLineWithCache(line, character, options.cacheDir, {

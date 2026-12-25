@@ -1,4 +1,4 @@
-import { formatBytes, formatTimestamp } from '../lib/api';
+import { formatBytes, formatTimestamp, type AuthUser } from '../lib/api';
 import type { RenderArtifact, StorageStats, SystemStatus } from '../types';
 import { StatusText } from './StatusText';
 import { PublishingPanel } from './PublishingPanel';
@@ -7,9 +7,10 @@ interface StoragePageProps {
   status: SystemStatus | null;
   storage: StorageStats | null;
   artifacts: RenderArtifact[];
+  currentUser?: AuthUser | null;
 }
 
-export function StoragePage({ status, storage, artifacts }: StoragePageProps) {
+export function StoragePage({ status, storage, artifacts, currentUser }: StoragePageProps) {
   const effectiveStorage = storage ?? status?.storage ?? null;
 
   return (
@@ -96,7 +97,10 @@ export function StoragePage({ status, storage, artifacts }: StoragePageProps) {
         )}
       </section>
 
-      <PublishingPanel artifacts={artifacts} />
+      <PublishingPanel
+        artifacts={artifacts}
+        isAdmin={currentUser ? currentUser.role === 'admin' : false}
+      />
     </div>
   );
 }

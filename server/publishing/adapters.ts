@@ -1,3 +1,5 @@
+import { hasStoredYouTubeConnection } from './youtubeOAuth.ts';
+
 export type PublishPlatform = 'youtube' | 'facebook_page' | 'facebook_reel' | 'manual_package';
 
 export interface PublishRequest {
@@ -37,7 +39,8 @@ export function getPublishingConfiguration() {
   const ytMissing: string[] = [];
   if (!(process.env.YOUTUBE_CLIENT_ID ?? '').trim()) ytMissing.push('YOUTUBE_CLIENT_ID');
   if (!(process.env.YOUTUBE_CLIENT_SECRET ?? '').trim()) ytMissing.push('YOUTUBE_CLIENT_SECRET');
-  if (!(process.env.YOUTUBE_REFRESH_TOKEN ?? '').trim()) ytMissing.push('YOUTUBE_REFRESH_TOKEN');
+  const hasEnvRefresh = Boolean((process.env.YOUTUBE_REFRESH_TOKEN ?? '').trim());
+  if (!hasEnvRefresh && !hasStoredYouTubeConnection()) ytMissing.push('YOUTUBE_REFRESH_TOKEN');
 
   const metaMissing: string[] = [];
   if (!(process.env.META_APP_ID ?? '').trim()) metaMissing.push('META_APP_ID');

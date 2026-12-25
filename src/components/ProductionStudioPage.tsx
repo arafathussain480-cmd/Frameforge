@@ -280,8 +280,9 @@ export function ProductionStudioPage({
   );
 
   const fbConnected = Boolean(capabilities?.facebook?.connected && !capabilities.facebook.needsReauthorization);
+  const ytOAuthConnected = Boolean(capabilities?.youtube?.connected);
   const ytConfigured = Boolean(
-    capabilities?.publishing?.providers?.find((p) => p.platform === 'youtube')?.configured,
+    ytOAuthConnected || capabilities?.publishing?.providers?.find((p) => p.platform === 'youtube')?.configured,
   );
 
   return (
@@ -326,7 +327,15 @@ export function ProductionStudioPage({
           <div className="flex items-center gap-2">
             <span className="text-[#64748B]">YouTube:</span>
             <StatusText
-              label={ytConfigured ? 'Configured' : 'Not configured'}
+              label={
+                ytOAuthConnected
+                  ? capabilities?.youtube?.channelTitle
+                    ? `Connected (${capabilities.youtube.channelTitle})`
+                    : 'Connected'
+                  : ytConfigured
+                    ? 'Env fallback'
+                    : 'Not connected'
+              }
               tone={ytConfigured ? 'success' : 'muted'}
             />
           </div>
@@ -732,7 +741,11 @@ export function ProductionStudioPage({
                   id: 'youtube' as PublishPlatform,
                   label: 'YouTube Data API v3',
                   ready: ytConfigured,
-                  note: ytConfigured ? 'OAuth token ready' : 'Missing YouTube OAuth env vars',
+                  note: ytOAuthConnected
+                    ? `Connected${capabilities?.youtube?.channelTitle ? ` (${capabilities.youtube.channelTitle})` : ''}`
+                    : ytConfigured
+                      ? 'Env refresh token fallback ready'
+                      : 'Connect YouTube in Storage/Publishing',
                 },
               ] as const
             ).map((opt) => {

@@ -8,11 +8,13 @@ import type {
   PublishingProviderSummary,
   RenderArtifact,
   StorageProviderSummary,
+  YouTubeConnectionStatus,
 } from '../types';
 import { StatusText } from './StatusText';
 
 interface PublishingPanelProps {
   artifacts: RenderArtifact[];
+  isAdmin?: boolean;
 }
 
 const DESTINATION_LABELS: Record<PublishPlatform, string> = {
@@ -28,10 +30,11 @@ function generateClientKey(): string {
   return `pub_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-export function PublishingPanel({ artifacts }: PublishingPanelProps) {
+export function PublishingPanel({ artifacts, isAdmin = false }: PublishingPanelProps) {
   const [storageProviders, setStorageProviders] = useState<StorageProviderSummary[]>([]);
   const [publishingProviders, setPublishingProviders] = useState<PublishingProviderSummary[]>([]);
   const [fbStatus, setFbStatus] = useState<FacebookConnectionStatus | null>(null);
+  const [ytStatus, setYtStatus] = useState<YouTubeConnectionStatus | null>(null);
   const [publishJobs, setPublishJobs] = useState<PublishJobRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -59,16 +62,18 @@ export function PublishingPanel({ artifacts }: PublishingPanelProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [storageRes, pubProvidersRes, fbRes, jobsRes] = await Promise.all([
+      const [storageRes, pubProvidersRes, fbRes, jobsRes, ytRes] = await Promise.all([
         api.getStorageProviders(),
         api.getPublishingProviders(),
         api.getFacebookStatus(),
         api.getPublishJobs(),
+        isAdmin ? api.getYouTubeStatus().catch(() => null) : Promise.resolve(null),
       ]);
       setStorageProviders(storageRes.providers);
       setPublishingProviders(pubProvidersRes.providers);
       setFbStatus(fbRes);
       setPublishJobs(jobsRes.jobs);
+      setYtStatus(ytRes);
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -77,7 +82,7 @@ export function PublishingPanel({ artifacts }: PublishingPanelProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     void loadAll();
@@ -87,17 +92,31 @@ export function PublishingPanel({ artifacts }: PublishingPanelProps) {
     const handleMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (popupRef.current && event.source !== popupRef.current) return;
-      const data = event.data as { type?: string; provider?: string; error?: string } | null;
-      if (!data || data.provider !== 'facebook') return;
+      const data = event.data as { type?: string; provider?: string; error?: string; channelTitle?: string | null } | null;
+      if (!data || (data.provider !== 'facebook' && data.provider !== 'youtube')) return;
       if (pollTimerRef.current !== null) {
         window.clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
       }
       if (data.type === 'OAUTH_AUTH_SUCCESS') {
-        setFeedback({ tone: 'success', text: 'Facebook Page authorization updated.' });
+        if (data.provider === 'youtube') {
+          setFeedback({
+            tone: 'success',
+            text: data.channelTitle
+              ? `YouTube channel "${data.channelTitle}" authorized.`
+              : 'YouTube authorization updated.',
+          });
+        } else {
+          setFeedback({ tone: 'success', text: 'Facebook Page authorization updated.' });
+        }
         void loadAll();
       } else if (data.type === 'OAUTH_AUTH_ERROR') {
-        setFeedback({ tone: 'error', text: data.error || 'Facebook authorization failed.' });
+        setFeedback({
+          tone: 'error',
+          text:
+            data.error ||
+            (data.provider === 'youtube' ? 'YouTube authorization failed.' : 'Facebook authorization failed.'),
+        });
       }
       setBusyAction(null);
     };
@@ -174,6 +193,59 @@ export function PublishingPanel({ artifacts }: PublishingPanelProps) {
       setFeedback({
         tone: 'error',
         text: err instanceof Error ? err.message : 'Unable to disconnect Facebook.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConnectYouTube = async () => {
+    setFeedback(null);
+    setBusyAction('connect-yt');
+    const popup = window.open('about:blank', 'frameforge_yt_oauth', 'width=620,height=720');
+    popupRef.current = popup;
+    try {
+      const { url } = await api.getYouTubeAuthUrl();
+      if (popup && !popup.closed) {
+        popup.location.href = url;
+        pollTimerRef.current = window.setInterval(() => {
+          if (popup.closed) {
+            if (pollTimerRef.current !== null) {
+              window.clearInterval(pollTimerRef.current);
+              pollTimerRef.current = null;
+            }
+            setBusyAction(null);
+            void loadAll();
+          }
+        }, 500);
+      } else {
+        setBusyAction(null);
+        setFeedback({
+          tone: 'error',
+          text: 'Popup was blocked by the browser. Allow popups for this site and try again.',
+        });
+      }
+    } catch (err) {
+      popup?.close();
+      setBusyAction(null);
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Unable to start YouTube OAuth.',
+      });
+    }
+  };
+
+  const handleDisconnectYouTube = async () => {
+    setFeedback(null);
+    setBusyAction('disconnect-yt');
+    try {
+      const updated = await api.disconnectYouTube();
+      setYtStatus(updated);
+      setFeedback({ tone: 'info', text: 'YouTube connection removed from server.' });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Unable to disconnect YouTube.',
       });
     } finally {
       setBusyAction(null);
@@ -391,6 +463,109 @@ export function PublishingPanel({ artifacts }: PublishingPanelProps) {
             )}
           </div>
         )}
+      </section>
+
+      {/* YouTube OAuth 2.0 connection (Admin-only) */}
+      <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-[#F8FAFC]">YouTube publishing connection</h3>
+            <p className="text-xs text-[#94A3B8] mt-0.5">
+              Google OAuth 2.0 Web Server flow for authorized YouTube uploads. Refresh tokens stay encrypted on the server.
+            </p>
+          </div>
+          {isAdmin ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusText
+                label={
+                  loading
+                    ? 'Checking'
+                    : ytStatus?.connected
+                      ? 'YouTube: Connected'
+                      : 'YouTube: Not connected'
+                }
+                tone={
+                  loading
+                    ? 'muted'
+                    : ytStatus?.connected
+                      ? 'success'
+                      : !ytStatus?.configured
+                        ? 'warning'
+                        : 'muted'
+                }
+              />
+              {!ytStatus?.connected && (
+                <button
+                  type="button"
+                  onClick={() => void handleConnectYouTube()}
+                  disabled={busyAction !== null || !ytStatus?.configured}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white transition-colors"
+                >
+                  {busyAction === 'connect-yt' ? 'Connecting...' : 'Connect YouTube'}
+                </button>
+              )}
+              {ytStatus?.connected && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleConnectYouTube()}
+                    disabled={busyAction !== null || !ytStatus?.configured}
+                    className="px-3 py-1.5 text-xs font-medium rounded border border-[#2A323F] text-[#CBD5E1] hover:bg-[#1A2029] disabled:opacity-50 transition-colors"
+                  >
+                    Reconnect
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDisconnectYouTube()}
+                    disabled={busyAction !== null}
+                    className="px-3 py-1.5 text-xs font-medium rounded border border-red-500/40 text-red-300 hover:bg-red-500/10 disabled:opacity-50 transition-colors"
+                  >
+                    Disconnect
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <StatusText label="Admin only" tone="muted" />
+          )}
+        </div>
+
+        {!isAdmin ? (
+          <div className="text-xs text-[#94A3B8]">
+            YouTube OAuth connection and channel authorization are restricted to administrator accounts.
+          </div>
+        ) : ytStatus ? (
+          <div className="space-y-2.5 text-xs text-[#94A3B8]">
+            <div>{ytStatus.note}</div>
+            {ytStatus.connected && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs">
+                <div>
+                  Channel:{' '}
+                  <span className="text-[#E2E8F0] font-medium">
+                    {ytStatus.channelTitle || ytStatus.channelId || 'Authorized YouTube Channel'}
+                  </span>
+                </div>
+                {ytStatus.updatedAt && (
+                  <div className="font-mono tabular-nums text-[#64748B]">
+                    Authorized: {formatTimestamp(ytStatus.updatedAt)}
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-[#CBD5E1]">
+              <span>Callback: {ytStatus.redirectUri}</span>
+              <span>
+                YouTube API quota: {ytStatus.apiQuota.dailyUsedUnits.toLocaleString()} /{' '}
+                {ytStatus.apiQuota.dailyLimitUnits.toLocaleString()} units ({ytStatus.apiQuota.dayUtc})
+              </span>
+            </div>
+            {!ytStatus.configured && ytStatus.missingEnvVars.length > 0 && (
+              <div className="font-mono text-[11px] text-[#FCD34D]">
+                Missing server env vars: {ytStatus.missingEnvVars.join(', ')}
+              </div>
+            )}
+          </div>
+        ) : null}
       </section>
 
       {/* Publishing composer */}
