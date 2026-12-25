@@ -5,13 +5,14 @@
 
 import os
 import sys
+import shutil
 import subprocess
 from pathlib import Path
 
 print("=== FrameForge Mithi Tiny GPU Notebook Setup (Python 3.12 via uv) ===")
 
 # 1. Ensure uv is available for fast and reliable Python 3.12 provisioning
-if not shutil_which("uv"):
+if not shutil.which("uv"):
     print("Installing uv package manager...")
     subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "uv"], check=True)
 
@@ -86,7 +87,7 @@ if worker_script.is_file():
     ], capture_output=True, text=True)
     print("Check diagnostic output:", check_res.stdout.strip())
     if check_res.returncode == 0:
-        print("[PASS] Worker environment check passed successfully.")
+        print("[PASS] Kaggle Mithi Tiny GPU Worker Preparation: PASS")
     else:
         print("[WARNING] Worker check reported incomplete status (check GPU/CUDA availability in notebook).")
 
