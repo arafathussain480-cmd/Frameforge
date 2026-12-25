@@ -128,3 +128,189 @@ export function calculateMonthlyCapacity(input?: {
     ],
   };
 }
+
+export interface BitrateStorageEstimate {
+  label: string;
+  videoBitrateMbps: number;
+  audioBitrateKbps: number;
+  sizePer10MinMb: number;
+  storage30EpisodesGb: number;
+  fitsCloudinary25CreditsIf1xEgress: boolean;
+}
+
+export interface CinematicCapacityReport {
+  generatedAt: string;
+  mode: 'realistic_cinematic_still_motion';
+  target: {
+    episodesPerDay: number;
+    episodesPerMonth: number;
+    episodeDurationMinutes: number;
+    totalFinishedMinutesPerMonth: number;
+    mandatoryPaidAiSpendUsd: 0;
+  };
+  benchmarkStatus: 'not_proven_until_real_authorized_benchmark';
+  benchmarkNote: string;
+  githubActions: {
+    inspectedWorkflows: Array<{
+      path: string;
+      runnerType: string;
+      timeoutMinutes: number;
+      artifactRetentionDays: number;
+      cacheEnabled: boolean;
+      concurrencyGroup: string;
+      cancelInProgress: boolean;
+      retryStrategy: string;
+    }>;
+    measuredVsEstimated: Array<{
+      metric: string;
+      oneTenMinEpisode: string;
+      thirtyTenMinEpisodes: string;
+      dataSource: 'measured' | 'estimated';
+    }>;
+    planVisibilityCaveat: string;
+  };
+  cloudinary: {
+    freeCreditsNote: string;
+    multiBitrateMatrix: BitrateStorageEstimate[];
+    estimatedImageAssets30EpisodesMb: number;
+    retentionPolicyRules: string[];
+  };
+  distinctionNote: string;
+}
+
+export function calculateCinematicMonthlyCapacity(input?: {
+  episodesPerMonth?: number;
+  episodeDurationMinutes?: number;
+  shotsPer10MinEpisode?: number;
+  avgImageSizeKb?: number;
+}): CinematicCapacityReport {
+  const episodesPerMonth = Math.max(1, Math.min(120, Math.round(input?.episodesPerMonth ?? 30)));
+  const episodeDurationMinutes = Math.max(1, Math.min(60, Number(input?.episodeDurationMinutes ?? 10)));
+  const shotsPer10Min = Math.max(10, Math.min(200, Math.round(input?.shotsPer10MinEpisode ?? 80)));
+  const avgImageSizeKb = Math.max(50, Math.min(2048, Math.round(input?.avgImageSizeKb ?? 380)));
+
+  const durationFactor = episodeDurationMinutes / 10;
+  const totalFinishedMinutesPerMonth = Number((episodesPerMonth * episodeDurationMinutes).toFixed(1));
+  const estImagesPerEp = Math.round(shotsPer10Min * durationFactor);
+  const estimatedImageAssets30EpisodesMb = Number(
+    ((estImagesPerEp * episodesPerMonth * avgImageSizeKb) / 1024).toFixed(1),
+  );
+
+  // Conservative multi-bitrate storage matrix (including 128 kbps AAC stereo audio).
+  const audioMbps = 0.128;
+  const presets = [
+    { label: '720p Compact (1.0 Mbps)', videoBitrateMbps: 1.0 },
+    { label: '720p Balanced (1.5 Mbps)', videoBitrateMbps: 1.5 },
+    { label: '1080p Standard (2.5 Mbps)', videoBitrateMbps: 2.5 },
+    { label: '1080p High (4.0 Mbps)', videoBitrateMbps: 4.0 },
+  ];
+
+  const multiBitrateMatrix: BitrateStorageEstimate[] = presets.map((p) => {
+    const totalMbps = p.videoBitrateMbps + audioMbps;
+    const sizePer10MinMb = Number((((totalMbps * episodeDurationMinutes * 60) / 8)).toFixed(1));
+    const storage30EpisodesGb = Number(((sizePer10MinMb * episodesPerMonth) / 1024).toFixed(2));
+    // Cloudinary Free ~25 credits: storage GB + egress GB + image assets GB.
+    const roughCreditsNeeded = storage30EpisodesGb * 2 + estimatedImageAssets30EpisodesMb / 1024;
+    return {
+      label: p.label,
+      videoBitrateMbps: p.videoBitrateMbps,
+      audioBitrateKbps: 128,
+      sizePer10MinMb,
+      storage30EpisodesGb,
+      fitsCloudinary25CreditsIf1xEgress: roughCreditsNeeded <= 25,
+    };
+  });
+
+  // Estimates for still-image FFmpeg Ken Burns (much faster than Synfig vector rasterization, still NOT measured yet).
+  const estRenderMinPerEp = Number((2.5 + 8.5 * durationFactor).toFixed(1)); // apt setup + decode/zoompan/xfade + mux
+  const estQueueWaitMinPerEp = 1.5;
+  const estArtifactMbPerEp = multiBitrateMatrix[1].sizePer10MinMb;
+
+  return {
+    generatedAt: new Date().toISOString(),
+    mode: 'realistic_cinematic_still_motion',
+    target: {
+      episodesPerDay: Number((episodesPerMonth / 30).toFixed(2)),
+      episodesPerMonth,
+      episodeDurationMinutes,
+      totalFinishedMinutesPerMonth,
+      mandatoryPaidAiSpendUsd: 0,
+    },
+    benchmarkStatus: 'not_proven_until_real_authorized_benchmark',
+    benchmarkNote:
+      'Daily 10-minute realistic cinematic throughput is NOT proven yet. Run an authorized end-to-end 10-minute benchmark before relying on daily unattended schedules.',
+    githubActions: {
+      inspectedWorkflows: [
+        {
+          path: '.github/workflows/render-2d-episode.yml',
+          runnerType: 'ubuntu-latest',
+          timeoutMinutes: 60,
+          artifactRetentionDays: 7,
+          cacheEnabled: true,
+          concurrencyGroup: 'render-2d-episode-${{ github.ref }}',
+          cancelInProgress: false,
+          retryStrategy: 'Pipeline engine bounded retries (maxRetries=2); workflow itself has no automatic job retry.',
+        },
+        {
+          path: '.github/workflows/engine-test-lab.yml',
+          runnerType: 'ubuntu-latest',
+          timeoutMinutes: 15,
+          artifactRetentionDays: 7,
+          cacheEnabled: false,
+          concurrencyGroup: 'engine-test-lab-${{ github.ref }}',
+          cancelInProgress: false,
+          retryStrategy: 'Single run with continue-on-error diagnostic capture.',
+        },
+      ],
+      measuredVsEstimated: [
+        {
+          metric: 'Runner setup + FFmpeg/Node install',
+          oneTenMinEpisode: '~1.5–2.5 min',
+          thirtyTenMinEpisodes: '~45–75 min/mo',
+          dataSource: 'estimated',
+        },
+        {
+          metric: 'FFmpeg Ken Burns + xfade + AAC render',
+          oneTenMinEpisode: `~${(estRenderMinPerEp - 2).toFixed(1)} min`,
+          thirtyTenMinEpisodes: `~${Math.round((estRenderMinPerEp - 2) * episodesPerMonth)} min/mo`,
+          dataSource: 'estimated',
+        },
+        {
+          metric: 'Total billed CI runner time (incl. setup)',
+          oneTenMinEpisode: `~${estRenderMinPerEp} min`,
+          thirtyTenMinEpisodes: `~${Math.round(estRenderMinPerEp * episodesPerMonth)} min/mo`,
+          dataSource: 'estimated',
+        },
+        {
+          metric: 'GitHub runner queue wait',
+          oneTenMinEpisode: `~0.5–${estQueueWaitMinPerEp * 2} min`,
+          thirtyTenMinEpisodes: `~${Math.round(estQueueWaitMinPerEp * episodesPerMonth)} min/mo (not billed)`,
+          dataSource: 'estimated',
+        },
+        {
+          metric: 'Uploaded artifact storage (7-day retention)',
+          oneTenMinEpisode: `~${estArtifactMbPerEp} MB`,
+          thirtyTenMinEpisodes: `~${Math.round((estArtifactMbPerEp * 7) / 1024 * 100) / 100} GB rolling window`,
+          dataSource: 'estimated',
+        },
+      ],
+      planVisibilityCaveat:
+        'GitHub Actions free limits depend on repository visibility and account plan (not assumed here). Check your GitHub Billing page for exact monthly minutes and artifact storage allowance.',
+    },
+    cloudinary: {
+      freeCreditsNote:
+        'Cloudinary Free (~25 monthly credits) pools storage, bandwidth, and transformations together. Actual limits vary by account age/plan.',
+      multiBitrateMatrix,
+      estimatedImageAssets30EpisodesMb,
+      retentionPolicyRules: [
+        'NEVER automatically delete approved character reference images or assets linked to active/published productions.',
+        'Delete only unlinked temporary smoke-test files inside frameforge/smoke-test/ or explicitly archived drafts.',
+        'Transcode/resize video once in FFmpeg prior to upload to avoid consuming Cloudinary video transformation credits.',
+        'Monitor monthly egress: repeated browser preview replays consume bandwidth credits.',
+      ],
+    },
+    distinctionNote:
+      'Cinematic still-image animation (Ken Burns / true multi-layer parallax) is distinct from AI-generated moving-human video (Runway/Kling/Luma/Pika/Veo/Omni). Paid AI video providers remain strictly disabled.',
+  };
+}
+

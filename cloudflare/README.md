@@ -47,11 +47,22 @@ Set these **server-side** environment variables on your deployed FrameForge Node
 - Optional: `WORKER_PROVIDER=cloudflare` (routes standard Engine Test Lab & Job Queue actions through Cloudflare as well).
 
 ## Endpoints
-- `GET /health` — Worker status, GitHub config flag, API version, timestamp (zero secrets).
-- `POST /api/jobs` — Authenticated. Dispatches `engine-test-lab.yml` (`job_id`, `production_mode`, `action`).
+- `GET /health` — Worker status, GitHub config flag, `ai_configured` flag, API version, timestamp (zero secrets).
+- `POST /api/ai/image` — Authenticated. Dedicated multipart `FormData` proxy strictly allowlisted to `@cf/black-forest-labs/flux-2-klein-4b` (supports up to 4 reference images: `input_image_0`..`input_image_3`, fixed 4-step inference). Requires the `[ai]` binding (`binding = "AI"`).
+- `POST /api/jobs` — Authenticated. Dispatches `engine-test-lab.yml` (`job_id`, `production_mode`, `action`, `2d_cartoon` only).
 - `GET /api/jobs/:id` — Authenticated. Returns correlated GitHub run ID, status, conclusion, and timestamps.
 - `GET /api/jobs/:id/artifacts` — Authenticated. Lists artifacts only after GitHub confirms `completed` + `success`.
 - `GET /api/jobs/:id/artifacts/:artifactId/download` — Authenticated. Streams artifact ZIP without exposing `GITHUB_TOKEN`.
+
+## Enabling Workers AI (`@cf/black-forest-labs/flux-2-klein-4b`)
+1. In `cloudflare/wrangler.toml`, uncomment:
+   ```toml
+   [ai]
+   binding = "AI"
+   ```
+   (Or add a **Workers AI** binding named `AI` in Cloudflare Dashboard -> **Workers & Pages** -> `frameforge-api` -> **Settings** -> **Bindings**.)
+2. Verify your account's current Workers AI allowance in Cloudflare Dashboard before configuring FrameForge's daily/monthly budgets.
+3. Deploy the Worker (`npx wrangler deploy`).
 
 ## Durability & Free-Tier Boundaries
 - Current persistence mode is **`stateless-github-correlated`**: no in-memory Map is treated as durable storage.

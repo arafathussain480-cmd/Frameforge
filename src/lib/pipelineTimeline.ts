@@ -247,12 +247,12 @@ export function buildHorizontalTimeline(
     },
     {
       key: 'voice_generation',
-      title: run.mode === '2d_cartoon' ? 'Voice & Lip-Sync' : 'Voiceover Generation',
+      title: run.mode === '2d_cartoon' ? 'Voice & Lip-Sync' : 'Character Refs & Voiceover',
       shortTitle: 'Voice Generation',
       ids:
         run.mode === '2d_cartoon'
           ? ['character_asset_prep', 'voice_generation', 'lip_sync_processing']
-          : ['voice_generation'],
+          : ['character_reference_prep', 'voice_generation'],
     },
     {
       key: 'production_render',
@@ -261,7 +261,7 @@ export function buildHorizontalTimeline(
       ids:
         run.mode === '2d_cartoon'
           ? ['animation_rendering', 'audio_mixing', 'video_assembly']
-          : ['video_generation', 'audio_mixing', 'video_assembly'],
+          : ['image_generation', 'cinematic_movement', 'video_generation', 'audio_mixing', 'video_assembly'],
     },
     {
       key: 'quality_verification',

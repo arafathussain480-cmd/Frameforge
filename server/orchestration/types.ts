@@ -1,4 +1,6 @@
 import type { CinematicProviderId, CinematicProjectManifest } from '../engines/cinematic/types.ts';
+import type { MovementIntensity, ShotMovementPlan } from '../engines/cinematic/movementEngine.ts';
+import type { CinematicQualityReport } from '../engines/cinematic/qualityControl.ts';
 import type { EpisodeManifest } from '../engines/cartoon2d/types.ts';
 import type { PublishDestinationResult, PublishPlatform } from '../publishing/service.ts';
 import type { ProductionMode } from '../types.ts';
@@ -21,9 +23,12 @@ export type PipelineStageId =
   | 'storyboard_creation'
   | 'scene_planning'
   | 'character_asset_prep'
+  | 'character_reference_prep'
+  | 'image_generation'
   | 'voice_generation'
   | 'lip_sync_processing'
   | 'animation_rendering'
+  | 'cinematic_movement'
   | 'video_generation'
   | 'audio_mixing'
   | 'video_assembly'
@@ -98,6 +103,7 @@ export interface ProductionStoryboard {
   title: string;
   synopsis: string;
   mode: ProductionMode;
+  language?: 'bn-BD' | 'en-US';
   targetDurationSeconds: number;
   sceneCount: number;
   characters: Array<{
@@ -128,6 +134,9 @@ export interface PipelineLogEntry {
 export interface VoiceAssetSummary {
   lineId: string;
   speakerId: string;
+  voiceId?: string;
+  language?: string;
+  emotion?: string;
   textPreview: string;
   modelUsed: string | null;
   durationSeconds: number;
@@ -135,12 +144,56 @@ export interface VoiceAssetSummary {
   status: 'synthesized' | 'cached' | 'skipped' | 'blocked';
 }
 
+export interface CharacterRefAssetSummary {
+  characterId: string;
+  characterName: string;
+  profileId: string | null;
+  referenceId: string | null;
+  secureUrl: string | null;
+  approved: boolean;
+  source: 'library_approved' | 'unlinked';
+}
+
+export interface SceneImageAssetSummary {
+  shotId: string;
+  status: 'generated' | 'reused' | 'failed' | 'blocked_quota' | 'blocked_not_configured';
+  publicId: string | null;
+  assetId: string | null;
+  secureUrl: string | null;
+  checksumSha256: string | null;
+  contentType: string | null;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  referenceIdsUsed: string[];
+  promptUsed: string;
+  usageRequestId: string | null;
+  error: string | null;
+  generatedAt: string;
+}
+
 export interface PipelineAssetsState {
   manifest2d?: EpisodeManifest | null;
   manifestCinematic?: CinematicProjectManifest | null;
   compiledSifCount?: number;
   lipSyncCueCount?: number;
+  characterReferences?: CharacterRefAssetSummary[];
+  sceneImages?: SceneImageAssetSummary[];
+  movementPlan?: ShotMovementPlan[];
+  qualityReport?: CinematicQualityReport | null;
+  thumbnailAsset?: {
+    id: string;
+    compositedUrl: string | null;
+    backgroundUrl: string | null;
+    approvalStatus: 'pending' | 'approved' | 'rejected';
+  } | null;
   voiceAssets?: VoiceAssetSummary[];
+  subtitles?: {
+    language: 'bn-BD' | 'en-US';
+    format: 'srt';
+    cueCount: number;
+    srtContent: string;
+  } | null;
   localVideoPath?: string | null;
   localVideoAvailable?: boolean;
   localArtifactId?: string | null;
@@ -206,6 +259,9 @@ export interface ProductionRun {
   prompt: string;
   mode: ProductionMode;
   cinematicProviderId: CinematicProviderId | null;
+  cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
+  movementIntensity?: MovementIntensity;
+  ttsLanguage?: string;
   durationSeconds: number;
   aspectRatio: '16:9' | '9:16';
   resolution: string;
@@ -237,6 +293,9 @@ export interface StartProductionRunInput {
   prompt: string;
   mode: ProductionMode;
   cinematicProviderId?: CinematicProviderId;
+  cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
+  movementIntensity?: MovementIntensity;
+  ttsLanguage?: string;
   durationSeconds: number;
   aspectRatio?: '16:9' | '9:16';
   resolution?: string;

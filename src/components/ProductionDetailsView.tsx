@@ -329,6 +329,14 @@ export function ProductionDetailsView({
                 ? '2D Cartoon (Synfig)'
                 : `Cinematic (${run.cinematicProviderId ?? 'Hosted API'})`}
             </span>
+            {run.ttsLanguage && (
+              <>
+                <span>·</span>
+                <span className="text-[#93C5FD]">
+                  {run.ttsLanguage === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD)'}
+                </span>
+              </>
+            )}
             <span>·</span>
             <span>
               {run.resolution} ({run.aspectRatio}) · {run.fps} FPS
@@ -1021,12 +1029,156 @@ export function ProductionDetailsView({
                     </div>
                   </div>
 
+                  {run.assets.characterReferences && run.assets.characterReferences.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-semibold text-[#E2E8F0]">Character Identity References</h4>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                        {run.assets.characterReferences.map((cr) => (
+                          <div
+                            key={cr.characterId}
+                            className="p-2.5 rounded-lg bg-[#0B101B] border border-[#192235] flex items-center gap-2.5"
+                          >
+                            {cr.secureUrl ? (
+                              <img
+                                src={cr.secureUrl}
+                                alt={cr.characterName}
+                                className="w-10 h-10 rounded object-cover border border-[#243047] shrink-0"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded bg-[#111827] border border-[#243047] flex items-center justify-center text-[10px] text-[#64748B] shrink-0">
+                                TXT
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-medium text-[#F1F5F9] truncate">{cr.characterName}</div>
+                              <div className="text-[11px] text-[#64748B] font-mono truncate">
+                                {cr.approved ? `Ref ${cr.referenceId}` : 'Text anchor only'}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {run.assets.sceneImages && run.assets.sceneImages.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-semibold text-[#E2E8F0]">
+                        FLUX Scene Images ({run.assets.sceneImages.length})
+                      </h4>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                        {run.assets.sceneImages.map((img) => (
+                          <div
+                            key={img.shotId}
+                            className="rounded-lg bg-[#0B101B] border border-[#192235] overflow-hidden flex flex-col"
+                          >
+                            {img.secureUrl ? (
+                              <div className="aspect-video bg-[#070A12] overflow-hidden">
+                                <img
+                                  src={img.secureUrl}
+                                  alt={`Shot ${img.shotId}`}
+                                  className="w-full h-full object-cover"
+                                />
+                              </div>
+                            ) : (
+                              <div className="aspect-video bg-[#070A12] flex items-center justify-center p-3 text-center text-[11px] text-[#FCA5A5]">
+                                {img.error ?? img.status}
+                              </div>
+                            )}
+                            <div className="p-2.5 space-y-1">
+                              <div className="flex items-center justify-between gap-2 font-mono">
+                                <span className="text-[#E2E8F0]">{img.shotId}</span>
+                                <span className="text-[11px] text-[#93C5FD]">{img.status}</span>
+                              </div>
+                              <div className="text-[11px] text-[#64748B] font-mono">
+                                {img.width}x{img.height} · {img.referenceIdsUsed.length} ref(s)
+                              </div>
+                              {img.error && img.secureUrl && (
+                                <div className="text-[11px] text-[#FCA5A5] truncate" title={img.error}>
+                                  {img.error}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {run.assets.movementPlan && run.assets.movementPlan.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-semibold text-[#E2E8F0]">
+                        Cinematic Movement Plan ({run.assets.movementPlan.length})
+                      </h4>
+                      <div className="overflow-x-auto border border-[#192235] rounded-lg">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-[#0B101B] text-[#64748B] border-b border-[#192235]">
+                            <tr>
+                              <th className="px-3 py-2 font-medium">Shot</th>
+                              <th className="px-3 py-2 font-medium">Motion Profile</th>
+                              <th className="px-3 py-2 font-medium">Transition</th>
+                              <th className="px-3 py-2 font-medium">Mode</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#161F30]">
+                            {run.assets.movementPlan.map((m) => (
+                              <tr key={m.shotId}>
+                                <td className="px-3 py-2 font-mono text-[#E2E8F0]">{m.shotId}</td>
+                                <td className="px-3 py-2 text-[#CBD5E1]">{m.profileLabel}</td>
+                                <td className="px-3 py-2 text-[#94A3B8]">
+                                  {m.transitionOut} ({m.transitionDurationSeconds}s)
+                                </td>
+                                <td className="px-3 py-2 text-[11px] text-[#93C5FD]" title={m.parallaxHonestyNote}>
+                                  {m.parallaxMode === 'layered_parallax' ? 'Layered Parallax' : 'Ken Burns (flat)'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {run.assets.qualityReport && (
+                    <div className="p-3 rounded-lg bg-[#0B101B] border border-[#192235] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-semibold text-[#E2E8F0]">
+                          Automated Quality Control
+                        </h4>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            run.assets.qualityReport.passed ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'
+                          }`}
+                        >
+                          {run.assets.qualityReport.passed ? 'PASSED' : 'FAILED'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#94A3B8]">{run.assets.qualityReport.summary}</p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                        {run.assets.qualityReport.checks.map((c, idx) => (
+                          <div
+                            key={`${c.category}-${c.name}-${idx}`}
+                            className="flex items-start gap-2 text-[#CBD5E1]"
+                          >
+                            <span className={c.passed ? 'text-[#34D399]' : 'text-[#F87171]'}>
+                              {c.passed ? '✓' : '✕'}
+                            </span>
+                            <span>
+                              <strong className="text-[#E2E8F0]">{c.name}:</strong> {c.detail}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {run.assets.voiceAssets && run.assets.voiceAssets.length > 0 && (
                     <div className="overflow-x-auto border border-[#192235] rounded-lg">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-[#0B101B] text-[#64748B] border-b border-[#192235]">
                           <tr>
                             <th className="px-3 py-2 font-medium">Speaker</th>
+                            <th className="px-3 py-2 font-medium">Voice / Lang</th>
                             <th className="px-3 py-2 font-medium">Dialogue</th>
                             <th className="px-3 py-2 font-medium">Duration</th>
                             <th className="px-3 py-2 font-medium">Cache</th>
@@ -1036,6 +1188,9 @@ export function ProductionDetailsView({
                           {run.assets.voiceAssets.map((v) => (
                             <tr key={v.lineId}>
                               <td className="px-3 py-2 font-mono text-[#E2E8F0]">{v.speakerId}</td>
+                              <td className="px-3 py-2 font-mono text-[#CBD5E1] whitespace-nowrap">
+                                {v.voiceId ?? '—'} · {v.language ?? run.ttsLanguage ?? '—'}
+                              </td>
                               <td className="px-3 py-2 text-[#94A3B8] max-w-sm truncate">
                                 {v.textPreview}
                               </td>

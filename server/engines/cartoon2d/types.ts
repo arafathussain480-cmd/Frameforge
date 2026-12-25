@@ -115,6 +115,7 @@ export interface EpisodeManifest {
   synopsis: string;
   genre: string;
   audience: string;
+  language?: 'bn-BD' | 'en-US';
   fps: number;
   width: number;
   height: number;

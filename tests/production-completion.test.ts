@@ -237,17 +237,24 @@ async function run() {
         assert.equal(c.freeTierClaimed, false);
         assert.equal(c.requiresPaidCredits, true);
       }
-      const omni = getCinematicProvider('gemini-omni-1.2-flash')!;
-      const gen = await omni.generateShot(
-        {
-          id: 's1', index: 1, durationSeconds: 5, location: 'Street', cameraLens: '35mm', cameraMovement: 'dolly',
-          lighting: 'dusk', subjectAction: 'walk', characterIds: [], visualPrompt: 'test', negativePrompt: '', dialogueText: '', speakerId: null, status: 'planned',
-        },
-        [],
-        { paidApiCallsEnabled: false, freeFirstOnly: true },
-      );
-      assert.equal(gen.ok, false);
-      assert.equal(gen.status, 'blocked_paid_required');
+      const prevKey = process.env.GEMINI_API_KEY;
+      process.env.GEMINI_API_KEY = 'test-only-stub-not-a-real-key';
+      try {
+        const omni = getCinematicProvider('gemini-omni-1.2-flash')!;
+        const gen = await omni.generateShot(
+          {
+            id: 's1', index: 1, durationSeconds: 5, location: 'Street', cameraLens: '35mm', cameraMovement: 'dolly',
+            lighting: 'dusk', subjectAction: 'walk', characterIds: [], visualPrompt: 'test', negativePrompt: '', dialogueText: '', speakerId: null, status: 'planned',
+          },
+          [],
+          { paidApiCallsEnabled: false, freeFirstOnly: true },
+        );
+        assert.equal(gen.ok, false);
+        assert.equal(gen.status, 'blocked_paid_required');
+      } finally {
+        if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevKey;
+      }
     });
 
     // 8. Queue, retry backoff, resume checkpoint, publishing gate, capacity calculator

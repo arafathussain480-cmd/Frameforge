@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { getCinematicProvider } from './providers.ts';
+import {
+  DEFAULT_CINEMATIC_LANGUAGE,
+  buildScriptLanguageInstruction,
+  normalizeVoiceLanguage,
+  type SupportedVoiceLanguage,
+} from '../voiceLanguage.ts';
 import type {
   CinematicCharacterSheet,
   CinematicProjectManifest,
@@ -108,6 +114,7 @@ export async function planCinematicProject(input: {
   prompt: string;
   providerId?: CinematicProviderId;
   aspectRatio?: '16:9' | '9:16';
+  language?: SupportedVoiceLanguage;
   targetDurationSeconds?: number;
   settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
 }): Promise<CinematicProjectManifest> {
@@ -125,6 +132,11 @@ export async function planCinematicProject(input: {
   const targetSec = Math.max(5, Math.min(180, Math.round(input.targetDurationSeconds ?? 30)));
   const maxShotSec = capability.maxClipDurationSeconds;
   const shotCount = Math.max(1, Math.min(20, Math.ceil(targetSec / Math.max(3, maxShotSec))));
+  const language = normalizeVoiceLanguage(
+    input.language ?? DEFAULT_CINEMATIC_LANGUAGE,
+    'realistic_cinematic',
+  );
+  const languageInstruction = buildScriptLanguageInstruction(language, 'realistic_cinematic');
 
   let interaction;
   try {
@@ -133,10 +145,12 @@ export async function planCinematicProject(input: {
       system_instruction: [
         'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
         'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
+        languageInstruction,
         `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
       ].join(' '),
       input: [
         `Concept: ${input.prompt.trim().slice(0, 1200)}`,
+        `Selected voice & dialogue language: ${language === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD / বাংলা)'}`,
         `Aspect ratio: ${input.aspectRatio ?? '16:9'}`,
         `Target duration: ${targetSec}s across ~${shotCount} shots.`,
       ].join('\n'),
@@ -186,9 +200,22 @@ export async function planCinematicProject(input: {
         ? 'blocked_not_configured'
         : 'planned';
 
+  const validCharIds = new Set(characters.map((c) => c.id));
+  const charById = new Map(characters.map((c) => [c.id, c]));
   const rawShots = Array.isArray(parsed.shots) ? parsed.shots : [];
   const shots: CinematicShotPlan[] = rawShots.slice(0, 24).map((s, idx) => {
     const o = (s ?? {}) as Record<string, unknown>;
+    const rawIds = Array.isArray(o.characterIds) ? o.characterIds.map(String) : [];
+    const validatedCharIds = rawIds.filter((id) => validCharIds.has(id)).slice(0, 4);
+    const basePrompt = String(o.visualPrompt ?? '').slice(0, 600);
+    const identityAnchors = validatedCharIds
+      .map((id) => charById.get(id))
+      .filter((c): c is CinematicCharacterSheet => Boolean(c))
+      .map((c) => `${c.name} (${c.appearanceAnchor}; wearing ${c.wardrobe})`)
+      .join(' | ');
+    const enrichedPrompt = identityAnchors && !basePrompt.includes(identityAnchors.slice(0, 24))
+      ? `${basePrompt} [Identity continuity: ${identityAnchors}]`.slice(0, 900)
+      : basePrompt;
     return {
       id: `shot_${String(idx + 1).padStart(2, '0')}`,
       index: idx + 1,
@@ -198,13 +225,14 @@ export async function planCinematicProject(input: {
       cameraMovement: String(o.cameraMovement ?? 'Slow dolly in').slice(0, 100),
       lighting: String(o.lighting ?? 'Soft natural golden hour').slice(0, 140),
       subjectAction: String(o.subjectAction ?? '').slice(0, 220),
-      characterIds: Array.isArray(o.characterIds) ? o.characterIds.map(String).slice(0, 4) : [],
-      visualPrompt: String(o.visualPrompt ?? '').slice(0, 600),
+      characterIds: validatedCharIds,
+      visualPrompt: enrichedPrompt,
       negativePrompt: String(o.negativePrompt ?? 'cartoon, anime, 3d render, blender, cgi plastic skin, watermark, distorted hands').slice(0, 260),
       dialogueText: String(o.dialogueText ?? '').slice(0, 300),
-      speakerId: o.speakerId ? String(o.speakerId).slice(0, 32) : null,
+      speakerId: o.speakerId && validCharIds.has(String(o.speakerId)) ? String(o.speakerId).slice(0, 32) : null,
       status: shotStatus,
       outputClipPath: null,
+      generatedImage: null,
       errorMessage: blockedReason,
     };
   });
@@ -222,6 +250,7 @@ export async function planCinematicProject(input: {
     title: String(parsed.title ?? 'Untitled Cinematic Sequence').slice(0, 120),
     logline: String(parsed.logline ?? '').slice(0, 500),
     aspectRatio: input.aspectRatio === '9:16' ? '9:16' : '16:9',
+    language,
     targetDurationSeconds: targetSec,
     providerId,
     characters,

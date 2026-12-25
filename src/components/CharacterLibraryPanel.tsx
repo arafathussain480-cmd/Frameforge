@@ -1,0 +1,524 @@
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { CheckCircle2, ImagePlus, Lock, Sparkles, Trash2, Users } from 'lucide-react';
+import { api, type AuthUser } from '../lib/api';
+import type { CharacterProfile, FluxProviderConfigStatus, ImageUsageSummary } from '../types';
+import { StatusText } from './StatusText';
+
+interface CharacterLibraryPanelProps {
+  currentUser: AuthUser;
+}
+
+const VOICE_OPTIONS: Array<CharacterProfile['voiceId']> = [
+  'Kore',
+  'Puck',
+  'Charon',
+  'Zephyr',
+  'Fenrir',
+];
+
+export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProps) {
+  const canEdit = currentUser.role === 'admin' || currentUser.role === 'operator';
+  const [characters, setCharacters] = useState<CharacterProfile[]>([]);
+  const [fluxConfig, setFluxConfig] = useState<FluxProviderConfigStatus | null>(null);
+  const [quota, setQuota] = useState<ImageUsageSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; message: string } | null>(null);
+
+  // Create form state
+  const [name, setName] = useState('');
+  const [styleMode, setStyleMode] = useState<'realistic_cinematic' | '2d_cartoon'>('realistic_cinematic');
+  const [voiceId, setVoiceId] = useState<CharacterProfile['voiceId']>('Kore');
+  const [canonicalAppearance, setCanonicalAppearance] = useState('');
+  const [ageAppearance, setAgeAppearance] = useState('');
+  const [facialStructure, setFacialStructure] = useState('');
+  const [hairstyle, setHairstyle] = useState('');
+  const [eyeDescription, setEyeDescription] = useState('');
+  const [fixedClothing, setFixedClothing] = useState('');
+  const [accessories, setAccessories] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [charRes, imgRes] = await Promise.all([api.listCharacters(), api.getImageStatus()]);
+      setCharacters(charRes.characters);
+      setFluxConfig(imgRes.config);
+      setQuota(imgRes.quota);
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Failed to load character library.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setCreating(true);
+    setFeedback(null);
+    try {
+      const res = await api.createCharacter({
+        name: name.trim(),
+        styleMode,
+        voiceId,
+        immutableTraits: {
+          canonicalAppearance: canonicalAppearance.trim(),
+          ageAppearance: ageAppearance.trim(),
+          facialStructure: facialStructure.trim(),
+          hairstyle: hairstyle.trim(),
+          eyeDescription: eyeDescription.trim(),
+          fixedClothing: fixedClothing.trim(),
+          accessories: accessories.trim(),
+          visualFeatures: '',
+        },
+      });
+      setCharacters((prev) => [res.character, ...prev]);
+      setName('');
+      setCanonicalAppearance('');
+      setAgeAppearance('');
+      setFacialStructure('');
+      setHairstyle('');
+      setEyeDescription('');
+      setFixedClothing('');
+      setAccessories('');
+      setFeedback({ tone: 'success', message: `Created character profile "${res.character.name}".` });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Failed to create character.',
+      });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleFileUpload = async (characterId: string, e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setFeedback({ tone: 'error', message: 'Only PNG, JPEG, and WebP reference images are allowed.' });
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setFeedback({ tone: 'error', message: 'Reference image must be 5 MB or smaller.' });
+      return;
+    }
+
+    setBusyId(characterId);
+    setFeedback(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Failed to read selected file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await api.addCharacterReference(characterId, {
+        source: 'upload',
+        label: file.name.slice(0, 60),
+        imageBase64: dataUrl,
+        contentType: file.type,
+        setPrimary: true,
+      });
+      setCharacters((prev) => prev.map((c) => (c.id === res.character.id ? res.character : c)));
+      setFeedback({
+        tone: 'success',
+        message: res.deduplicated
+          ? 'Identical reference image already existed (deduplicated).'
+          : 'Reference image uploaded to Cloudinary and pending approval.',
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Reference upload failed.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleGenerateRef = async (characterId: string) => {
+    setBusyId(characterId);
+    setFeedback(null);
+    try {
+      const res = await api.addCharacterReference(characterId, {
+        source: 'flux_generated',
+        label: 'FLUX Canonical Portrait',
+        setPrimary: true,
+      });
+      setCharacters((prev) => prev.map((c) => (c.id === res.character.id ? res.character : c)));
+      setFeedback({
+        tone: 'success',
+        message: 'FLUX reference sheet generated and persisted to Cloudinary.',
+      });
+      await load();
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'FLUX reference generation failed.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApprove = async (characterId: string, refId: string) => {
+    setBusyId(refId);
+    setFeedback(null);
+    try {
+      const res = await api.approveCharacterReference(characterId, refId, true);
+      setCharacters((prev) => prev.map((c) => (c.id === res.character.id ? res.character : c)));
+      setFeedback({ tone: 'success', message: 'Reference approved as primary identity anchor.' });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Approval failed.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (characterId: string, refId: string) => {
+    setBusyId(refId);
+    setFeedback(null);
+    try {
+      await api.deleteCharacterReference(characterId, refId);
+      await load();
+      setFeedback({ tone: 'success', message: 'Reference removed.' });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Reference could not be deleted.',
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="pb-5 border-b border-[#202630] flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h2 className="text-xl lg:text-2xl font-semibold tracking-tight text-[#F8FAFC] flex items-center gap-2.5">
+            <Users className="w-5 h-5 text-[#3B82F6]" />
+            Character Reference Library
+          </h2>
+          <p className="mt-1 text-sm text-[#94A3B8]">
+            Manage reusable immutable character traits and Cloudinary-persisted reference images used by FLUX 2 Klein 4B across scenes (up to 4 references per generation).
+          </p>
+        </div>
+        <div className="flex flex-col items-end gap-1 text-xs">
+          <StatusText
+            label={fluxConfig?.configured ? `FLUX ready (${fluxConfig.mode})` : 'FLUX not configured'}
+            tone={fluxConfig?.configured ? 'success' : 'warning'}
+          />
+          <span className="text-[#64748B]">
+            Quota: {quota?.settings.budgetVerified ? `${quota.dailyUsed}/${quota.settings.dailyRequestLimit} today` : 'Unverified (fail-closed)'}
+          </span>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className={`px-4 py-3 rounded-lg border text-sm ${
+            feedback.tone === 'error'
+              ? 'bg-[#231416] border-[#5C2328] text-[#FCA5A5]'
+              : 'bg-[#102017] border-[#1F4A31] text-[#86EFAC]'
+          }`}
+        >
+          {feedback.message}
+        </div>
+      )}
+
+      {canEdit && (
+        <form
+          onSubmit={handleCreate}
+          className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4"
+        >
+          <div className="flex items-center justify-between border-b border-[#202630] pb-3">
+            <h3 className="text-sm font-semibold text-[#F8FAFC]">New reusable character</h3>
+            <span className="text-[11px] text-[#64748B]">Immutable identity traits anchor scene prompts</span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Name</span>
+              <input
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g., Maya Lin"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Style Mode</span>
+              <select
+                value={styleMode}
+                onChange={(e) => setStyleMode(e.target.value as 'realistic_cinematic' | '2d_cartoon')}
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              >
+                <option value="realistic_cinematic">Realistic Cinematic</option>
+                <option value="2d_cartoon">2D Cartoon</option>
+              </select>
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Assigned Voice</span>
+              <select
+                value={voiceId}
+                onChange={(e) => setVoiceId(e.target.value as CharacterProfile['voiceId'])}
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              >
+                {VOICE_OPTIONS.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            <label className="block space-y-1 text-xs md:col-span-2 lg:col-span-3">
+              <span className="text-[#CBD5E1]">Canonical Appearance Summary</span>
+              <input
+                value={canonicalAppearance}
+                onChange={(e) => setCanonicalAppearance(e.target.value)}
+                placeholder="Concise fixed physical description shared across all episodes"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Age Appearance</span>
+              <input
+                value={ageAppearance}
+                onChange={(e) => setAgeAppearance(e.target.value)}
+                placeholder="Late 20s"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Facial Structure</span>
+              <input
+                value={facialStructure}
+                onChange={(e) => setFacialStructure(e.target.value)}
+                placeholder="Oval face, sharp jawline"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Hairstyle</span>
+              <input
+                value={hairstyle}
+                onChange={(e) => setHairstyle(e.target.value)}
+                placeholder="Shoulder-length dark wavy hair"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Eye Description</span>
+              <input
+                value={eyeDescription}
+                onChange={(e) => setEyeDescription(e.target.value)}
+                placeholder="Dark brown eyes"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Fixed Clothing</span>
+              <input
+                value={fixedClothing}
+                onChange={(e) => setFixedClothing(e.target.value)}
+                placeholder="Charcoal wool coat over cream knit"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-[#CBD5E1]">Accessories</span>
+              <input
+                value={accessories}
+                onChange={(e) => setAccessories(e.target.value)}
+                placeholder="Thin silver watch"
+                className="w-full px-3 py-2 rounded-lg bg-[#0B0F1A] border border-[#243047] text-[#F1F5F9] text-sm"
+              />
+            </label>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={creating || !name.trim()}
+              className="px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-sm font-medium text-white cursor-pointer"
+            >
+              {creating ? 'Saving...' : 'Create Character'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {loading ? (
+        <div className="text-sm text-[#94A3B8]">Loading character profiles...</div>
+      ) : characters.length === 0 ? (
+        <div className="p-6 bg-[#12161B] border border-[#202630] rounded-lg text-sm text-[#94A3B8]">
+          No reusable character profiles created yet. Create a profile above to attach approved Cloudinary reference images for cinematic identity continuity.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4">
+          {characters.map((char) => (
+            <section
+              key={char.id}
+              className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#202630] pb-3">
+                <div>
+                  <h3 className="text-base font-semibold text-[#F8FAFC]">{char.name}</h3>
+                  <div className="text-xs text-[#64748B] mt-0.5 font-mono">
+                    {char.id} · {char.styleMode} · voice: {char.voiceId}
+                  </div>
+                </div>
+                {canEdit && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141E33] hover:bg-[#1B2945] border border-[#253658] text-xs font-medium text-[#E2E8F0] cursor-pointer">
+                      <ImagePlus className="w-3.5 h-3.5 text-[#60A5FA]" />
+                      Upload Reference
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        disabled={busyId === char.id}
+                        onChange={(e) => void handleFileUpload(char.id, e)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busyId === char.id || !fluxConfig?.configured || !quota?.settings.budgetVerified}
+                      onClick={() => void handleGenerateRef(char.id)}
+                      title={
+                        !fluxConfig?.configured
+                          ? 'Configure Cloudflare FLUX first'
+                          : !quota?.settings.budgetVerified
+                            ? 'Verify image budget in Settings first'
+                            : 'Generate canonical reference portrait with FLUX'
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1F2937] hover:bg-[#2B374A] disabled:opacity-45 border border-[#334155] text-xs font-medium text-[#E2E8F0] cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#F59E0B]" />
+                      {busyId === char.id ? 'Working...' : 'Generate via FLUX'}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 text-xs text-[#CBD5E1]">
+                {char.immutableTraits.ageAppearance && (
+                  <div><span className="text-[#64748B]">Age:</span> {char.immutableTraits.ageAppearance}</div>
+                )}
+                {char.immutableTraits.hairstyle && (
+                  <div><span className="text-[#64748B]">Hair:</span> {char.immutableTraits.hairstyle}</div>
+                )}
+                {char.immutableTraits.fixedClothing && (
+                  <div><span className="text-[#64748B]">Wardrobe:</span> {char.immutableTraits.fixedClothing}</div>
+                )}
+                {char.immutableTraits.facialStructure && (
+                  <div><span className="text-[#64748B]">Face:</span> {char.immutableTraits.facialStructure}</div>
+                )}
+              </div>
+
+              {char.references.length === 0 ? (
+                <p className="text-xs text-[#64748B]">
+                  No reference images attached yet. Upload a clear PNG/JPEG/WebP portrait or generate one via FLUX.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {char.references.map((ref) => {
+                    const locked = ref.usedInRunIds.length > 0;
+                    return (
+                      <div
+                        key={ref.id}
+                        className="rounded-lg bg-[#0B0F1A] border border-[#1E293B] overflow-hidden flex flex-col"
+                      >
+                        <div className="aspect-square bg-[#070A12] overflow-hidden">
+                          <img
+                            src={ref.secureUrl}
+                            alt={`${char.name} - ${ref.label}`}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="p-2.5 space-y-2 text-xs flex-1 flex flex-col justify-between">
+                          <div>
+                            <div className="font-medium text-[#F1F5F9] truncate">{ref.label}</div>
+                            <div className="text-[11px] text-[#64748B] font-mono">
+                              {ref.width}x{ref.height} · {ref.source}
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2">
+                              <StatusText
+                                label={
+                                  ref.status === 'approved'
+                                    ? ref.isPrimary
+                                      ? 'Primary'
+                                      : 'Approved'
+                                    : ref.status
+                                }
+                                tone={ref.status === 'approved' ? 'success' : 'warning'}
+                              />
+                              {locked && (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[10px] text-[#93C5FD]"
+                                  title={`Used in ${ref.usedInRunIds.length} run(s)`}
+                                >
+                                  <Lock className="w-3 h-3" />
+                                  {ref.usedInRunIds.length} run(s)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {canEdit && (
+                            <div className="flex items-center gap-2 pt-2 border-t border-[#1E293B]">
+                              {ref.status !== 'approved' || !ref.isPrimary ? (
+                                <button
+                                  type="button"
+                                  disabled={busyId === ref.id}
+                                  onClick={() => void handleApprove(char.id, ref.id)}
+                                  className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded bg-[#102017] hover:bg-[#163022] border border-[#1F4A31] text-[11px] text-[#86EFAC] cursor-pointer"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Approve
+                                </button>
+                              ) : (
+                                <span className="flex-1 text-[11px] text-[#64748B]">Active anchor</span>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyId === ref.id || locked}
+                                title={locked ? 'Protected: referenced by existing episode(s)' : 'Delete reference'}
+                                onClick={() => void handleDelete(char.id, ref.id)}
+                                className="p-1.5 rounded bg-[#1E1416] hover:bg-[#2F1A1D] disabled:opacity-35 border border-[#452126] text-[#FCA5A5] cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

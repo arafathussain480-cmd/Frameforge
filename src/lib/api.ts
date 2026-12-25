@@ -1,8 +1,13 @@
 import type {
+  CharacterImmutableTraits,
+  CharacterProfile,
   CinematicCapabilityReport,
   CinematicProviderId,
   CostProtectionSettings,
   FirebaseStatus,
+  FluxProviderConfigStatus,
+  ImageQuotaSettings,
+  ImageUsageSummary,
   JobActionType,
   PipelinePublishConfig,
   ProductionMode,
@@ -13,6 +18,8 @@ import type {
   RenderJob,
   SetupBundle,
   StorageStats,
+  ThumbnailAssetRecord,
+  ThumbnailStyle,
   CloudflareHealthResult,
   FacebookConnectionStatus,
   PublishJobRecord,
@@ -44,6 +51,10 @@ export interface PipelineCapabilities {
   };
   facebook: FacebookConnectionStatus;
   cinematicProviders: CinematicCapabilityReport[];
+  fluxImage?: {
+    config: FluxProviderConfigStatus;
+    quota: ImageUsageSummary;
+  };
   costProtection: CostProtectionSettings;
 }
 
@@ -53,6 +64,9 @@ export interface StartProductionRunPayload {
   prompt: string;
   mode: ProductionMode;
   cinematicProviderId?: CinematicProviderId | null;
+  cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
+  movementIntensity?: 'subtle' | 'balanced' | 'dynamic';
+  ttsLanguage?: string;
   durationSeconds: number;
   aspectRatio: '16:9' | '9:16';
   resolution: string;
@@ -474,6 +488,109 @@ export const api = {
       source.close();
     };
   },
+
+  // FLUX image status & quota ledger
+  getImageStatus: () =>
+    requestJson<{ config: FluxProviderConfigStatus; quota: ImageUsageSummary }>('/api/images/status'),
+  updateImageQuota: (patch: Partial<Pick<ImageQuotaSettings, 'budgetVerified' | 'dailyRequestLimit' | 'monthlyRequestLimit' | 'maxConcurrentRequests' | 'maxRetries'>> & { notes?: string }) =>
+    requestJson<{ settings: ImageQuotaSettings; quota: ImageUsageSummary }>('/api/images/quota', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  // Persistent Character Reference Library
+  listCharacters: () => requestJson<{ characters: CharacterProfile[] }>('/api/characters'),
+  createCharacter: (payload: {
+    name: string;
+    styleMode: 'realistic_cinematic' | '2d_cartoon';
+    voiceId?: CharacterProfile['voiceId'];
+    immutableTraits: Partial<CharacterImmutableTraits>;
+  }) =>
+    requestJson<{ character: CharacterProfile }>('/api/characters', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  addCharacterReference: (
+    characterId: string,
+    payload:
+      | { source: 'upload'; label: string; imageBase64: string; contentType: string; setPrimary?: boolean }
+      | { source: 'flux_generated'; label: string; prompt?: string; setPrimary?: boolean },
+  ) =>
+    requestJson<{ character: CharacterProfile; deduplicated: boolean }>(
+      `/api/characters/${encodeURIComponent(characterId)}/references`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  approveCharacterReference: (characterId: string, refId: string, setPrimary = true) =>
+    requestJson<{ character: CharacterProfile }>(
+      `/api/characters/${encodeURIComponent(characterId)}/references/${encodeURIComponent(refId)}/approve`,
+      { method: 'POST', body: JSON.stringify({ setPrimary }) },
+    ),
+  deleteCharacterReference: (characterId: string, refId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/characters/${encodeURIComponent(characterId)}/references/${encodeURIComponent(refId)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Thumbnail Studio
+  listThumbnails: (productionRunId?: string) =>
+    requestJson<{ thumbnails: ThumbnailAssetRecord[] }>(
+      productionRunId
+        ? `/api/thumbnails?productionRunId=${encodeURIComponent(productionRunId)}`
+        : '/api/thumbnails',
+    ),
+  planThumbnail: (payload: {
+    title: string;
+    prompt: string;
+    synopsis?: string;
+    style: ThumbnailStyle;
+    productionRunId?: string;
+    brandLabel?: string;
+  }) =>
+    requestJson<{ thumbnail: ThumbnailAssetRecord }>('/api/thumbnails/plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  generateThumbnail: (payload: {
+    thumbnailId?: string;
+    productionRunId?: string;
+    style?: ThumbnailStyle;
+    headline?: string;
+    brandLabel?: string;
+    prompt?: string;
+    seed?: number;
+  }) =>
+    requestJson<{ thumbnail: ThumbnailAssetRecord }>('/api/thumbnails/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  approveThumbnail: (id: string) =>
+    requestJson<{ thumbnail: ThumbnailAssetRecord }>(`/api/thumbnails/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  rejectThumbnail: (id: string, reason?: string) =>
+    requestJson<{ thumbnail: ThumbnailAssetRecord }>(`/api/thumbnails/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  getQuotaGovernance: () =>
+    requestJson<import('../types').QuotaGovernanceSummary>('/api/quota/governance'),
+  updateQuotaGovernance: (payload: {
+    globalPaused?: boolean;
+    category?: string;
+    dailyLimit?: number;
+    monthlyLimit?: number;
+    warningThresholdPercent?: number;
+    paused?: boolean;
+    verified?: boolean;
+    note?: string;
+  }) =>
+    requestJson<import('../types').QuotaGovernanceSummary>('/api/quota/governance', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  getCinematicCapacity: () =>
+    requestJson<import('../types').CinematicCapacityReport>('/api/capacity/cinematic'),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

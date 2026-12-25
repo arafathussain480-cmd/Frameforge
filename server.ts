@@ -63,6 +63,35 @@ import { generateLipSyncCues } from './server/engines/cartoon2d/lipSync.ts';
 import type { CharacterDesign, DialogueLine, SceneSpec } from './server/engines/cartoon2d/types.ts';
 import { listCinematicCapabilities } from './server/engines/cinematic/providers.ts';
 import { planCinematicProject } from './server/engines/cinematic/orchestrator.ts';
+import {
+  CharacterReferenceStore,
+  defaultCharacterStore,
+} from './server/engines/cinematic/characterStore.ts';
+import { FluxWorkersAiProvider, defaultFluxProvider } from './server/engines/images/fluxProvider.ts';
+import {
+  ImageQuotaLedger,
+  QUOTA_CATEGORIES,
+  UnifiedQuotaGovernance,
+  defaultImageQuotaLedger,
+  defaultQuotaGovernance,
+  type QuotaCategory,
+} from './server/engines/images/quotaLedger.ts';
+import { listMovementProfiles } from './server/engines/cinematic/movementEngine.ts';
+import {
+  BANGLA_DEFAULT_LANGUAGE,
+  NARRATOR_DEFAULT_VOICE,
+  listBanglaDeliveryProfiles,
+} from './server/engines/cinematic/banglaTts.ts';
+import {
+  DEFAULT_VOICE_LANGUAGE_BY_MODE,
+  ENGLISH_DELIVERY_PROFILES,
+  listSupportedVoiceLanguages,
+  normalizeVoiceLanguage,
+} from './server/engines/voiceLanguage.ts';
+import { decodeBase64Image, validateImageBuffer } from './server/engines/images/validation.ts';
+import { MAX_REFERENCE_IMAGE_BYTES } from './server/engines/images/types.ts';
+import { ThumbnailStudioService, defaultThumbnailService } from './server/engines/thumbnail/service.ts';
+import type { ThumbnailStyle } from './server/engines/thumbnail/types.ts';
 import type { CinematicProviderId } from './server/engines/cinematic/types.ts';
 import { defaultOrchestrationQueue } from './server/orchestration/queue.ts';
 import { getPublishingConfiguration, validatePublishRequest, type PublishPlatform } from './server/publishing/adapters.ts';
@@ -88,7 +117,10 @@ import {
   retryFailedPublishDestinations,
 } from './server/publishing/service.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
-import { calculateMonthlyCapacity } from './server/capacity/calculator.ts';
+import {
+  calculateCinematicMonthlyCapacity,
+  calculateMonthlyCapacity,
+} from './server/capacity/calculator.ts';
 import {
   getGeminiDiagnostics,
   normalizeGeminiApiKey,
@@ -431,6 +463,10 @@ export interface CreateAppOptions {
   cloudinaryAdapterOverride?: CloudinaryStorageAdapter;
   geminiSmokeTestOverride?: (overrides?: GeminiSmokeTestOverrides) => Promise<GeminiSmokeTestResult>;
   pipelineEngineOverride?: PipelineEngine;
+  fluxProviderOverride?: FluxWorkersAiProvider;
+  imageQuotaLedgerOverride?: ImageQuotaLedger;
+  characterStoreOverride?: CharacterReferenceStore;
+  thumbnailServiceOverride?: ThumbnailStudioService;
   repoOverride?: StateRepository;
   loginMaxAttempts?: number;
   loginWindowMs?: number;
@@ -443,6 +479,10 @@ export function createApp(options: CreateAppOptions = {}) {
   const activeCloudflareAdapter = options.cloudflareAdapterOverride ?? cloudflareAdapter;
   const activeCloudinaryAdapter = options.cloudinaryAdapterOverride ?? new CloudinaryStorageAdapter();
   const activePipelineEngine = options.pipelineEngineOverride ?? defaultPipelineEngine;
+  const activeFluxProvider = options.fluxProviderOverride ?? defaultFluxProvider;
+  const activeImageQuotaLedger = options.imageQuotaLedgerOverride ?? defaultImageQuotaLedger;
+  const activeCharacterStore = options.characterStoreOverride ?? defaultCharacterStore;
+  const activeThumbnailService = options.thumbnailServiceOverride ?? defaultThumbnailService;
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
 
   const safeAudit = async (
@@ -503,7 +543,15 @@ export function createApp(options: CreateAppOptions = {}) {
     mutatingLimiter.recordFailure([key]);
     next();
   });
-  app.use(express.json({ limit: '512kb' }));
+  const defaultJsonParser = express.json({ limit: '512kb' });
+  const referenceUploadJsonParser = express.json({ limit: '8mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'POST' && /^\/api\/characters\/[^/]+\/references\/?$/.test(req.path)) {
+      referenceUploadJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // ------------------------------------------------------------------
   // Public liveness endpoint (zero secrets or infrastructure details)
@@ -2378,6 +2426,40 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(report);
   });
 
+  app.get('/api/capacity/cinematic', requireAuth, (req: Request, res: Response) => {
+    const report = calculateCinematicMonthlyCapacity({
+      episodesPerMonth: req.query.episodes ? Number(req.query.episodes) : 30,
+      episodeDurationMinutes: req.query.durationMinutes ? Number(req.query.durationMinutes) : 10,
+      shotsPer10MinEpisode: req.query.shotsPer10Min ? Number(req.query.shotsPer10Min) : 80,
+      avgImageSizeKb: req.query.avgImageKb ? Number(req.query.avgImageKb) : 380,
+    });
+    res.json(report);
+  });
+
+  app.get('/api/cinematic/movement-profiles', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      profiles: listMovementProfiles(),
+      parallaxNote: 'Flat single images use honest Ken Burns motion; true layered parallax activates only when >= 2 separate layer PNGs/masks are supplied.',
+    });
+  });
+
+  app.get('/api/tts/profiles', requireAuth, (_req: Request, res: Response) => {
+    res.json({
+      configured: isTtsConfigured(),
+      defaultLanguage: BANGLA_DEFAULT_LANGUAGE,
+      defaultLanguageByMode: DEFAULT_VOICE_LANGUAGE_BY_MODE,
+      supportedLanguages: listSupportedVoiceLanguages(),
+      defaultNarratorVoice: NARRATOR_DEFAULT_VOICE,
+      models: {
+        standard: 'gemini-3.8-flash-lite-tts',
+        expressive: 'gemini-3.8-flash-tts',
+      },
+      profiles: listBanglaDeliveryProfiles(),
+      banglaProfiles: listBanglaDeliveryProfiles(),
+      englishProfiles: ENGLISH_DELIVERY_PROFILES,
+    });
+  });
+
   app.get('/api/orchestration/queue', requireAuth, (_req: Request, res: Response) => {
     res.json({
       queue: defaultOrchestrationQueue.getSnapshot(),
@@ -2391,10 +2473,12 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     try {
+      const language = normalizeVoiceLanguage(safeString(req.body?.language, 16), '2d_cartoon');
       const manifest = await planCartoonEpisodeWithAi({
         prompt,
         genre: safeString(req.body?.genre, 60) || undefined,
         audience: safeString(req.body?.audience, 60) || undefined,
+        language,
         targetDurationSeconds: typeof req.body?.targetDurationSeconds === 'number' ? req.body.targetDurationSeconds : 600,
         sceneCount: typeof req.body?.sceneCount === 'number' ? req.body.sceneCount : undefined,
         width: typeof req.body?.width === 'number' ? Math.min(1920, Math.max(320, Math.round(req.body.width))) : 1280,
@@ -2404,7 +2488,7 @@ export function createApp(options: CreateAppOptions = {}) {
       await safeAudit(req, 'engine.2d.plan', {
         targetType: 'episode_manifest',
         targetId: manifest.id,
-        metadata: { sceneCount: manifest.scenes.length, targetDurationSeconds: manifest.targetDurationSeconds },
+        metadata: { sceneCount: manifest.scenes.length, targetDurationSeconds: manifest.targetDurationSeconds, language },
       });
       res.status(201).json({ manifest });
     } catch (err) {
@@ -2455,17 +2539,19 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     const settings = await repo.getSettings();
     try {
+      const language = normalizeVoiceLanguage(safeString(req.body?.language, 16), 'realistic_cinematic');
       const manifest = await planCinematicProject({
         prompt,
         providerId: (safeString(req.body?.providerId, 48) || 'gemini-omni-1.2-flash') as CinematicProviderId,
         aspectRatio: req.body?.aspectRatio === '9:16' ? '9:16' : '16:9',
+        language,
         targetDurationSeconds: typeof req.body?.targetDurationSeconds === 'number' ? req.body.targetDurationSeconds : 30,
         settings,
       });
       await safeAudit(req, 'engine.cinematic.plan', {
         targetType: 'cinematic_manifest',
         targetId: manifest.id,
-        metadata: { providerId: manifest.providerId, shotCount: manifest.shots.length, blocked: Boolean(manifest.blockedReason) },
+        metadata: { providerId: manifest.providerId, shotCount: manifest.shots.length, blocked: Boolean(manifest.blockedReason), language },
       });
       res.status(201).json({ manifest });
     } catch (err) {
@@ -2819,6 +2905,8 @@ export function createApp(options: CreateAppOptions = {}) {
     const cloudinaryCfg = activeCloudinaryAdapter.getConfiguration();
     const remote2d = getRemoteEpisodeRenderConfig();
     const publishing = getPublishingConfiguration();
+    const fluxConfig = activeFluxProvider.getConfiguration();
+    const fluxQuota = await activeImageQuotaLedger.getSummary();
     res.json({
       geminiConfigured: Boolean(normalizeGeminiApiKey(process.env.GEMINI_API_KEY)),
       ttsConfigured: isTtsConfigured(),
@@ -2834,6 +2922,10 @@ export function createApp(options: CreateAppOptions = {}) {
         paidApiCallsEnabled: settings.paidApiCallsEnabled,
         freeFirstOnly: settings.freeFirstOnly,
       }),
+      fluxImage: {
+        config: fluxConfig,
+        quota: fluxQuota,
+      },
       costProtection: settings,
     });
   }));
@@ -2950,6 +3042,22 @@ export function createApp(options: CreateAppOptions = {}) {
     const title = safeString(req.body?.title, 180) || safeString(rawPublish.title, 180) || prompt.slice(0, 96);
     const idempotencyKey = readIdempotencyKey(req) ?? undefined;
 
+    const rawEngine = safeString(req.body?.cinematicEngine, 40);
+    const cinematicEngine =
+      modeRaw === 'realistic_cinematic'
+        ? rawEngine === 'paid_ai_video'
+          ? 'paid_ai_video'
+          : rawEngine === 'still_image_cinematic'
+            ? 'still_image_cinematic'
+            : undefined
+        : undefined;
+    const rawIntensity = safeString(req.body?.movementIntensity, 20);
+    const movementIntensity =
+      rawIntensity === 'subtle' || rawIntensity === 'dynamic' || rawIntensity === 'balanced'
+        ? rawIntensity
+        : 'balanced';
+    const ttsLanguage = normalizeVoiceLanguage(safeString(req.body?.ttsLanguage, 16), modeRaw);
+
     const outcome = await activePipelineEngine.startProductionRun({
       ownerUserId: user.id,
       idempotencyKey,
@@ -2957,6 +3065,9 @@ export function createApp(options: CreateAppOptions = {}) {
       prompt,
       mode: modeRaw,
       cinematicProviderId: cinematicProviderId ?? undefined,
+      cinematicEngine,
+      movementIntensity,
+      ttsLanguage,
       durationSeconds,
       aspectRatio,
       resolution,
@@ -3330,6 +3441,605 @@ export function createApp(options: CreateAppOptions = {}) {
       throw err;
     }
   }));
+
+  // ------------------------------------------------------------------
+  // FLUX Image Generation Status & Quota Protection
+  // ------------------------------------------------------------------
+  app.get('/api/images/status', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const config = activeFluxProvider.getConfiguration();
+    const quota = await activeImageQuotaLedger.getSummary();
+    res.json({ config, quota });
+  }));
+
+  app.get('/api/images/usage', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const quota = await activeImageQuotaLedger.getSummary();
+    res.json(quota);
+  }));
+
+  app.patch(
+    '/api/images/quota',
+    requireAuth,
+    requireRole('admin'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const current = await activeImageQuotaLedger.getSettings();
+      const settings = await activeImageQuotaLedger.updateSettings({
+        budgetVerified:
+          typeof body.budgetVerified === 'boolean' ? body.budgetVerified : current.budgetVerified,
+        dailyRequestLimit:
+          typeof body.dailyRequestLimit === 'number' && Number.isFinite(body.dailyRequestLimit)
+            ? Math.max(0, Math.min(10000, Math.floor(body.dailyRequestLimit)))
+            : current.dailyRequestLimit,
+        monthlyRequestLimit:
+          typeof body.monthlyRequestLimit === 'number' && Number.isFinite(body.monthlyRequestLimit)
+            ? Math.max(0, Math.min(100000, Math.floor(body.monthlyRequestLimit)))
+            : current.monthlyRequestLimit,
+        maxConcurrentRequests:
+          typeof body.maxConcurrentRequests === 'number' && Number.isFinite(body.maxConcurrentRequests)
+            ? Math.max(1, Math.min(8, Math.floor(body.maxConcurrentRequests)))
+            : current.maxConcurrentRequests,
+        maxRetries:
+          typeof body.maxRetries === 'number' && Number.isFinite(body.maxRetries)
+            ? Math.max(0, Math.min(4, Math.floor(body.maxRetries)))
+            : current.maxRetries,
+        verifiedNote: typeof body.notes === 'string' ? safeString(body.notes, 300) : current.verifiedNote,
+        actorUserId: req.authSession!.user.id,
+      });
+      const quota = await activeImageQuotaLedger.getSummary();
+      await safeAudit(req, 'images.quota.update', {
+        targetType: 'image_quota_settings',
+        targetId: 'default',
+        metadata: {
+          budgetVerified: settings.budgetVerified,
+          dailyRequestLimit: settings.dailyRequestLimit,
+          monthlyRequestLimit: settings.monthlyRequestLimit,
+          maxConcurrentRequests: settings.maxConcurrentRequests,
+        },
+      });
+      res.json({ settings, quota });
+    }),
+  );
+
+  // ------------------------------------------------------------------
+  // Unified 10-Category Free-Tier Quota Governance
+  // ------------------------------------------------------------------
+  app.get('/api/quota/governance', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const governance = defaultQuotaGovernance;
+    const summary = await governance.getSummary(40);
+    const runs = await activePipelineEngine.listRuns();
+    const user = _req.authSession!.user;
+    const chars = await activeCharacterStore.listProfiles(user.id, true);
+    const thumbs = await defaultThumbnailService.listThumbnails({ ownerUserId: user.id, includeAll: true });
+
+    const cloudinaryTracked = CloudinaryStorageAdapter.summarizeTrackedUsage({
+      productionVideos: runs.map((r) => ({
+        sizeBytes: r.assets.cloudinary?.sizeBytes ?? 0,
+        uploaded: Boolean(r.assets.cloudinary?.uploaded),
+      })),
+      sceneImages: runs.flatMap((r) =>
+        (r.assets.sceneImages ?? []).map((img) => ({
+          sizeBytes: img.sizeBytes ?? 0,
+          status: img.status,
+        })),
+      ),
+      characterRefs: chars.flatMap((c) =>
+        c.references.map((ref) => ({
+          sizeBytes: ref.sizeBytes ?? 0,
+          status: ref.status,
+        })),
+      ),
+      thumbnails: thumbs.map((t) => ({
+        sizeBytes: t.sizeBytes ?? 0,
+        hasComposited: Boolean(t.compositedUrl || t.backgroundUrl),
+      })),
+    });
+
+    res.json({ ...summary, cloudinaryTracked });
+  }));
+
+  app.patch(
+    '/api/quota/governance',
+    requireAuth,
+    requireRole('admin'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const actorId = req.authSession!.user.id;
+      const governance: UnifiedQuotaGovernance = defaultQuotaGovernance;
+
+      if (typeof body.globalPaused === 'boolean') {
+        await governance.setGlobalPaused(body.globalPaused, actorId);
+      }
+
+      if (typeof body.category === 'string') {
+        const cat = body.category.trim() as QuotaCategory;
+        if (!(QUOTA_CATEGORIES as readonly string[]).includes(cat)) {
+          res.status(400).json({ error: `Invalid quota category: ${cat}` });
+          return;
+        }
+        await governance.updateCategoryConfig(
+          cat,
+          {
+            dailyLimit: typeof body.dailyLimit === 'number' && Number.isFinite(body.dailyLimit) ? body.dailyLimit : undefined,
+            monthlyLimit: typeof body.monthlyLimit === 'number' && Number.isFinite(body.monthlyLimit) ? body.monthlyLimit : undefined,
+            warningThresholdPercent:
+              typeof body.warningThresholdPercent === 'number' && Number.isFinite(body.warningThresholdPercent)
+                ? body.warningThresholdPercent
+                : undefined,
+            paused: typeof body.paused === 'boolean' ? body.paused : undefined,
+            verified: typeof body.verified === 'boolean' ? body.verified : undefined,
+            note: typeof body.note === 'string' ? safeString(body.note, 400) : undefined,
+          },
+          actorId,
+        );
+      }
+
+      const summary = await governance.getSummary(40);
+      await safeAudit(req, 'quota.governance.update', {
+        targetType: 'quota_governance',
+        targetId: typeof body.category === 'string' ? safeString(body.category, 64) : 'global',
+        metadata: {
+          globalPaused: summary.globalPaused,
+          category: typeof body.category === 'string' ? safeString(body.category, 64) : null,
+        },
+      });
+      res.json(summary);
+    }),
+  );
+
+  // ------------------------------------------------------------------
+  // Persistent Character Reference Library
+  // ------------------------------------------------------------------
+  app.get('/api/characters', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const profiles = await activeCharacterStore.listProfiles(user.id, user.role === 'admin');
+    res.json({ characters: profiles });
+  }));
+
+  app.get('/api/characters/:id', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const id = safeString(req.params.id, 120);
+    const profile = await activeCharacterStore.getProfileById(id);
+    if (!profile) {
+      res.status(404).json({ error: 'Character profile not found.' });
+      return;
+    }
+    const user = req.authSession!.user;
+    if (user.role !== 'admin' && profile.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    res.json({ character: profile });
+  }));
+
+  app.post(
+    '/api/characters',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const name = safeString(body.name, 80).trim();
+      if (!name) {
+        res.status(400).json({ error: 'Character name is required.' });
+        return;
+      }
+      const styleMode = body.styleMode === '2d_cartoon' ? '2d_cartoon' : 'realistic_cinematic';
+      const traitsRaw = (body.immutableTraits ?? {}) as Record<string, unknown>;
+      const voiceIdRaw = safeString(body.voiceId, 20);
+      const validVoices = new Set(['Kore', 'Puck', 'Charon', 'Zephyr', 'Fenrir']);
+      const voiceId = (validVoices.has(voiceIdRaw) ? voiceIdRaw : 'Kore') as
+        | 'Kore'
+        | 'Puck'
+        | 'Charon'
+        | 'Zephyr'
+        | 'Fenrir';
+
+      const profile = await activeCharacterStore.createProfile({
+        ownerUserId: req.authSession!.user.id,
+        name,
+        styleMode,
+        voiceId,
+        immutableTraits: {
+          canonicalAppearance: safeString(traitsRaw.canonicalAppearance ?? body.canonicalAppearance, 600),
+          facialStructure: safeString(traitsRaw.facialStructure ?? body.facialStructure, 300),
+          ageAppearance: safeString(traitsRaw.ageAppearance ?? body.ageAppearance, 120),
+          hairstyle: safeString(traitsRaw.hairstyle ?? body.hairstyle, 200),
+          eyeDescription: safeString(traitsRaw.eyeDescription ?? body.eyeDescription, 160),
+          fixedClothing: safeString(traitsRaw.fixedClothing ?? body.fixedClothing, 300),
+          accessories: safeString(traitsRaw.accessories ?? body.accessories, 200),
+          visualFeatures: safeString(traitsRaw.visualFeatures ?? body.visualFeatures, 260),
+        },
+      });
+      await safeAudit(req, 'character.create', {
+        targetType: 'character_profile',
+        targetId: profile.id,
+        metadata: { name: profile.name, styleMode: profile.styleMode },
+      });
+      res.status(201).json({ character: profile });
+    }),
+  );
+
+  app.post(
+    '/api/characters/:id/references',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const charId = safeString(req.params.id, 120);
+      const profile = await activeCharacterStore.getProfileById(charId);
+      if (!profile) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && profile.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const source = body.source === 'flux_generated' ? 'flux_generated' : 'upload';
+      const label = safeString(body.label, 80).trim() || (source === 'flux_generated' ? 'FLUX Reference Sheet' : 'Uploaded Reference');
+      const setPrimary = Boolean(body.setPrimary);
+
+      let imageBuffer: Buffer;
+      let contentType: 'image/png' | 'image/jpeg' | 'image/webp';
+      let width = 0;
+      let height = 0;
+      let promptUsed: string | null = null;
+
+      if (source === 'upload') {
+        const rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+        if (!rawBase64) {
+          res.status(400).json({ error: 'imageBase64 is required for reference uploads.' });
+          return;
+        }
+        const decoded = decodeBase64Image(rawBase64);
+        if (!decoded) {
+          res.status(400).json({ error: 'Invalid base64 image payload.' });
+          return;
+        }
+        if (decoded.length > MAX_REFERENCE_IMAGE_BYTES) {
+          res.status(413).json({ error: `Reference image exceeds maximum size of ${MAX_REFERENCE_IMAGE_BYTES} bytes.` });
+          return;
+        }
+        const declaredMime = typeof body.contentType === 'string' ? body.contentType : undefined;
+        const validated = validateImageBuffer(decoded, {
+          maxBytes: MAX_REFERENCE_IMAGE_BYTES,
+          declaredMimeType: declaredMime,
+          requirePositiveDimensions: true,
+        });
+        if (!validated.ok || !validated.mimeType) {
+          res.status(400).json({ error: validated.error ?? 'Invalid reference image format.' });
+          return;
+        }
+        imageBuffer = decoded;
+        contentType = validated.mimeType;
+        width = validated.width;
+        height = validated.height;
+      } else {
+        const extraPrompt = safeString(body.prompt, 600).trim();
+        const traits = profile.immutableTraits;
+        const generatedPrompt = [
+          profile.styleMode === '2d_cartoon'
+            ? 'Clean 2D animated character turnaround reference portrait, neutral studio background, even cel lighting.'
+            : 'Photorealistic studio character reference portrait, neutral soft backdrop, even natural lighting, sharp focus, front-facing head and shoulders.',
+          `Subject: ${profile.name}.`,
+          traits.canonicalAppearance,
+          traits.ageAppearance ? `Age appearance: ${traits.ageAppearance}.` : '',
+          traits.facialStructure ? `Face: ${traits.facialStructure}.` : '',
+          traits.hairstyle ? `Hair: ${traits.hairstyle}.` : '',
+          traits.eyeDescription ? `Eyes: ${traits.eyeDescription}.` : '',
+          traits.fixedClothing ? `Wearing: ${traits.fixedClothing}.` : '',
+          traits.accessories ? `Accessories: ${traits.accessories}.` : '',
+          traits.visualFeatures ? `Features: ${traits.visualFeatures}.` : '',
+          extraPrompt,
+          'NO text, NO labels, NO watermarks.',
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 1900);
+
+        promptUsed = generatedPrompt;
+        const requestId = `req_cref_${crypto.randomBytes(6).toString('hex')}`;
+        const gen = await activeFluxProvider.generateImage({
+          requestId,
+          idempotencyKey: `charref:${profile.id}:${crypto.createHash('sha256').update(generatedPrompt).digest('hex').slice(0, 16)}:${Date.now()}`,
+          actorUserId: user.id,
+          characterId: profile.id,
+          purpose: 'character_reference',
+          prompt: generatedPrompt,
+          width: 768,
+          height: 768,
+        });
+        if (!gen.ok || !gen.imageBuffer || !gen.imageInfo) {
+          const status = gen.quotaExhausted || gen.rateLimited ? 429 : gen.blocked ? 503 : 502;
+          res.status(status).json({ error: gen.error ?? 'FLUX reference generation failed.' });
+          return;
+        }
+        imageBuffer = gen.imageBuffer;
+        contentType = gen.imageInfo.mimeType ?? 'image/png';
+        width = gen.imageInfo.width;
+        height = gen.imageInfo.height;
+      }
+
+      const checksumSha256 = crypto.createHash('sha256').update(imageBuffer).digest('hex');
+      const existingDup = profile.references.find((r) => r.checksumSha256 === checksumSha256);
+      if (existingDup) {
+        res.json({ character: profile, reference: existingDup, deduplicated: true });
+        return;
+      }
+
+      const cloudCfg = activeCloudinaryAdapter.getConfiguration();
+      if (!cloudCfg.configured) {
+        res.status(503).json({
+          error: `Cloudinary is required for persistent character references. Missing: ${cloudCfg.missingEnvVars.join(', ')}`,
+        });
+        return;
+      }
+
+      const ext = contentType === 'image/jpeg' ? 'jpg' : contentType === 'image/webp' ? 'webp' : 'png';
+      const refKey = `frameforge/characters/${profile.id}/${checksumSha256.slice(0, 16)}.${ext}`;
+      const upload = await activeCloudinaryAdapter.uploadImageAsset({
+        namespace: 'characters',
+        key: refKey,
+        data: imageBuffer,
+        contentType,
+      });
+      if (!upload.ok || !upload.publicUrl) {
+        res.status(502).json({ error: upload.message || 'Cloudinary upload failed for character reference.' });
+        return;
+      }
+
+      const added = await activeCharacterStore.addReference({
+        characterId: profile.id,
+        ownerUserId: user.id,
+        label,
+        cloudinaryAssetId: upload.assetId ?? null,
+        cloudinaryPublicId: refKey,
+        secureUrl: upload.publicUrl,
+        checksumSha256,
+        contentType,
+        width,
+        height,
+        sizeBytes: imageBuffer.length,
+        source,
+        promptUsed,
+        setPrimary,
+      });
+
+      if (!added) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+
+      await safeAudit(req, 'character.reference.add', {
+        targetType: 'character_reference',
+        targetId: added.reference.id,
+        metadata: { characterId: profile.id, source, deduplicated: added.deduplicated },
+      });
+
+      res.status(added.deduplicated ? 200 : 201).json({
+        character: added.profile,
+        reference: added.reference,
+        deduplicated: added.deduplicated,
+      });
+    }),
+  );
+
+  app.post(
+    '/api/characters/:id/references/:refId/approve',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const charId = safeString(req.params.id, 120);
+      const refId = safeString(req.params.refId, 120);
+      const existing = await activeCharacterStore.getProfileById(charId);
+      if (!existing) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const updated = await activeCharacterStore.approveReference({
+        characterId: charId,
+        referenceId: refId,
+        approvedBy: user.id,
+        setPrimary: Boolean(body.setPrimary ?? true),
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Reference image not found.' });
+        return;
+      }
+      await safeAudit(req, 'character.reference.approve', {
+        targetType: 'character_reference',
+        targetId: refId,
+        metadata: { characterId: charId, setPrimary: Boolean(body.setPrimary ?? true) },
+      });
+      res.json({ character: updated });
+    }),
+  );
+
+  app.delete(
+    '/api/characters/:id/references/:refId',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const charId = safeString(req.params.id, 120);
+      const refId = safeString(req.params.refId, 120);
+      const existing = await activeCharacterStore.getProfileById(charId);
+      if (!existing) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      const result = await activeCharacterStore.deleteReference({
+        characterId: charId,
+        referenceId: refId,
+      });
+      if (!result.deleted) {
+        res.status(result.blockedByRuns.length > 0 ? 409 : 404).json({
+          error: result.error ?? 'Unable to delete reference image.',
+          blockedByRuns: result.blockedByRuns,
+        });
+        return;
+      }
+      await safeAudit(req, 'character.reference.delete', {
+        targetType: 'character_reference',
+        targetId: refId,
+        metadata: { characterId: charId },
+      });
+      res.json({ ok: true });
+    }),
+  );
+
+  // ------------------------------------------------------------------
+  // Thumbnail Studio (Gemini Director + FLUX + Separate SVG Overlay)
+  // ------------------------------------------------------------------
+  app.get('/api/thumbnails', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const productionRunId = safeString(req.query.productionRunId, 120).trim() || undefined;
+    const thumbnails = await activeThumbnailService.listThumbnails({
+      ownerUserId: user.id,
+      productionRunId,
+      includeAll: user.role === 'admin',
+    });
+    res.json({ thumbnails });
+  }));
+
+  app.post(
+    '/api/thumbnails/plan',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const title = safeString(body.title, 120).trim();
+      const prompt = safeString(body.prompt, 1500).trim();
+      if (!title || !prompt) {
+        res.status(400).json({ error: 'title and prompt are required.' });
+        return;
+      }
+      const style: ThumbnailStyle = body.style === '2d_cartoon' ? '2d_cartoon' : 'realistic_cinematic';
+      const thumbnail = await activeThumbnailService.planThumbnail({
+        ownerUserId: req.authSession!.user.id,
+        productionRunId: safeString(body.productionRunId, 120).trim() || null,
+        title,
+        prompt,
+        synopsis: safeString(body.synopsis, 1000).trim() || undefined,
+        style,
+        brandLabel: safeString(body.brandLabel, 32).trim() || undefined,
+      });
+      await safeAudit(req, 'thumbnail.plan', {
+        targetType: 'thumbnail_asset',
+        targetId: thumbnail.id,
+        metadata: { style, productionRunId: thumbnail.productionRunId },
+      });
+      res.status(201).json({ thumbnail });
+    }),
+  );
+
+  app.post(
+    '/api/thumbnails/generate',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const thumbnailId = safeString(body.thumbnailId, 120).trim() || undefined;
+      const style: ThumbnailStyle | undefined =
+        body.style === '2d_cartoon'
+          ? '2d_cartoon'
+          : body.style === 'realistic_cinematic'
+            ? 'realistic_cinematic'
+            : undefined;
+      const result = await activeThumbnailService.generateThumbnail({
+        ownerUserId: req.authSession!.user.id,
+        thumbnailId,
+        productionRunId: safeString(body.productionRunId, 120).trim() || null,
+        style,
+        headlineOverride: safeString(body.headline, 50).trim() || undefined,
+        brandLabel: safeString(body.brandLabel, 32).trim() || undefined,
+        promptOverride: safeString(body.prompt, 1800).trim() || undefined,
+        seed: typeof body.seed === 'number' && Number.isInteger(body.seed) && body.seed >= 0 ? body.seed : undefined,
+      });
+      await safeAudit(req, 'thumbnail.generate', {
+        targetType: 'thumbnail_asset',
+        targetId: result.record.id,
+        metadata: { ok: result.ok, status: result.record.status },
+      });
+      if (!result.ok) {
+        const status =
+          result.record.status === 'blocked_quota'
+            ? 429
+            : result.record.status === 'blocked_not_configured'
+              ? 503
+              : 502;
+        res.status(status).json({ error: result.error, thumbnail: result.record });
+        return;
+      }
+      res.json({ thumbnail: result.record });
+    }),
+  );
+
+  app.post(
+    '/api/thumbnails/:id/approve',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const id = safeString(req.params.id, 120);
+      const existing = await activeThumbnailService.getThumbnailById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Thumbnail not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      const approved = await activeThumbnailService.approveThumbnail({ id, approvedBy: user.id });
+      await safeAudit(req, 'thumbnail.approve', {
+        targetType: 'thumbnail_asset',
+        targetId: id,
+        metadata: { productionRunId: existing.productionRunId },
+      });
+      res.json({ thumbnail: approved });
+    }),
+  );
+
+  app.post(
+    '/api/thumbnails/:id/reject',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const id = safeString(req.params.id, 120);
+      const existing = await activeThumbnailService.getThumbnailById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Thumbnail not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rejected = await activeThumbnailService.rejectThumbnail({
+        id,
+        rejectedBy: user.id,
+        reason: safeString(body.reason, 300),
+      });
+      await safeAudit(req, 'thumbnail.reject', {
+        targetType: 'thumbnail_asset',
+        targetId: id,
+      });
+      res.json({ thumbnail: rejected });
+    }),
+  );
 
   app.use('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.' });

@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { estimateDialogueDurationSeconds, generateLipSyncCues } from './lipSync.ts';
+import {
+  DEFAULT_CARTOON_LANGUAGE,
+  buildScriptLanguageInstruction,
+  normalizeVoiceLanguage,
+  type SupportedVoiceLanguage,
+} from '../voiceLanguage.ts';
 import type {
   BackgroundPreset,
   CameraMoveType,
@@ -101,6 +107,7 @@ export interface PlanEpisodeInput {
   prompt: string;
   genre?: string;
   audience?: string;
+  language?: SupportedVoiceLanguage;
   targetDurationSeconds?: number; // Default 600s (10 minutes)
   sceneCount?: number;
   width?: number;
@@ -346,6 +353,7 @@ function normalizeManifest(
     synopsis: String(raw.synopsis ?? '').slice(0, 800),
     genre: (input.genre ?? 'family-adventure').slice(0, 60),
     audience: (input.audience ?? 'general').slice(0, 60),
+    language: normalizeVoiceLanguage(input.language ?? DEFAULT_CARTOON_LANGUAGE, '2d_cartoon'),
     fps,
     width,
     height,
@@ -382,10 +390,13 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
   }
   const targetSec = Math.max(15, Math.min(1800, Math.round(input.targetDurationSeconds ?? 600)));
   const sceneCount = input.sceneCount ?? Math.max(2, Math.min(24, Math.round(targetSec / 35)));
+  const language = normalizeVoiceLanguage(input.language ?? DEFAULT_CARTOON_LANGUAGE, '2d_cartoon');
+  const languageInstruction = buildScriptLanguageInstruction(language, '2d_cartoon');
 
   const systemInstruction = [
     'You are the showrunner and animation director for FrameForge, a 2D vector cartoon production engine powered by Synfig Studio.',
     'Produce structured JSON for an original animated episode with consistent recurring characters, clear visual staging, natural dialogue, expressions, limb actions, camera moves, transitions, and audio mood cues.',
+    languageInstruction,
     'Allowed backgroundPreset values: studio_dusk, sunny_park, cozy_room, night_street, classroom, mountain_path.',
     'Allowed expression values: neutral, happy, sad, angry, surprised, thinking.',
     'Allowed action values: idle, walk_in_left, walk_in_right, wave, talk, point, celebrate, exit_left, exit_right.',
@@ -401,6 +412,7 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
     `Story prompt: ${input.prompt.trim().slice(0, 1200)}`,
     `Genre: ${input.genre ?? 'family-adventure'}`,
     `Audience: ${input.audience ?? 'general'}`,
+    `Selected episode language: ${language === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD / বাংলা)'}`,
     `Target duration: ${targetSec} seconds across ${sceneCount} scenes (average ~${Math.round(targetSec / sceneCount)}s per scene).`,
     'Ensure character IDs in scenes exactly match character IDs defined in the characters array.',
   ].join('\n');

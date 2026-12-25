@@ -11,6 +11,18 @@
  * using exact workflow, branch, event, job_id title, and artifact name checks.
  */
 
+export interface WorkersAiBinding {
+  run: (
+    model: string,
+    inputs: {
+      multipart: {
+        body: ReadableStream<Uint8Array> | null;
+        contentType: string;
+      };
+    },
+  ) => Promise<unknown>;
+}
+
 export interface CloudflareWorkerEnv {
   // Server-side secrets (configured via `wrangler secret put` — NEVER in frontend code)
   GITHUB_TOKEN?: string;
@@ -22,9 +34,20 @@ export interface CloudflareWorkerEnv {
   GITHUB_WORKFLOW_FILE?: string;
   GITHUB_BRANCH?: string;
 
+  // Optional Workers AI binding configured via [ai] binding = "AI" in wrangler.toml
+  AI?: WorkersAiBinding;
+
   // Comma-separated allowlist of exact dashboard origins (e.g. "https://app.example.com")
   ALLOWED_ORIGINS?: string;
 }
+
+export const FLUX_WORKERS_AI_MODEL = '@cf/black-forest-labs/flux-2-klein-4b';
+const MAX_AI_MULTIPART_BYTES = 22 * 1024 * 1024;
+const MAX_AI_REFERENCE_IMAGES = 4;
+const MAX_AI_SINGLE_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_AI_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MIN_AI_DIM = 256;
+const MAX_AI_DIM = 1536;
 
 export const API_VERSION = '2.0.0';
 const MAX_REQUEST_BYTES = 64 * 1024;
@@ -376,6 +399,8 @@ export async function handleWorkerRequest(
         api_version: API_VERSION,
         github_configured: cfg.githubConfigured,
         auth_configured: cfg.authConfigured,
+        ai_configured: Boolean(env.AI && typeof env.AI.run === 'function'),
+        ai_model: FLUX_WORKERS_AI_MODEL,
         cors_configured: cfg.allowedOrigins.length > 0,
         missing_config: cfg.missing,
         target: cfg.owner && cfg.repo
@@ -403,6 +428,212 @@ export async function handleWorkerRequest(
     const auth = await verifyAuth(request, cfg);
     if (!auth.ok) {
       return jsonResponse({ error: auth.message }, auth.status, corsHeaders);
+    }
+  }
+
+  // 1b. POST /api/ai/image — Dedicated FLUX 2 Klein 4B image endpoint (separate from 2D GitHub bridge)
+  if (request.method === 'POST' && pathname === '/api/ai/image') {
+    if (!env.AI || typeof env.AI.run !== 'function') {
+      return jsonResponse(
+        {
+          error: 'Cloudflare Workers AI binding (env.AI) is not configured on this Worker.',
+          code: 'ai_binding_missing',
+          model: FLUX_WORKERS_AI_MODEL,
+        },
+        503,
+        corsHeaders,
+      );
+    }
+
+    const reqContentType = (request.headers.get('Content-Type') ?? '').toLowerCase();
+    if (!reqContentType.includes('multipart/form-data')) {
+      return jsonResponse(
+        { error: 'Expected multipart/form-data request for FLUX 2 Klein 4B.' },
+        400,
+        corsHeaders,
+      );
+    }
+
+    const declaredLen = Number(request.headers.get('Content-Length') ?? '0');
+    if (declaredLen > MAX_AI_MULTIPART_BYTES) {
+      return jsonResponse(
+        { error: `Multipart payload exceeds maximum allowed size (${MAX_AI_MULTIPART_BYTES} bytes).` },
+        413,
+        corsHeaders,
+      );
+    }
+
+    let incomingForm: FormData;
+    try {
+      incomingForm = await request.formData();
+    } catch {
+      return jsonResponse({ error: 'Invalid multipart/form-data payload.' }, 400, corsHeaders);
+    }
+
+    const requestedModel = String(incomingForm.get('model') ?? FLUX_WORKERS_AI_MODEL).trim();
+    if (requestedModel !== FLUX_WORKERS_AI_MODEL) {
+      return jsonResponse(
+        {
+          error: `Unsupported model "${requestedModel.slice(0, 80)}". Only ${FLUX_WORKERS_AI_MODEL} is allowlisted.`,
+        },
+        400,
+        corsHeaders,
+      );
+    }
+
+    const prompt = String(incomingForm.get('prompt') ?? '').trim();
+    if (!prompt || prompt.length > 2000) {
+      return jsonResponse(
+        { error: 'Field "prompt" is required and must be between 1 and 2000 characters.' },
+        400,
+        corsHeaders,
+      );
+    }
+
+    const parseDim = (field: string, fallback: number): number | null => {
+      const raw = incomingForm.get(field);
+      if (raw === null || String(raw).trim() === '') return fallback;
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return null;
+      const rounded = Math.round(num);
+      if (rounded < MIN_AI_DIM || rounded > MAX_AI_DIM) return null;
+      return rounded;
+    };
+
+    const width = parseDim('width', 1024);
+    const height = parseDim('height', 576);
+    if (width === null || height === null) {
+      return jsonResponse(
+        { error: `Dimensions must be numbers between ${MIN_AI_DIM} and ${MAX_AI_DIM}.` },
+        400,
+        corsHeaders,
+      );
+    }
+
+    // Disallow unsupported `steps` parameter (flux-2-klein-4b uses fixed 4-step distilled inference).
+    if (incomingForm.has('steps') && String(incomingForm.get('steps') ?? '').trim() !== '') {
+      return jsonResponse(
+        { error: `${FLUX_WORKERS_AI_MODEL} uses fixed 4-step inference; "steps" cannot be overridden.` },
+        400,
+        corsHeaders,
+      );
+    }
+
+    const forwardForm = new FormData();
+    forwardForm.append('prompt', prompt);
+    forwardForm.append('width', String(width));
+    forwardForm.append('height', String(height));
+
+    const seedRaw = incomingForm.get('seed');
+    if (seedRaw !== null && String(seedRaw).trim() !== '') {
+      const seedNum = Number(seedRaw);
+      if (!Number.isInteger(seedNum) || seedNum < 0 || seedNum > 2_147_483_647) {
+        return jsonResponse({ error: 'Field "seed" must be a non-negative 32-bit integer.' }, 400, corsHeaders);
+      }
+      forwardForm.append('seed', String(seedNum));
+    }
+
+    // Validate up to 4 optional reference images: input_image_0 .. input_image_3
+    let refCount = 0;
+    for (const [key, value] of incomingForm.entries()) {
+      if (!key.startsWith('input_image_')) continue;
+      const match = /^input_image_([0-3])$/.exec(key);
+      if (!match) {
+        return jsonResponse(
+          { error: `Invalid reference image field "${key}". Only input_image_0 through input_image_3 are allowed (max ${MAX_AI_REFERENCE_IMAGES}).` },
+          400,
+          corsHeaders,
+        );
+      }
+      if (typeof value === 'string') {
+        return jsonResponse({ error: `Field "${key}" must be an image file upload.` }, 400, corsHeaders);
+      }
+      const mime = (value.type || '').toLowerCase().replace('image/jpg', 'image/jpeg');
+      if (!ALLOWED_AI_IMAGE_TYPES.has(mime)) {
+        return jsonResponse(
+          { error: `Reference image "${key}" has unsupported MIME type "${mime || 'unknown'}". Allowed: image/png, image/jpeg, image/webp.` },
+          400,
+          corsHeaders,
+        );
+      }
+      if (value.size <= 0 || value.size > MAX_AI_SINGLE_IMAGE_BYTES) {
+        return jsonResponse(
+          { error: `Reference image "${key}" size (${value.size} bytes) must be between 1 and ${MAX_AI_SINGLE_IMAGE_BYTES} bytes.` },
+          400,
+          corsHeaders,
+        );
+      }
+      forwardForm.append(key, value, value.name || `${key}.png`);
+      refCount += 1;
+    }
+    if (refCount > MAX_AI_REFERENCE_IMAGES) {
+      return jsonResponse(
+        { error: `At most ${MAX_AI_REFERENCE_IMAGES} reference images are permitted.` },
+        400,
+        corsHeaders,
+      );
+    }
+
+    try {
+      const formResponse = new Response(forwardForm);
+      const multipartContentType = formResponse.headers.get('content-type') ?? 'multipart/form-data';
+      const rawOutput = (await env.AI.run(FLUX_WORKERS_AI_MODEL, {
+        multipart: {
+          body: formResponse.body,
+          contentType: multipartContentType,
+        },
+      })) as {
+        image?: unknown;
+        result?: { image?: unknown; usage?: Record<string, unknown> };
+        usage?: Record<string, unknown>;
+      } | null;
+
+      const imageBase64 =
+        typeof rawOutput?.image === 'string'
+          ? rawOutput.image
+          : typeof rawOutput?.result?.image === 'string'
+            ? rawOutput.result.image
+            : '';
+
+      if (!imageBase64.trim()) {
+        return jsonResponse(
+          { error: 'Workers AI returned an empty or missing image payload.', code: 'empty_ai_image' },
+          502,
+          corsHeaders,
+        );
+      }
+
+      const usage = rawOutput?.usage ?? rawOutput?.result?.usage ?? null;
+      return jsonResponse(
+        {
+          ok: true,
+          model: FLUX_WORKERS_AI_MODEL,
+          image: imageBase64,
+          reference_count: refCount,
+          width,
+          height,
+          usage: usage && typeof usage === 'object' ? usage : null,
+        },
+        200,
+        corsHeaders,
+      );
+    } catch (error) {
+      const rawMsg = error instanceof Error ? error.message : 'Workers AI invocation failed.';
+      const lower = rawMsg.toLowerCase();
+      const isRateOrQuota =
+        lower.includes('429') ||
+        lower.includes('rate limit') ||
+        lower.includes('quota') ||
+        lower.includes('neuron') ||
+        lower.includes('exceeded');
+      return jsonResponse(
+        {
+          error: redactSecrets(`Workers AI error: ${rawMsg.slice(0, 260)}`, cfg),
+          code: isRateOrQuota ? 'quota_or_rate_limited' : 'ai_provider_error',
+        },
+        isRateOrQuota ? 429 : 502,
+        corsHeaders,
+      );
     }
   }
 

@@ -53,6 +53,10 @@ export function ProductionStudioPage({
   const [mode, setMode] = useState<ProductionMode>('2d_cartoon');
   const [cinematicProviderId, setCinematicProviderId] =
     useState<CinematicProviderId>('gemini-omni-1.2-flash');
+  const [cinematicEngine, setCinematicEngine] = useState<'still_image_cinematic' | 'paid_ai_video'>('still_image_cinematic');
+  const [movementIntensity, setMovementIntensity] = useState<'subtle' | 'balanced' | 'dynamic'>('balanced');
+  const [cartoonLanguage, setCartoonLanguage] = useState<'bn-BD' | 'en-US'>('bn-BD');
+  const [cinematicLanguage, setCinematicLanguage] = useState<'en-US' | 'bn-BD'>('en-US');
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [durationSeconds, setDurationSeconds] = useState<number>(30);
@@ -223,6 +227,9 @@ export function ProductionStudioPage({
         prompt: prompt.trim(),
         mode,
         cinematicProviderId: mode === 'realistic_cinematic' ? cinematicProviderId : null,
+        cinematicEngine: mode === 'realistic_cinematic' ? cinematicEngine : undefined,
+        movementIntensity: mode === 'realistic_cinematic' ? movementIntensity : undefined,
+        ttsLanguage: mode === '2d_cartoon' ? cartoonLanguage : cinematicLanguage,
         durationSeconds,
         aspectRatio,
         resolution,
@@ -408,50 +415,156 @@ export function ProductionStudioPage({
           </div>
         </div>
 
-        {/* Optional Realistic Provider Picker */}
-        {mode === 'realistic_cinematic' && (
-          <div className="p-4 rounded-xl bg-[#090D16] border border-[#241E42] space-y-3">
+        {/* 2D Cartoon Voice & Script Language Selector */}
+        {mode === '2d_cartoon' && (
+          <div className="p-4 rounded-xl bg-[#090D16] border border-[#1C2C4A] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor="cinematic-provider"
-                className="text-xs font-semibold uppercase tracking-wider text-[#C4B5FD]"
-              >
-                Photorealistic Video Provider
-              </label>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#93C5FD]">
+                Voice &amp; Script Language
+              </span>
+              <span className="text-xs font-mono text-[#CBD5E1]">
+                Selected: {cartoonLanguage === 'bn-BD' ? 'Bangla (বাংলা)' : 'English (en-US)'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="2D Cartoon Language">
               <button
                 type="button"
-                onClick={() => onNavigate('settings')}
-                className="text-xs text-[#60A5FA] hover:underline cursor-pointer"
+                role="radio"
+                aria-checked={cartoonLanguage === 'bn-BD'}
+                onClick={() => setCartoonLanguage('bn-BD')}
+                className={`min-h-[42px] px-3 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                  cartoonLanguage === 'bn-BD'
+                    ? 'border-[#3B82F6] bg-[#132342] text-[#F8FAFC]'
+                    : 'border-[#1E2A40] bg-[#0D121E] text-[#94A3B8] hover:border-[#334155]'
+                }`}
               >
-                Review cost approval in Settings
+                Bangla (বাংলা)
+                <span className="block text-[10px] font-normal text-[#93C5FD] mt-0.5">
+                  Default
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={cartoonLanguage === 'en-US'}
+                onClick={() => setCartoonLanguage('en-US')}
+                className={`min-h-[42px] px-3 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                  cartoonLanguage === 'en-US'
+                    ? 'border-[#3B82F6] bg-[#132342] text-[#F8FAFC]'
+                    : 'border-[#1E2A40] bg-[#0D121E] text-[#94A3B8] hover:border-[#334155]'
+                }`}
+              >
+                English
+                <span className="block text-[10px] font-normal text-[#94A3B8] mt-0.5">
+                  en-US · Native script
+                </span>
               </button>
             </div>
-            <select
-              id="cinematic-provider"
-              value={cinematicProviderId}
-              onChange={(e) => setCinematicProviderId(e.target.value as CinematicProviderId)}
-              className="w-full min-h-[44px] px-3 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
-            >
-              {(capabilities?.cinematicProviders ?? []).map((p) => (
-                <option key={p.providerId} value={p.providerId}>
-                  {p.displayName} ({p.modelName}) —{' '}
-                  {p.availability === 'ready_paid_approved'
-                    ? 'Ready'
-                    : p.availability === 'paid_only_blocked'
-                      ? 'Paid Approval Required'
-                      : `Missing: ${p.missingEnvVars.join(', ') || 'Credentials'}`}
-                </option>
-              ))}
-            </select>
-            {selectedCinematicCapability && selectedCinematicCapability.availability !== 'ready_paid_approved' && (
-              <div className="flex items-start gap-2 text-xs text-[#FCD34D]">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>
-                  {selectedCinematicCapability.availability === 'not_configured'
-                    ? `${selectedCinematicCapability.displayName} is missing server credentials (${selectedCinematicCapability.missingEnvVars.join(', ')}). Runs started now will run Story, Script & Storyboard planning and then block cleanly at Video Generation without fabricating footage.`
-                    : `${selectedCinematicCapability.displayName} requires explicit admin paid-credit approval in Settings before video generation executes.`}
-                </span>
+            <p className="text-[11px] text-[#94A3B8]">
+              {cartoonLanguage === 'en-US'
+                ? 'Applies natural English narration, character dialogue, voiceovers, subtitles, script planning, and Gemini TTS (not word-for-word Bangla translation).'
+                : 'Preserves default Bangladeshi Bangla narration, character dialogue, voiceovers, subtitles, script planning, and Gemini TTS.'}
+            </p>
+          </div>
+        )}
+
+        {/* Optional Realistic Engine & Provider Picker */}
+        {mode === 'realistic_cinematic' && (
+          <div className="p-4 rounded-xl bg-[#090D16] border border-[#241E42] space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label htmlFor="cinematic-engine" className="text-[11px] font-semibold uppercase tracking-wider text-[#C4B5FD]">
+                  Motion Engine
+                </label>
+                <select
+                  id="cinematic-engine"
+                  value={cinematicEngine}
+                  onChange={(e) => setCinematicEngine(e.target.value as 'still_image_cinematic' | 'paid_ai_video')}
+                  className="w-full min-h-[40px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+                >
+                  <option value="still_image_cinematic">FLUX + Ken Burns Motion ($0 AI video)</option>
+                  <option value="paid_ai_video">Paid AI Video Provider (Blocked)</option>
+                </select>
               </div>
+              <div className="space-y-1">
+                <label htmlFor="movement-intensity" className="text-[11px] font-semibold uppercase tracking-wider text-[#C4B5FD]">
+                  Movement Intensity
+                </label>
+                <select
+                  id="movement-intensity"
+                  value={movementIntensity}
+                  onChange={(e) => setMovementIntensity(e.target.value as 'subtle' | 'balanced' | 'dynamic')}
+                  className="w-full min-h-[40px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+                >
+                  <option value="subtle">Subtle (Calm)</option>
+                  <option value="balanced">Balanced (Default)</option>
+                  <option value="dynamic">Dynamic (Energetic)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="tts-language" className="text-[11px] font-semibold uppercase tracking-wider text-[#C4B5FD]">
+                  Voice &amp; Script Language
+                </label>
+                <select
+                  id="tts-language"
+                  value={cinematicLanguage}
+                  onChange={(e) => setCinematicLanguage(e.target.value as 'en-US' | 'bn-BD')}
+                  className="w-full min-h-[40px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+                >
+                  <option value="en-US">English (en-US) — Default</option>
+                  <option value="bn-BD">Bangla (বাংলা / bn-BD)</option>
+                </select>
+              </div>
+            </div>
+            {cinematicEngine === 'still_image_cinematic' ? (
+              <p className="text-xs text-[#94A3B8]">
+                Animates FLUX still images using honest FFmpeg Ken Burns motion (true layered parallax activates only when separate foreground/midground/background PNG layers are provided). Moving-human AI video remains disabled.
+              </p>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label
+                    htmlFor="cinematic-provider"
+                    className="text-xs font-semibold uppercase tracking-wider text-[#C4B5FD]"
+                  >
+                    Photorealistic Video Provider
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('settings')}
+                    className="text-xs text-[#60A5FA] hover:underline cursor-pointer"
+                  >
+                    Review cost approval in Settings
+                  </button>
+                </div>
+                <select
+                  id="cinematic-provider"
+                  value={cinematicProviderId}
+                  onChange={(e) => setCinematicProviderId(e.target.value as CinematicProviderId)}
+                  className="w-full min-h-[44px] px-3 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+                >
+                  {(capabilities?.cinematicProviders ?? []).map((p) => (
+                    <option key={p.providerId} value={p.providerId}>
+                      {p.displayName} ({p.modelName}) —{' '}
+                      {p.availability === 'ready_paid_approved'
+                        ? 'Ready'
+                        : p.availability === 'paid_only_blocked'
+                          ? 'Paid Approval Required'
+                          : `Missing: ${p.missingEnvVars.join(', ') || 'Credentials'}`}
+                    </option>
+                  ))}
+                </select>
+                {selectedCinematicCapability && selectedCinematicCapability.availability !== 'ready_paid_approved' && (
+                  <div className="flex items-start gap-2 text-xs text-[#FCD34D]">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      {selectedCinematicCapability.availability === 'not_configured'
+                        ? `${selectedCinematicCapability.displayName} is missing server credentials (${selectedCinematicCapability.missingEnvVars.join(', ')}). Runs started now will run Story, Script & Storyboard planning and then block cleanly at Video Generation without fabricating footage.`
+                        : `${selectedCinematicCapability.displayName} requires explicit admin paid-credit approval in Settings before video generation executes.`}
+                    </span>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

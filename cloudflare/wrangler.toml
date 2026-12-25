@@ -19,6 +19,15 @@ GITHUB_BRANCH = "main"
 # ALLOWED_ORIGINS = "https://your-dashboard.example.com"
 
 # ------------------------------------------------------------------
+# Workers AI binding for Realistic Cinematic FLUX 2 Klein 4B
+# Model allowlist: @cf/black-forest-labs/flux-2-klein-4b
+# Uncomment after confirming Workers AI Free allowance in your
+# Cloudflare Dashboard (Workers & Pages -> frameforge-api -> Bindings):
+# [ai]
+# binding = "AI"
+# ------------------------------------------------------------------
+
+# ------------------------------------------------------------------
 # Optional future persistence & queueing (DO NOT ENABLE AUTOMATICALLY)
 # Some features require paid Cloudflare plans or explicit approval:
 # - Cloudflare D1 (persistent job metadata)

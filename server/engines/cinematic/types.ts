@@ -35,6 +35,38 @@ export interface CinematicCharacterSheet {
   appearanceAnchor: string;
   lightingStyle: string;
   voiceId: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  characterProfileId?: string | null;
+  primaryReferenceId?: string | null;
+  approvedReferenceIds?: string[];
+  immutableTraits?: {
+    canonicalAppearance: string;
+    facialStructure: string;
+    ageAppearance: string;
+    hairstyle: string;
+    eyeDescription: string;
+    fixedClothing: string;
+    accessories: string;
+    visualFeatures: string;
+  };
+}
+
+export interface GeneratedShotImageAsset {
+  requestId: string;
+  providerId: string;
+  modelId: string;
+  cloudinaryAssetId: string | null;
+  cloudinaryPublicId: string;
+  secureUrl: string;
+  checksumSha256: string;
+  contentType: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  promptUsed: string;
+  referenceIdsUsed: string[];
+  usageSource: 'provider_reported' | 'estimated_unreported';
+  neuronsUsed: number | null;
+  generatedAt: string;
 }
 
 export interface CinematicShotPlan {
@@ -51,8 +83,9 @@ export interface CinematicShotPlan {
   negativePrompt: string;
   dialogueText: string;
   speakerId: string | null;
-  status: 'planned' | 'blocked_paid_required' | 'blocked_not_configured' | 'generating' | 'generated' | 'failed';
+  status: 'planned' | 'blocked_paid_required' | 'blocked_not_configured' | 'blocked_quota' | 'generating' | 'generated' | 'failed';
   outputClipPath?: string | null;
+  generatedImage?: GeneratedShotImageAsset | null;
   errorMessage?: string | null;
 }
 
@@ -63,6 +96,7 @@ export interface CinematicProjectManifest {
   title: string;
   logline: string;
   aspectRatio: '16:9' | '9:16';
+  language?: 'bn-BD' | 'en-US';
   targetDurationSeconds: number;
   providerId: CinematicProviderId;
   characters: CinematicCharacterSheet[];

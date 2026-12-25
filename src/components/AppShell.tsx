@@ -5,13 +5,14 @@ import {
   FlaskConical,
   HardDrive,
   History,
+  Image,
   LayoutDashboard,
   ListChecks,
   LogOut,
   Menu,
   RefreshCw,
   Settings,
-  Sparkles,
+  Users,
   X,
 } from 'lucide-react';
 import type { AuthUser } from '../lib/api';
@@ -28,6 +29,8 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { id: 'studio', label: 'Storyboard Studio', shortLabel: 'Studio', icon: Clapperboard },
   { id: 'productions', label: 'Productions', shortLabel: 'Runs', icon: Film },
+  { id: 'characters', label: 'Characters', shortLabel: 'Chars', icon: Users },
+  { id: 'thumbnails', label: 'Thumbnail Studio', shortLabel: 'Thumbs', icon: Image },
   { id: 'overview', label: 'Overview', shortLabel: 'Overview', icon: LayoutDashboard },
   { id: 'modes', label: 'Production Modes', shortLabel: 'Modes', icon: Clapperboard },
   { id: 'test-lab', label: 'Engine Test Lab', shortLabel: 'Test Lab', icon: FlaskConical },

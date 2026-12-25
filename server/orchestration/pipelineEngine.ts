@@ -9,6 +9,34 @@ import type { CharacterDesign, DialogueLine, EpisodeManifest } from '../engines/
 import { planCinematicProject } from '../engines/cinematic/orchestrator.ts';
 import { getCinematicProvider } from '../engines/cinematic/providers.ts';
 import type { CinematicProjectManifest, CinematicProviderId } from '../engines/cinematic/types.ts';
+import {
+  CharacterReferenceStore,
+  buildConsistentShotPrompt,
+  defaultCharacterStore,
+} from '../engines/cinematic/characterStore.ts';
+import {
+  assembleCinematicEpisode,
+  buildShotMovementPlan,
+  renderCinematicShotClip,
+} from '../engines/cinematic/movementEngine.ts';
+import {
+  DEFAULT_NARRATOR_VOICE,
+  buildVoiceDirectionForLanguage,
+  formatSubtitlesSrt,
+  normalizeVoiceLanguage,
+  type SupportedVoiceLanguage,
+} from '../engines/voiceLanguage.ts';
+import { runCinematicQualityChecks } from '../engines/cinematic/qualityControl.ts';
+import { FluxWorkersAiProvider, defaultFluxProvider } from '../engines/images/fluxProvider.ts';
+import {
+  FLUX_MODEL_ID,
+  FLUX_PROVIDER_ID,
+  MAX_FLUX_REFERENCE_IMAGES,
+  MAX_REFERENCE_IMAGE_BYTES,
+  type AllowedImageMimeType,
+  type FluxReferenceImageInput,
+} from '../engines/images/types.ts';
+import { validateImageBuffer } from '../engines/images/validation.ts';
 import { getRepository } from '../db/index.ts';
 import type { StateRepository } from '../db/repository.ts';
 import { executePublishJob, type PublishDestinationResult, type PublishPlatform } from '../publishing/service.ts';
@@ -21,6 +49,7 @@ import { defaultOrchestrationQueue, type OrchestrationQueue } from './queue.ts';
 import { ProductionRunStore, defaultProductionStore } from './productionStore.ts';
 import { dispatchAndAwaitRemote2dEpisodeRender } from './remoteRender.ts';
 import type {
+  CharacterRefAssetSummary,
   FinalCompletionReport,
   PipelineLogEntry,
   PipelinePublishConfig,
@@ -28,6 +57,7 @@ import type {
   PipelineStageState,
   ProductionRun,
   ProductionStoryboard,
+  SceneImageAssetSummary,
   StartProductionRunInput,
   VoiceAssetSummary,
 } from './types.ts';
@@ -51,6 +81,7 @@ export interface PipelineRuntimeDeps {
   backoffBaseMs: number;
   plan2d: (input: {
     prompt: string;
+    language?: SupportedVoiceLanguage;
     targetDurationSeconds: number;
     width: number;
     height: number;
@@ -60,6 +91,7 @@ export interface PipelineRuntimeDeps {
     prompt: string;
     providerId?: CinematicProviderId;
     aspectRatio?: '16:9' | '9:16';
+    language?: SupportedVoiceLanguage;
     targetDurationSeconds?: number;
     settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
   }) => Promise<CinematicProjectManifest>;
@@ -110,6 +142,28 @@ export interface PipelineRuntimeDeps {
     transient?: boolean;
     blocked?: boolean;
   }>;
+  characterStore?: CharacterReferenceStore;
+  fluxProvider?: FluxWorkersAiProvider;
+  uploadImageToCloudinary?: (input: {
+    namespace: 'productions';
+    key: string;
+    data: Buffer;
+    contentType: string;
+  }) => Promise<{
+    ok: boolean;
+    blocked?: boolean;
+    transient?: boolean;
+    assetId: string | null;
+    publicUrl: string | null;
+    checksumSha256: string;
+    sizeBytes: number;
+    error: string | null;
+  }>;
+  downloadReferenceImage?: (input: {
+    secureUrl: string;
+    publicId: string;
+    expectedSha256?: string;
+  }) => Promise<{ ok: boolean; data: Buffer | null; contentType: AllowedImageMimeType | null; error: string | null }>;
 }
 
 const VALID_RESOLUTIONS: Record<string, { width: number; height: number; aspectRatio: '16:9' | '9:16' }> = {
@@ -144,6 +198,9 @@ export function getExpectedStageDurationMs(
     case 'animation_rendering':
     case 'video_generation':
       return Math.max(180_000, Math.round(durationSeconds * 12_000));
+    case 'image_generation':
+      return Math.max(120_000, Math.round(durationSeconds * 4_000));
+    case 'character_reference_prep':
     case 'story_generation':
     case 'character_asset_prep':
     case 'voice_generation':
@@ -244,16 +301,21 @@ export function buildStagePlan(
     stage(3, 'script_preparation', 'Script Preparation', 'planning', ['story_generation']),
     stage(4, 'storyboard_creation', 'Storyboard Creation', 'planning', ['script_preparation']),
     stage(5, 'scene_planning', 'Scene & Shot Planning', 'planning', ['storyboard_creation']),
-    stage(6, 'voice_generation', 'Voiceover Generation', 'assets', ['scene_planning']),
-    stage(7, 'video_generation', 'Photorealistic Video Generation', 'render', ['scene_planning', 'voice_generation']),
-    stage(8, 'audio_mixing', 'Audio Mixing', 'render', ['video_generation']),
-    stage(9, 'video_assembly', 'Video Assembly (FFmpeg)', 'render', ['audio_mixing']),
-    stage(10, 'quality_verification', 'Quality Verification (FFprobe)', 'qa_storage', ['video_assembly']),
-    stage(11, 'cloudinary_upload', 'Cloudinary Upload', 'qa_storage', ['quality_verification']),
+    stage(6, 'character_reference_prep', 'Character Reference Prep', 'assets', ['scene_planning']),
+    stage(7, 'voice_generation', 'Voiceover Generation', 'assets', ['scene_planning']),
+    stage(8, 'image_generation', 'FLUX Scene Image Generation', 'render', ['character_reference_prep']),
+    stage(9, 'video_generation', 'Photorealistic Video Generation', 'render', [
+      'image_generation',
+      'voice_generation',
+    ]),
+    stage(10, 'audio_mixing', 'Audio Mixing', 'render', ['video_generation']),
+    stage(11, 'video_assembly', 'Video Assembly (FFmpeg)', 'render', ['audio_mixing']),
+    stage(12, 'quality_verification', 'Quality Verification (FFprobe)', 'qa_storage', ['video_assembly']),
+    stage(13, 'cloudinary_upload', 'Cloudinary Upload', 'qa_storage', ['quality_verification']),
   ];
 
   const finalDeps: PipelineStageId[] = ['cloudinary_upload'];
-  let order = 12;
+  let order = 14;
   if (hasSocial) {
     cinematicList.push(
       stage(order++, 'owner_approval', 'Video Preview & Owner Approval', 'qa_storage', [
@@ -367,6 +429,7 @@ function buildStoryboardFrom2d(manifest: EpisodeManifest): ProductionStoryboard 
     title: manifest.title,
     synopsis: manifest.synopsis,
     mode: '2d_cartoon',
+    language: normalizeVoiceLanguage(manifest.language, '2d_cartoon'),
     targetDurationSeconds: manifest.targetDurationSeconds,
     sceneCount: scenes.length,
     characters: manifest.characters.map((c) => ({
@@ -417,6 +480,7 @@ function buildStoryboardFromCinematic(manifest: CinematicProjectManifest): Produ
     title: manifest.title,
     synopsis: manifest.logline,
     mode: 'realistic_cinematic',
+    language: normalizeVoiceLanguage(manifest.language, 'realistic_cinematic'),
     targetDurationSeconds: manifest.targetDurationSeconds,
     sceneCount: scenes.length,
     characters: manifest.characters.map((c) => ({
@@ -547,6 +611,50 @@ export function createDefaultPipelineDeps(): PipelineRuntimeDeps {
         sizeBytes: up.sizeBytes,
         error: up.ok ? null : up.message,
       };
+    },
+    characterStore: defaultCharacterStore,
+    fluxProvider: defaultFluxProvider,
+    uploadImageToCloudinary: async (input) => {
+      const adapter = new CloudinaryStorageAdapter();
+      const cfg = adapter.getConfiguration();
+      if (!cfg.configured) {
+        return {
+          ok: false,
+          blocked: true,
+          assetId: null,
+          publicUrl: null,
+          checksumSha256: crypto.createHash('sha256').update(input.data).digest('hex'),
+          sizeBytes: input.data.length,
+          error: `Cloudinary is not configured. Missing server env vars: ${cfg.missingEnvVars.join(', ')}.`,
+        };
+      }
+      const up = await adapter.uploadImageAsset(input);
+      return {
+        ok: up.ok && up.verified && Boolean(up.publicUrl),
+        transient: !up.ok && up.attempts > 0,
+        assetId: up.assetId ?? null,
+        publicUrl: up.publicUrl,
+        checksumSha256: up.checksumSha256,
+        sizeBytes: up.sizeBytes,
+        error: up.ok ? null : up.message,
+      };
+    },
+    downloadReferenceImage: async ({ secureUrl, publicId, expectedSha256 }) => {
+      const adapter = new CloudinaryStorageAdapter();
+      const target = secureUrl.startsWith('https://res.cloudinary.com/') ? secureUrl : publicId;
+      const dl = await adapter.download(target, expectedSha256, { resourceType: 'image' });
+      if (!dl.ok || !dl.data) {
+        return { ok: false, data: null, contentType: null, error: dl.message };
+      }
+      const validation = validateImageBuffer(dl.data, {
+        maxBytes: MAX_REFERENCE_IMAGE_BYTES,
+        declaredMimeType: dl.contentType ?? undefined,
+        requirePositiveDimensions: true,
+      });
+      if (!validation.ok || !validation.mimeType) {
+        return { ok: false, data: null, contentType: null, error: validation.error ?? 'Invalid reference image.' };
+      }
+      return { ok: true, data: dl.data, contentType: validation.mimeType, error: null };
     },
     publishDestination: async ({ run, platform, idempotencyKey }) => {
       const videoUrl = run.assets.cloudinary?.secureUrl;
@@ -782,6 +890,13 @@ export class PipelineEngine {
       mode: input.mode,
       cinematicProviderId:
         input.mode === 'realistic_cinematic' ? (input.cinematicProviderId ?? 'runway-api') : null,
+      cinematicEngine:
+        input.mode === 'realistic_cinematic'
+          ? (input.cinematicEngine ?? (input.cinematicProviderId ? 'paid_ai_video' : 'still_image_cinematic'))
+          : undefined,
+      movementIntensity:
+        input.mode === 'realistic_cinematic' ? (input.movementIntensity ?? 'balanced') : undefined,
+      ttsLanguage: normalizeVoiceLanguage(input.ttsLanguage, input.mode),
       durationSeconds,
       aspectRatio,
       resolution,
@@ -1471,10 +1586,12 @@ export class PipelineEngine {
       }
 
       case 'story_generation': {
+        const selectedLang = normalizeVoiceLanguage(run.ttsLanguage, run.mode);
         if (run.mode === '2d_cartoon') {
           if (!run.assets.manifest2d) {
             const manifest = await this.deps.plan2d({
               prompt: run.prompt,
+              language: selectedLang,
               targetDurationSeconds: run.durationSeconds,
               width,
               height,
@@ -1486,12 +1603,13 @@ export class PipelineEngine {
             }
           }
           const m = run.assets.manifest2d;
-          stage.activityMessage = `Generated story "${m.title}" with ${m.characters.length} character(s)`;
+          stage.activityMessage = `Generated story "${m.title}" (${selectedLang}) with ${m.characters.length} character(s)`;
           stage.outputPreview = {
             kind: 'text',
             summary: m.synopsis || m.title,
             items: [
               { label: 'Title', value: m.title },
+              { label: 'Language', value: selectedLang === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD)' },
               { label: 'Characters', value: m.characters.map((c) => c.name).join(', ') },
             ],
           };
@@ -1502,18 +1620,20 @@ export class PipelineEngine {
               prompt: run.prompt,
               providerId: run.cinematicProviderId ?? 'runway-api',
               aspectRatio: run.aspectRatio,
+              language: selectedLang,
               targetDurationSeconds: run.durationSeconds,
               settings,
             });
             run.assets.manifestCinematic = manifest;
           }
           const c = run.assets.manifestCinematic;
-          stage.activityMessage = `Generated live-action story "${c.title}"`;
+          stage.activityMessage = `Generated live-action story "${c.title}" (${selectedLang})`;
           stage.outputPreview = {
             kind: 'text',
             summary: c.logline || c.title,
             items: [
               { label: 'Title', value: c.title },
+              { label: 'Language', value: selectedLang === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD)' },
               { label: 'Cast Anchors', value: c.characters.map((x) => x.name).join(', ') },
             ],
           };
@@ -1530,11 +1650,44 @@ export class PipelineEngine {
               ? buildStoryboardFromCinematic(run.assets.manifestCinematic)
               : null;
         if (!sb) throw new StageExecutionError('Missing story manifest from previous stage.');
+        const subtitleLang = normalizeVoiceLanguage(run.ttsLanguage ?? sb.language, run.mode);
+        sb.language = subtitleLang;
         run.storyboard = sb;
-        stage.activityMessage = `Prepared script with ${sb.scriptLines.length} dialogue/narration cue(s)`;
+
+        // Build UTF-8 SRT subtitles strictly in the selected episode language.
+        const subtitleCues = (() => {
+          if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
+            const charMap = new Map(run.assets.manifest2d.characters.map((c) => [c.id, c.name]));
+            let sceneStart = 0;
+            const out: Array<{ startSeconds: number; endSeconds: number; speakerName?: string; text: string }> = [];
+            for (const scene of run.assets.manifest2d.scenes) {
+              for (const line of scene.dialogue) {
+                const start = sceneStart + Math.max(0, line.startOffsetSeconds);
+                const end = start + Math.max(0.5, line.actualDurationSeconds ?? line.estimatedDurationSeconds);
+                out.push({
+                  startSeconds: start,
+                  endSeconds: end,
+                  speakerName: line.speakerId === 'narrator' ? undefined : (charMap.get(line.speakerId) ?? line.speakerId),
+                  text: line.text,
+                });
+              }
+              sceneStart += scene.durationSeconds;
+            }
+            return out;
+          }
+          return sb.scriptLines.map((l) => ({
+            startSeconds: l.startOffsetSeconds,
+            endSeconds: l.startOffsetSeconds + Math.max(0.5, l.durationSeconds),
+            speakerName: l.speakerId === 'narrator' ? undefined : l.speakerName,
+            text: l.text,
+          }));
+        })();
+        run.assets.subtitles = formatSubtitlesSrt(subtitleCues, subtitleLang);
+
+        stage.activityMessage = `Prepared ${subtitleLang} script with ${sb.scriptLines.length} dialogue/narration cue(s)`;
         stage.outputPreview = {
           kind: 'text',
-          summary: `${sb.scriptLines.length} dialogue lines across ${sb.sceneCount} scenes.`,
+          summary: `${sb.scriptLines.length} dialogue lines across ${sb.sceneCount} scenes (${subtitleLang}).`,
           items: sb.scriptLines.slice(0, 4).map((l) => ({
             label: `${l.speakerName} (${l.emotion})`,
             value: l.text.slice(0, 90),
@@ -1569,8 +1722,16 @@ export class PipelineEngine {
             ? run.assets.manifest2d?.scenes.length ?? 0
             : run.assets.manifestCinematic?.shots.length ?? 0;
         if (sceneCount === 0) throw new StageExecutionError('No scenes or shots planned.');
+        if (run.mode === 'realistic_cinematic' && run.assets.manifestCinematic) {
+          run.assets.movementPlan = buildShotMovementPlan(run.assets.manifestCinematic.shots, {
+            intensity: run.movementIntensity ?? 'balanced',
+          });
+        }
         stage.progressPercent = 100;
-        stage.progressDetail = `${sceneCount} scenes validated`;
+        stage.progressDetail =
+          run.mode === 'realistic_cinematic' && run.assets.movementPlan?.length
+            ? `${sceneCount} shots + ${run.assets.movementPlan.length} Ken Burns motion plans`
+            : `${sceneCount} scenes validated`;
         stage.activityMessage = `Validated ${sceneCount} production scenes & timing`;
         stage.outputPreview = {
           kind: 'text',
@@ -1618,6 +1779,394 @@ export class PipelineEngine {
         return;
       }
 
+      case 'character_reference_prep': {
+        const manifest = run.assets.manifestCinematic;
+        if (!manifest) throw new StageExecutionError('Missing cinematic project manifest.');
+        const charStore = this.deps.characterStore ?? defaultCharacterStore;
+        const allProfiles = await charStore.listProfiles(run.ownerUserId, true);
+        const byId = new Map(allProfiles.map((p) => [p.id, p]));
+        const byName = new Map(allProfiles.map((p) => [p.name.trim().toLowerCase(), p]));
+
+        const summaries: CharacterRefAssetSummary[] = [];
+        let linkedCount = 0;
+        for (const character of manifest.characters) {
+          const matchedProfile =
+            (character.characterProfileId ? byId.get(character.characterProfileId) : undefined) ??
+            byName.get(character.name.trim().toLowerCase());
+          if (matchedProfile) {
+            const approvedRefs = matchedProfile.references.filter((r) => r.status === 'approved');
+            const primary =
+              approvedRefs.find((r) => r.id === matchedProfile.primaryReferenceId || r.isPrimary) ??
+              approvedRefs[0] ??
+              null;
+            character.characterProfileId = matchedProfile.id;
+            character.immutableTraits = {
+              canonicalAppearance: matchedProfile.immutableTraits.canonicalAppearance,
+              facialStructure: matchedProfile.immutableTraits.facialStructure,
+              ageAppearance: matchedProfile.immutableTraits.ageAppearance,
+              hairstyle: matchedProfile.immutableTraits.hairstyle,
+              eyeDescription: matchedProfile.immutableTraits.eyeDescription,
+              fixedClothing: matchedProfile.immutableTraits.fixedClothing,
+              accessories: matchedProfile.immutableTraits.accessories,
+              visualFeatures: matchedProfile.immutableTraits.visualFeatures,
+            };
+            character.primaryReferenceId = primary?.id ?? null;
+            character.approvedReferenceIds = approvedRefs.map((r) => r.id);
+            if (primary) linkedCount += 1;
+            summaries.push({
+              characterId: character.id,
+              characterName: character.name,
+              profileId: matchedProfile.id,
+              referenceId: primary?.id ?? null,
+              secureUrl: primary?.secureUrl ?? null,
+              approved: Boolean(primary),
+              source: primary ? 'library_approved' : 'unlinked',
+            });
+          } else {
+            summaries.push({
+              characterId: character.id,
+              characterName: character.name,
+              profileId: null,
+              referenceId: null,
+              secureUrl: null,
+              approved: false,
+              source: 'unlinked',
+            });
+          }
+        }
+
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            latest.assets.characterReferences = summaries;
+            latest.assets.manifestCinematic = manifest;
+            const st = latest.stages.find((s) => s.id === 'character_reference_prep');
+            if (st) {
+              st.progressPercent = 100;
+              st.progressDetail = `${linkedCount}/${manifest.characters.length} character(s) linked with approved references`;
+              st.activityMessage =
+                linkedCount > 0
+                  ? `Linked ${linkedCount} approved visual reference(s) for identity continuity`
+                  : `No approved library references matched; proceeding with canonical text anchors`;
+              st.outputPreview = {
+                kind: 'report',
+                summary: st.progressDetail,
+                items: summaries.slice(0, 6).map((c) => ({
+                  label: c.characterName,
+                  value: c.approved ? `Approved ref ${c.referenceId}` : 'Text anchor only',
+                })),
+              };
+            }
+          },
+          'stage_update',
+        );
+        return;
+      }
+
+      case 'image_generation': {
+        const manifest = run.assets.manifestCinematic;
+        if (!manifest) throw new StageExecutionError('Missing cinematic shot manifest.');
+        const shots = manifest.shots;
+        if (shots.length === 0) throw new StageExecutionError('No cinematic shots planned for image generation.');
+
+        const fluxProvider = this.deps.fluxProvider ?? defaultFluxProvider;
+        const charStore = this.deps.characterStore ?? defaultCharacterStore;
+        const uploadImage = this.deps.uploadImageToCloudinary ?? createDefaultPipelineDeps().uploadImageToCloudinary!;
+        const downloadRef = this.deps.downloadReferenceImage ?? createDefaultPipelineDeps().downloadReferenceImage!;
+
+        const fluxCfg = fluxProvider.getConfiguration();
+        const existingByShot = new Map<string, SceneImageAssetSummary>(
+          (run.assets.sceneImages ?? []).map((img) => [img.shotId, img]),
+        );
+
+        const allProfiles = await charStore.listProfiles(run.ownerUserId, true);
+        const profileMap = new Map(allProfiles.map((p) => [p.id, p]));
+        const refBufferCache = new Map<string, FluxReferenceImageInput>();
+
+        const targetWidth = run.aspectRatio === '9:16' ? 576 : 1024;
+        const targetHeight = run.aspectRatio === '9:16' ? 1024 : 576;
+
+        const results: SceneImageAssetSummary[] = [];
+        let completedCount = 0;
+
+        for (const shot of shots) {
+          // Idempotent resume: reuse already-generated valid Cloudinary shot images.
+          const prev = existingByShot.get(shot.id);
+          if (prev && (prev.status === 'generated' || prev.status === 'reused') && prev.secureUrl) {
+            results.push({ ...prev, status: 'reused' });
+            completedCount += 1;
+            continue;
+          }
+
+          if (!fluxCfg.configured) {
+            const msg = `Cloudflare FLUX provider is not configured. Missing: ${fluxCfg.missingEnvVars.join(', ')}. Paid Imagen 3 fallback is disabled.`;
+            results.push({
+              shotId: shot.id,
+              status: 'blocked_not_configured',
+              publicId: null,
+              assetId: null,
+              secureUrl: null,
+              checksumSha256: null,
+              contentType: null,
+              width: targetWidth,
+              height: targetHeight,
+              sizeBytes: 0,
+              referenceIdsUsed: [],
+              promptUsed: shot.visualPrompt,
+              usageRequestId: null,
+              error: msg,
+              generatedAt: new Date().toISOString(),
+            });
+            await this.deps.store.mutate(
+              runId,
+              (latest) => {
+                latest.assets.sceneImages = results;
+              },
+              'stage_update',
+            );
+            throw new StageExecutionError(msg, { blocked: true, transient: false });
+          }
+
+          const linkedChars = manifest.characters.filter((c) => shot.characterIds.includes(c.id));
+          const refImages: FluxReferenceImageInput[] = [];
+          const refSlotMap = new Map<string, number>();
+          const refLinksToRecord: Array<{ characterId: string; referenceId: string }> = [];
+
+          for (const char of linkedChars) {
+            if (refImages.length >= MAX_FLUX_REFERENCE_IMAGES) break;
+            const profile = char.characterProfileId ? profileMap.get(char.characterProfileId) : undefined;
+            if (!profile) continue;
+            const approved = profile.references.filter((r) => r.status === 'approved');
+            const primary =
+              approved.find((r) => r.id === profile.primaryReferenceId || r.isPrimary) ?? approved[0];
+            if (!primary) continue;
+
+            let cached = refBufferCache.get(primary.id);
+            if (!cached) {
+              const dl = await downloadRef({
+                secureUrl: primary.secureUrl,
+                publicId: primary.cloudinaryPublicId,
+                expectedSha256: primary.checksumSha256,
+              });
+              if (dl.ok && dl.data && dl.contentType) {
+                cached = {
+                  id: primary.id,
+                  characterId: char.id,
+                  data: dl.data,
+                  contentType: dl.contentType,
+                  filename: `${profile.id}_${primary.id}`,
+                };
+                refBufferCache.set(primary.id, cached);
+              }
+            }
+            if (cached) {
+              refImages.push(cached);
+              refSlotMap.set(char.id, refImages.length);
+              refLinksToRecord.push({ characterId: profile.id, referenceId: primary.id });
+            }
+          }
+
+          const promptUsed =
+            linkedChars.length > 0
+              ? buildConsistentShotPrompt({
+                  shot,
+                  characters: linkedChars,
+                  referenceSlotMap: refSlotMap,
+                }).prompt
+              : shot.visualPrompt;
+
+          const requestId = `req_shot_${run.id}_${shot.id}_${crypto.randomBytes(3).toString('hex')}`;
+          const idempotencyKey = `pipeline:${run.id}:shot:${shot.id}:image:v1`;
+
+          const gen = await fluxProvider.generateImage({
+            requestId,
+            idempotencyKey,
+            actorUserId: run.ownerUserId,
+            productionRunId: run.id,
+            episodeId: run.id,
+            shotId: shot.id,
+            purpose: 'scene',
+            prompt: promptUsed,
+            width: targetWidth,
+            height: targetHeight,
+            referenceImages: refImages,
+          });
+
+          if (!gen.ok || !gen.imageBuffer || !gen.imageInfo) {
+            const failStatus: SceneImageAssetSummary['status'] =
+              gen.quotaExhausted || gen.rateLimited
+                ? 'blocked_quota'
+                : gen.blocked
+                  ? 'blocked_not_configured'
+                  : 'failed';
+            const errMsg = gen.error ?? `FLUX image generation failed for ${shot.id}.`;
+            results.push({
+              shotId: shot.id,
+              status: failStatus,
+              publicId: null,
+              assetId: null,
+              secureUrl: null,
+              checksumSha256: null,
+              contentType: null,
+              width: targetWidth,
+              height: targetHeight,
+              sizeBytes: 0,
+              referenceIdsUsed: gen.referenceIdsUsed,
+              promptUsed,
+              usageRequestId: gen.requestId,
+              error: errMsg,
+              generatedAt: new Date().toISOString(),
+            });
+            await this.deps.store.mutate(
+              runId,
+              (latest) => {
+                latest.assets.sceneImages = results;
+              },
+              'stage_update',
+            );
+            throw new StageExecutionError(errMsg, {
+              blocked: gen.blocked || gen.quotaExhausted || gen.rateLimited,
+              transient: gen.transient,
+            });
+          }
+
+          const verifiedMime: AllowedImageMimeType = gen.imageInfo.mimeType ?? 'image/png';
+          const ext =
+            verifiedMime === 'image/jpeg'
+              ? 'jpg'
+              : verifiedMime === 'image/webp'
+                ? 'webp'
+                : 'png';
+          const key = `frameforge/productions/${run.id}/scenes/${shot.id}.${ext}`;
+          const up = await uploadImage({
+            namespace: 'productions',
+            key,
+            data: gen.imageBuffer,
+            contentType: verifiedMime,
+          });
+
+          if (!up.ok || !up.publicUrl) {
+            const errMsg = up.error ?? `Cloudinary upload failed for scene image ${shot.id}.`;
+            results.push({
+              shotId: shot.id,
+              status: up.blocked ? 'blocked_not_configured' : 'failed',
+              publicId: null,
+              assetId: null,
+              secureUrl: null,
+              checksumSha256: up.checksumSha256,
+              contentType: verifiedMime,
+              width: gen.imageInfo.width,
+              height: gen.imageInfo.height,
+              sizeBytes: gen.imageInfo.sizeBytes,
+              referenceIdsUsed: gen.referenceIdsUsed,
+              promptUsed,
+              usageRequestId: gen.requestId,
+              error: errMsg,
+              generatedAt: new Date().toISOString(),
+            });
+            await this.deps.store.mutate(
+              runId,
+              (latest) => {
+                latest.assets.sceneImages = results;
+              },
+              'stage_update',
+            );
+            throw new StageExecutionError(errMsg, {
+              blocked: Boolean(up.blocked),
+              transient: Boolean(up.transient),
+            });
+          }
+
+          for (const link of refLinksToRecord) {
+            await charStore.linkReferenceToEpisode({
+              characterId: link.characterId,
+              referenceId: link.referenceId,
+              productionRunId: run.id,
+              shotId: shot.id,
+            });
+          }
+
+          const summary: SceneImageAssetSummary = {
+            shotId: shot.id,
+            status: 'generated',
+            publicId: key,
+            assetId: up.assetId,
+            secureUrl: up.publicUrl,
+            checksumSha256: up.checksumSha256,
+            contentType: verifiedMime,
+            width: gen.imageInfo.width,
+            height: gen.imageInfo.height,
+            sizeBytes: gen.imageInfo.sizeBytes,
+            referenceIdsUsed: gen.referenceIdsUsed,
+            promptUsed,
+            usageRequestId: gen.requestId,
+            error: null,
+            generatedAt: new Date().toISOString(),
+          };
+          results.push(summary);
+          shot.generatedImage = {
+            requestId: gen.requestId,
+            providerId: FLUX_PROVIDER_ID,
+            modelId: FLUX_MODEL_ID,
+            cloudinaryAssetId: up.assetId,
+            cloudinaryPublicId: key,
+            secureUrl: up.publicUrl,
+            checksumSha256: up.checksumSha256,
+            contentType: verifiedMime,
+            width: gen.imageInfo.width,
+            height: gen.imageInfo.height,
+            sizeBytes: gen.imageInfo.sizeBytes,
+            promptUsed,
+            referenceIdsUsed: gen.referenceIdsUsed,
+            usageSource: gen.usage.source,
+            neuronsUsed: gen.usage.neurons,
+            generatedAt: summary.generatedAt,
+          };
+          completedCount += 1;
+
+          // Persist incremental progress after every shot so retries resume cleanly.
+          await this.deps.store.mutate(
+            runId,
+            (latest) => {
+              latest.assets.sceneImages = [...results];
+              latest.assets.manifestCinematic = manifest;
+              const st = latest.stages.find((s) => s.id === 'image_generation');
+              if (st) {
+                st.progressPercent = Math.round((completedCount / shots.length) * 100);
+                st.progressDetail = `${completedCount}/${shots.length} scene image(s) uploaded to Cloudinary`;
+                st.activityMessage = `Generated ${shot.id} (${gen.imageInfo!.width}x${gen.imageInfo!.height}, ${gen.referenceIdsUsed.length} ref(s))`;
+                st.lastActivityAt = new Date().toISOString();
+              }
+            },
+            'stage_update',
+          );
+        }
+
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            latest.assets.sceneImages = results;
+            latest.assets.manifestCinematic = manifest;
+            const st = latest.stages.find((s) => s.id === 'image_generation');
+            if (st) {
+              st.progressPercent = 100;
+              st.progressDetail = `${results.length}/${shots.length} scene image(s) ready`;
+              st.activityMessage = `Completed FLUX scene image generation (${results.filter((r) => r.status === 'reused').length} reused)`;
+              st.outputPreview = {
+                kind: 'report',
+                summary: st.progressDetail,
+                items: results.slice(0, 6).map((r) => ({
+                  label: r.shotId,
+                  value: `${r.width}x${r.height} · ${r.referenceIdsUsed.length} ref(s) · ${r.status}`,
+                })),
+              };
+            }
+          },
+          'stage_update',
+        );
+        return;
+      }
+
       case 'voice_generation': {
         const assets: VoiceAssetSummary[] = [];
         if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
@@ -1638,13 +2187,57 @@ export class PipelineEngine {
             return;
           }
 
+          const ttsLang = normalizeVoiceLanguage(run.ttsLanguage ?? manifest.language, '2d_cartoon');
+          const castVoicesInUse = manifest.characters.map((c) => c.voiceId);
           let done = 0;
           for (const item of allLines) {
-            const ttsRes = await this.deps.synthesizeTts(item.line, item.char, { expressive: false });
+            const isNarrator = item.line.speakerId === 'narrator' || !item.char;
+            const direction = buildVoiceDirectionForLanguage({
+              text: item.line.text,
+              language: ttsLang,
+              speakerVoiceId: item.char?.voiceId ?? null,
+              characterVoiceStyle: item.char?.voiceStyle ?? null,
+              emotionHint: item.line.emotion,
+              isNarrator,
+              expressiveModel: false,
+              enableVocalBursts: false,
+              narratorVoiceId: DEFAULT_NARRATOR_VOICE,
+              castVoicesInUse,
+            });
+            const ttsRes = await this.deps.synthesizeTts(
+              { ...item.line, text: direction.directedText },
+              item.char ?? {
+                id: item.line.speakerId,
+                name: 'Narrator',
+                role: 'narrator',
+                description: 'Episode narrator',
+                personality: direction.emotion,
+                voiceId: direction.voiceId,
+                voiceStyle: direction.style,
+                heightScale: 1,
+                buildScale: 1,
+                palette: {
+                  skinHex: '#F1C7A3',
+                  hairHex: '#1F2937',
+                  shirtHex: '#3B82F6',
+                  pantsHex: '#1E293B',
+                  accentHex: '#F59E0B',
+                },
+                rigVersion: 'narrator-vo',
+              },
+              {
+                expressive: false,
+                language: direction.language,
+                deliveryStyle: direction.style,
+              },
+            );
             const isCached = 'cached' in ttsRes && Boolean((ttsRes as { cached?: boolean }).cached);
             assets.push({
               lineId: item.line.id,
               speakerId: item.line.speakerId,
+              voiceId: direction.voiceId,
+              language: direction.language,
+              emotion: direction.emotion,
               textPreview: item.line.text.slice(0, 80),
               modelUsed: ttsRes.modelUsed,
               durationSeconds: ttsRes.durationSeconds,
@@ -1653,9 +2246,10 @@ export class PipelineEngine {
             });
             done += 1;
             stage.progressPercent = Math.round((done / allLines.length) * 100);
-            stage.progressDetail = `${done}/${allLines.length} voice clips ready`;
+            stage.progressDetail = `${done}/${allLines.length} voice clips ready (${ttsLang})`;
           }
         } else if (run.assets.manifestCinematic) {
+          const cinematicChars = run.assets.manifestCinematic.characters;
           const shotsWithDialogue = run.assets.manifestCinematic.shots.filter(
             (s) => s.dialogueText && s.dialogueText.trim(),
           );
@@ -1667,16 +2261,37 @@ export class PipelineEngine {
             await this.deps.store.save(run, 'stage_update');
             return;
           }
+          const castVoicesInUse = cinematicChars.map((c) => c.voiceId);
+          const ttsLang = normalizeVoiceLanguage(
+            run.ttsLanguage ?? run.assets.manifestCinematic.language,
+            'realistic_cinematic',
+          );
           let done = 0;
           for (const shot of shotsWithDialogue) {
+            const speaker = cinematicChars.find(
+              (c) =>
+                c.id === shot.speakerId ||
+                c.name.trim().toLowerCase() === (shot.speakerId ?? '').trim().toLowerCase(),
+            );
+            const isNarrator = !speaker;
+            const direction = buildVoiceDirectionForLanguage({
+              text: shot.dialogueText,
+              language: ttsLang,
+              speakerVoiceId: speaker?.voiceId ?? null,
+              isNarrator,
+              expressiveModel: false,
+              enableVocalBursts: false,
+              narratorVoiceId: DEFAULT_NARRATOR_VOICE,
+              castVoicesInUse,
+            });
             const synthChar: CharacterDesign = {
-              id: shot.speakerId ?? 'narrator',
-              name: shot.speakerId ?? 'Narrator',
-              role: 'lead',
-              description: 'Cinematic narrator',
-              personality: 'Natural',
-              voiceId: 'Kore',
-              voiceStyle: 'Natural cinematic voiceover',
+              id: speaker?.id ?? shot.speakerId ?? 'narrator',
+              name: speaker?.name ?? shot.speakerId ?? 'Narrator',
+              role: isNarrator ? 'narrator' : 'lead',
+              description: speaker?.appearanceAnchor ?? 'Cinematic narrator',
+              personality: direction.emotion,
+              voiceId: direction.voiceId,
+              voiceStyle: direction.style,
               heightScale: 1,
               buildScale: 1,
               palette: {
@@ -1692,18 +2307,25 @@ export class PipelineEngine {
               {
                 id: `${shot.id}_vo`,
                 speakerId: synthChar.id,
-                text: shot.dialogueText,
+                text: direction.directedText,
                 startOffsetSeconds: 0,
                 estimatedDurationSeconds: Math.min(shot.durationSeconds, 4),
                 emotion: 'neutral',
               },
               synthChar,
-              { expressive: false },
+              {
+                expressive: false,
+                language: direction.language,
+                deliveryStyle: direction.style,
+              },
             );
             const isCached = 'cached' in ttsRes && Boolean((ttsRes as { cached?: boolean }).cached);
             assets.push({
               lineId: `${shot.id}_vo`,
               speakerId: synthChar.id,
+              voiceId: direction.voiceId,
+              language: direction.language,
+              emotion: direction.emotion,
               textPreview: shot.dialogueText.slice(0, 80),
               modelUsed: ttsRes.modelUsed,
               durationSeconds: ttsRes.durationSeconds,
@@ -1712,7 +2334,7 @@ export class PipelineEngine {
             });
             done += 1;
             stage.progressPercent = Math.round((done / shotsWithDialogue.length) * 100);
-            stage.progressDetail = `${done}/${shotsWithDialogue.length} voiceover clips ready`;
+            stage.progressDetail = `${done}/${shotsWithDialogue.length} voiceover clips ready (${ttsLang})`;
           }
         }
         await this.deps.store.mutate(
@@ -1818,6 +2440,103 @@ export class PipelineEngine {
       case 'video_generation': {
         const manifest = run.assets.manifestCinematic;
         if (!manifest) throw new StageExecutionError('Missing cinematic shot manifest.');
+
+        if (run.cinematicEngine === 'still_image_cinematic') {
+          const movementPlan =
+            run.assets.movementPlan?.length === manifest.shots.length
+              ? run.assets.movementPlan
+              : buildShotMovementPlan(manifest.shots, { intensity: run.movementIntensity ?? 'balanced' });
+          run.assets.movementPlan = movementPlan;
+
+          const workDir = path.join(ARTIFACTS_DIR, `cin_${run.id}`);
+          fs.mkdirSync(workDir, { recursive: true });
+          const downloadRef = this.deps.downloadReferenceImage ?? createDefaultPipelineDeps().downloadReferenceImage!;
+          const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
+
+          const segments: Array<{
+            clipPath: string;
+            durationSeconds: number;
+            transitionOut: (typeof movementPlan)[number]['transitionOut'];
+            transitionDurationSeconds: number;
+          }> = [];
+
+          for (let i = 0; i < manifest.shots.length; i += 1) {
+            if (this.abortFlags.has(runId)) {
+              throw new StageExecutionError('Production paused/cancelled during cinematic movement rendering.');
+            }
+            const shot = manifest.shots[i];
+            const plan = movementPlan[i];
+            const imgMeta = shot.generatedImage ?? (run.assets.sceneImages ?? []).find((x) => x.shotId === shot.id);
+            const secureUrl = imgMeta && 'secureUrl' in imgMeta ? imgMeta.secureUrl : null;
+            const publicId =
+              imgMeta && 'cloudinaryPublicId' in imgMeta
+                ? imgMeta.cloudinaryPublicId
+                : imgMeta && 'publicId' in imgMeta
+                  ? imgMeta.publicId
+                  : null;
+            if (!secureUrl || !publicId) {
+              throw new StageExecutionError(`Missing FLUX scene image for ${shot.id} before cinematic animation.`, {
+                blocked: true,
+              });
+            }
+            const dl = await downloadRef({
+              secureUrl,
+              publicId,
+              expectedSha256: imgMeta?.checksumSha256 ?? undefined,
+            });
+            if (!dl.ok || !dl.data) {
+              throw new StageExecutionError(dl.error ?? `Failed to fetch scene image for ${shot.id}.`, {
+                transient: true,
+              });
+            }
+            const ext = dl.contentType === 'image/jpeg' ? 'jpg' : dl.contentType === 'image/webp' ? 'webp' : 'png';
+            const localImg = path.join(workDir, `${shot.id}.${ext}`);
+            fs.writeFileSync(localImg, dl.data);
+
+            const clipPath = path.join(workDir, `${shot.id}.mp4`);
+            const rendered = await renderCinematicShotClip({
+              imagePath: localImg,
+              outputMp4Path: clipPath,
+              width,
+              height,
+              fps: run.fps,
+              plan,
+            });
+            if (!rendered.ok) {
+              throw new StageExecutionError(rendered.error ?? `FFmpeg movement render failed for ${shot.id}.`);
+            }
+            segments.push({
+              clipPath,
+              durationSeconds: plan.durationSeconds,
+              transitionOut: plan.transitionOut,
+              transitionDurationSeconds: plan.transitionDurationSeconds,
+            });
+            stage.progressPercent = Math.round(((i + 1) / manifest.shots.length) * 90);
+            stage.progressDetail = `Animated ${i + 1}/${manifest.shots.length} shot(s) (${plan.parallaxMode === 'layered_parallax' ? 'layered parallax' : 'Ken Burns'})`;
+            stage.lastActivityAt = new Date().toISOString();
+          }
+
+          const outMp4 = path.join(ARTIFACTS_DIR, `${run.id}.mp4`);
+          const assembled = await assembleCinematicEpisode({
+            segments,
+            outputMp4Path: outMp4,
+            width,
+            height,
+            fps: run.fps,
+          });
+          if (!assembled.ok) {
+            throw new StageExecutionError(assembled.error ?? 'FFmpeg cinematic episode assembly failed.');
+          }
+          const probe = await this.deps.probeMedia(outMp4);
+          run.assets.localVideoPath = outMp4;
+          run.assets.videoProbe = probe;
+          stage.progressPercent = 100;
+          stage.progressDetail = `${segments.length} shot(s) animated via honest Ken Burns still motion`;
+          stage.activityMessage = 'Rendered & assembled cinematic still-motion MP4 (paid AI video disabled)';
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+
         stage.progressPercent = null;
         stage.progressDetail = 'Provider processing — progress unavailable';
         stage.activityMessage = `Submitting shots to ${run.cinematicProviderId ?? manifest.providerId}`;
@@ -1877,6 +2596,40 @@ export class PipelineEngine {
         const videoPath = run.assets.localVideoPath;
         if (!videoPath) {
           throw new StageExecutionError('No video artifact available for FFprobe quality verification.');
+        }
+        if (run.mode === 'realistic_cinematic' && run.cinematicEngine === 'still_image_cinematic') {
+          const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
+          const report = await runCinematicQualityChecks({
+            videoPath,
+            expectedWidth: width,
+            expectedHeight: height,
+            expectedFps: run.fps,
+            requireAudio: false,
+            expectedShotIds: run.assets.manifestCinematic?.shots.map((s) => s.id),
+            sceneImages: run.assets.sceneImages,
+            voiceAssets: run.assets.voiceAssets,
+            expectedDialogueCount: run.assets.manifestCinematic?.shots.filter((s) => s.dialogueText?.trim()).length ?? 0,
+            ownerApprovalRequired: run.destinations.some((d) => d !== 'manual_package'),
+            ownerApprovalStatus: run.assets.ownerApproval?.status ?? null,
+          });
+          run.assets.qualityReport = report;
+          run.assets.videoProbe = report.videoProbe;
+          if (!report.passed || !report.videoProbe?.valid) {
+            throw new StageExecutionError(report.summary);
+          }
+          stage.progressPercent = 100;
+          stage.progressDetail = report.summary;
+          stage.activityMessage = 'Passed automated video, black-frame, image coverage, and approval-gate QC';
+          stage.outputPreview = {
+            kind: 'report',
+            summary: report.summary,
+            items: report.checks.slice(0, 6).map((c) => ({
+              label: c.name,
+              value: `${c.passed ? 'PASS' : 'FAIL'} · ${c.detail.slice(0, 80)}`,
+            })),
+          };
+          await this.deps.store.save(run, 'stage_update');
+          return;
         }
         const probe = await this.deps.probeMedia(videoPath);
         run.assets.videoProbe = probe;

@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import type { ThumbnailConcept } from './types.ts';
+import type { ThumbnailConcept, ThumbnailStyle } from './types.ts';
 
 function normalizeGeminiKey(raw?: string): string {
   let cleaned = (raw ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
@@ -57,28 +57,55 @@ const THUMBNAIL_CONCEPT_SCHEMA = {
   ],
 };
 
+function sanitizeTextFreePrompt(prompt: string, style: ThumbnailStyle): string {
+  const base = prompt.trim().slice(0, 1400);
+  const stylePrefix =
+    style === '2d_cartoon'
+      ? 'Clean vibrant 2D animated cartoon illustration, expressive character key art, bold silhouettes, cel-shaded lighting.'
+      : 'Photorealistic cinematic 16:9 movie still, natural skin texture, shallow depth of field, high-contrast film lighting.';
+  const guardrail =
+    'NO text, NO letters, NO words, NO typography, NO captions, NO logos, NO watermarks, NO UI overlays.';
+  const hasGuardrail = /\bno text\b/i.test(base);
+  const combined = hasGuardrail ? base : `${base}. ${guardrail}`;
+  return /photorealistic|2d animated|cartoon/i.test(combined)
+    ? combined.slice(0, 1800)
+    : `${stylePrefix} ${combined}`.slice(0, 1800);
+}
+
 export async function planThumbnailConcept(params: {
   title: string;
   prompt: string;
   synopsis?: string;
+  style?: ThumbnailStyle;
+  brandLabel?: string;
 }): Promise<ThumbnailConcept> {
   const apiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
+  const style: ThumbnailStyle = params.style === '2d_cartoon' ? '2d_cartoon' : 'realistic_cinematic';
+  const styleInstruction =
+    style === '2d_cartoon'
+      ? 'You are a professional YouTube animation director specializing in vibrant, expressive 2D cartoon thumbnails with bold silhouettes, crisp cel shading, and clear visual storytelling.'
+      : 'You are a professional YouTube and film creative director specializing in high-clickthrough photorealistic cinematic thumbnails with strong focal subject separation and high-contrast cinematic lighting.';
+
   const interaction = await getAiClient().interactions.create({
     model: 'gemini-helium',
     system_instruction: [
-      'You are a professional YouTube and media creator director specializing in high-clickthrough photorealistic cinematic thumbnails.',
-      'Analyze the episode title and story prompt to design a 16:9 thumbnail concept with strong focal subject separation, high-contrast cinematic lighting, emotional facial direction, bold headline text, and SEO metadata.',
+      styleInstruction,
+      'Analyze the episode title and story prompt to design a 16:9 thumbnail concept with clear focal subject separation, negative space on one side for a headline overlay, expressive emotional direction, a punchy short headline, and SEO metadata.',
+      'CRITICAL: The imagePrompt must describe ONLY the clean visual background artwork and subjects. It MUST contain NO text, NO letters, NO words, NO typography, NO logos, and NO watermarks because headline text and branding are composited separately by FrameForge.',
       'Return valid JSON matching the requested schema.',
     ].join(' '),
     input: [
+      `Style Mode: ${style}`,
       `Production Title: ${params.title}`,
       `Prompt / Concept: ${params.prompt}`,
       params.synopsis ? `Synopsis: ${params.synopsis}` : '',
-    ].join('\n'),
+    ]
+      .filter(Boolean)
+      .join('\n'),
     response_format: {
       type: 'text',
       mime_type: 'application/json',
@@ -93,15 +120,28 @@ export async function planThumbnailConcept(params: {
   }
 
   const parsed = JSON.parse(text) as Record<string, unknown>;
+  const rawImagePrompt = String(
+    parsed.imagePrompt ??
+      (style === '2d_cartoon'
+        ? 'Vibrant 2D cartoon 16:9 key art scene with expressive hero on the right and clean background gradient on the left'
+        : 'Photorealistic cinematic 16:9 movie scene with dramatic rim lighting and clean negative space on the left'),
+  );
+
   return {
     title: String(parsed.title ?? params.title).slice(0, 120),
     headline: String(parsed.headline ?? 'Watch Now').slice(0, 50),
     subjectAndComposition: String(parsed.subjectAndComposition ?? '').slice(0, 300),
     facialExpressionAndEmotion: String(parsed.facialExpressionAndEmotion ?? '').slice(0, 200),
     lightingAndEnvironment: String(parsed.lightingAndEnvironment ?? '').slice(0, 250),
-    imagePrompt: String(parsed.imagePrompt ?? 'Photorealistic cinematic 16:9 movie scene').slice(0, 800),
+    imagePrompt: sanitizeTextFreePrompt(rawImagePrompt, style),
     seoTitle: String(parsed.seoTitle ?? params.title).slice(0, 100),
     seoDescription: String(parsed.seoDescription ?? params.prompt).slice(0, 300),
-    keywords: Array.isArray(parsed.keywords) ? parsed.keywords.map(String).slice(0, 15) : ['FrameForge', 'Cinematic'],
+    keywords: Array.isArray(parsed.keywords)
+      ? parsed.keywords.map(String).slice(0, 15)
+      : style === '2d_cartoon'
+        ? ['FrameForge', '2D Animation']
+        : ['FrameForge', 'Cinematic'],
+    style,
+    brandLabel: (params.brandLabel ?? 'FRAMEFORGE').trim().slice(0, 32) || 'FRAMEFORGE',
   };
 }

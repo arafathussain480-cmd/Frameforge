@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AppShell } from './components/AppShell';
 import { AuthGate } from './components/AuthGate';
+import { CharacterLibraryPanel } from './components/CharacterLibraryPanel';
 import { EngineTestLabPage } from './components/EngineTestLabPage';
 import { JobQueuePage } from './components/JobQueuePage';
 import { OverviewPage } from './components/OverviewPage';
@@ -10,6 +11,7 @@ import { ProductionStudioPage } from './components/ProductionStudioPage';
 import { RenderHistoryPage } from './components/RenderHistoryPage';
 import { SettingsPage } from './components/SettingsPage';
 import { StoragePage } from './components/StoragePage';
+import { ThumbnailStudioPanel } from './components/ThumbnailStudioPanel';
 import { api, onUnauthorized, type AuthUser } from './lib/api';
 import type {
   NavSection,
@@ -172,6 +174,10 @@ export default function App() {
         />
       )}
 
+      {section === 'characters' && <CharacterLibraryPanel currentUser={currentUser} />}
+
+      {section === 'thumbnails' && <ThumbnailStudioPanel currentUser={currentUser} />}
+
       {section === 'overview' && (
         <OverviewPage
           status={status}
@@ -214,7 +220,11 @@ export default function App() {
       )}
 
       {section === 'settings' && (
-        <SettingsPage status={status} onDataChanged={() => loadAll(false)} />
+        <SettingsPage
+          status={status}
+          currentUser={currentUser}
+          onDataChanged={() => loadAll(false)}
+        />
       )}
     </AppShell>
   );

@@ -9,6 +9,18 @@ import type {
 } from './types.ts';
 
 export const SMOKE_TEST_FOLDER_PREFIX = 'frameforge/smoke-test/';
+export const CHARACTER_REF_FOLDER_PREFIX = 'frameforge/characters/';
+export const PRODUCTION_MEDIA_FOLDER_PREFIX = 'frameforge/productions/';
+export const THUMBNAIL_FOLDER_PREFIX = 'frameforge/thumbnails/';
+export const MAX_CLOUDINARY_IMAGE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_UPLOAD_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']);
+
+function inferResourceTypeFromKey(key: string): 'video' | 'raw' | 'image' {
+  const lower = key.toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|svg)$/.test(lower)) return 'image';
+  if (/\.(txt|json|xml|sif|srt|vtt)$/.test(lower)) return 'raw';
+  return 'video';
+}
 
 function cloudinaryResourceType(contentType: string): 'video' | 'raw' | 'image' {
   if (contentType.startsWith('video/') || contentType.startsWith('audio/')) return 'video';
@@ -222,7 +234,11 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
     };
   }
 
-  public async download(key: string, expectedSha256?: string): Promise<StorageDownloadResult> {
+  public async download(
+    key: string,
+    expectedSha256?: string,
+    options?: { resourceType?: 'video' | 'image' | 'raw' },
+  ): Promise<StorageDownloadResult> {
     const cfg = this.getConfiguration();
     const safeKey = sanitizeStorageKey(key);
     if (!cfg.configured) {
@@ -277,7 +293,8 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
       }
       url = parsed.toString();
     } else {
-      url = `https://res.cloudinary.com/${encodeURIComponent(env.cloudName)}/video/upload/${safeKey}`;
+      const resourceType = options?.resourceType ?? inferResourceTypeFromKey(safeKey);
+      url = `https://res.cloudinary.com/${encodeURIComponent(env.cloudName)}/${resourceType}/upload/${safeKey}`;
     }
 
     const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(60_000) });
@@ -326,8 +343,85 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
   }
 
   /**
+   * Validated image upload helper restricted to explicit FrameForge image namespaces.
+   * Uses overwrite=false and content-type/size checks to protect existing assets.
+   */
+  public async uploadImageAsset(input: {
+    namespace: 'characters' | 'productions' | 'thumbnails';
+    key: string;
+    data: Buffer;
+    contentType: string;
+  }): Promise<StorageUploadResult> {
+    const normalizedType = input.contentType.trim().toLowerCase().replace('image/jpg', 'image/jpeg');
+    const safeKey = sanitizeStorageKey(input.key);
+    const checksum = computeSha256Hex(input.data);
+    const prefix =
+      input.namespace === 'characters'
+        ? CHARACTER_REF_FOLDER_PREFIX
+        : input.namespace === 'productions'
+          ? PRODUCTION_MEDIA_FOLDER_PREFIX
+          : THUMBNAIL_FOLDER_PREFIX;
+
+    if (!safeKey.startsWith(prefix)) {
+      return {
+        ok: false,
+        provider: 'cloudinary',
+        key: safeKey,
+        assetId: null,
+        sizeBytes: input.data.length,
+        checksumSha256: checksum,
+        etag: null,
+        publicUrl: null,
+        verified: false,
+        attempts: 0,
+        message: `Image upload key must begin with "${prefix}".`,
+      };
+    }
+
+    if (!ALLOWED_IMAGE_UPLOAD_TYPES.has(normalizedType)) {
+      return {
+        ok: false,
+        provider: 'cloudinary',
+        key: safeKey,
+        assetId: null,
+        sizeBytes: input.data.length,
+        checksumSha256: checksum,
+        etag: null,
+        publicUrl: null,
+        verified: false,
+        attempts: 0,
+        message: `Unsupported image content type "${normalizedType}". Allowed: png, jpeg, webp, svg+xml.`,
+      };
+    }
+
+    if (input.data.length === 0 || input.data.length > MAX_CLOUDINARY_IMAGE_BYTES) {
+      return {
+        ok: false,
+        provider: 'cloudinary',
+        key: safeKey,
+        assetId: null,
+        sizeBytes: input.data.length,
+        checksumSha256: checksum,
+        etag: null,
+        publicUrl: null,
+        verified: false,
+        attempts: 0,
+        message: `Image size (${input.data.length} bytes) must be between 1 and ${MAX_CLOUDINARY_IMAGE_BYTES} bytes.`,
+      };
+    }
+
+    return this.upload({
+      key: safeKey,
+      data: input.data,
+      contentType: normalizedType,
+      expectedSha256: checksum,
+    });
+  }
+
+  /**
    * Narrowly scoped cleanup helper that ONLY deletes temporary assets inside
-   * `frameforge/smoke-test/`. Refuses to delete any production or user media path.
+   * `frameforge/smoke-test/`. Refuses to delete any character reference, production,
+   * thumbnail, or user media path.
    */
   public async deleteSmokeTestAsset(params: {
     publicId: string;
@@ -635,4 +729,85 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
       cleanup: cleanupSummary,
     };
   }
+
+  /**
+   * Computes tracked asset counts and stored bytes from application metadata.
+   * Explicitly marks bandwidth/transformations as unavailable from metadata unless
+   * an administrator syncs provider-reported figures.
+   */
+  public static summarizeTrackedUsage(input: {
+    productionVideos: Array<{ sizeBytes: number; uploaded: boolean; failed?: boolean; duplicate?: boolean }>;
+    sceneImages: Array<{ sizeBytes: number; status: string }>;
+    characterRefs: Array<{ sizeBytes: number; status: string }>;
+    thumbnails: Array<{ sizeBytes: number; hasComposited: boolean }>;
+  }): {
+    dataSource: 'tracked_metadata_estimate';
+    videoCount: number;
+    videoBytes: number;
+    sceneImageCount: number;
+    sceneImageBytes: number;
+    characterRefCount: number;
+    characterRefBytes: number;
+    thumbnailCount: number;
+    thumbnailBytes: number;
+    totalStoredBytes: number;
+    failedUploads: number;
+    duplicateSkipped: number;
+    providerBandwidthReported: false;
+    providerTransformationsReported: false;
+    retentionSafetyRule: string;
+  } {
+    let videoCount = 0;
+    let videoBytes = 0;
+    let failedUploads = 0;
+    let duplicateSkipped = 0;
+    for (const v of input.productionVideos) {
+      if (v.uploaded) {
+        videoCount += 1;
+        videoBytes += Math.max(0, v.sizeBytes || 0);
+      }
+      if (v.failed) failedUploads += 1;
+      if (v.duplicate) duplicateSkipped += 1;
+    }
+
+    let sceneImageCount = 0;
+    let sceneImageBytes = 0;
+    for (const img of input.sceneImages) {
+      if (img.status === 'generated' || img.status === 'reused') {
+        if (img.status === 'reused') duplicateSkipped += 1;
+        else {
+          sceneImageCount += 1;
+          sceneImageBytes += Math.max(0, img.sizeBytes || 0);
+        }
+      } else if (img.status === 'failed') {
+        failedUploads += 1;
+      }
+    }
+
+    const activeRefs = input.characterRefs.filter((r) => r.status !== 'deleted');
+    const characterRefCount = activeRefs.length;
+    const characterRefBytes = activeRefs.reduce((a, r) => a + Math.max(0, r.sizeBytes || 0), 0);
+
+    const thumbnailCount = input.thumbnails.filter((t) => t.hasComposited).length;
+    const thumbnailBytes = input.thumbnails.reduce((a, t) => a + Math.max(0, t.sizeBytes || 0), 0);
+
+    return {
+      dataSource: 'tracked_metadata_estimate',
+      videoCount,
+      videoBytes,
+      sceneImageCount,
+      sceneImageBytes,
+      characterRefCount,
+      characterRefBytes,
+      thumbnailCount,
+      thumbnailBytes,
+      totalStoredBytes: videoBytes + sceneImageBytes + characterRefBytes + thumbnailBytes,
+      failedUploads,
+      duplicateSkipped,
+      providerBandwidthReported: false,
+      providerTransformationsReported: false,
+      retentionSafetyRule: 'Protected: in-use character references, thumbnails, and production assets are never auto-deleted.',
+    };
+  }
 }
+

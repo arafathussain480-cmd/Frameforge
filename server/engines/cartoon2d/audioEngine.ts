@@ -5,6 +5,10 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { GoogleGenAI } from '@google/genai';
 import { extractWavRmsEnvelope } from './lipSync.ts';
+import {
+  buildVoiceDirectionForLanguage,
+  normalizeVoiceLanguage,
+} from '../voiceLanguage.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, MusicCue, VoiceId } from './types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -216,22 +220,38 @@ export function isTtsConfigured(): boolean {
 }
 
 /**
- * Deterministic SHA-256 cache key so identical dialogue text + voice + emotion + model
+ * Deterministic SHA-256 cache key so identical dialogue text + voice + emotion + model + language
  * is synthesized only once and reused across retries or scenes.
+ * Keeps v1 hash identical for default en-US 2D cartoon lines so existing caches remain valid.
  */
 export function computeTtsCacheKey(params: {
   text: string;
   voiceId: VoiceId;
   style: string;
   modelUsed: TtsModelId;
+  language?: string;
+  deliveryStyle?: string;
 }): string {
-  const payload = JSON.stringify({
-    v: 1,
-    model: params.modelUsed,
-    voice: params.voiceId,
-    style: params.style.trim(),
-    text: params.text.trim(),
-  });
+  const language = (params.language ?? 'en-US').trim() || 'en-US';
+  const deliveryStyle = (params.deliveryStyle ?? '').trim();
+  const payload =
+    language === 'en-US' && !deliveryStyle
+      ? JSON.stringify({
+          v: 1,
+          model: params.modelUsed,
+          voice: params.voiceId,
+          style: params.style.trim(),
+          text: params.text.trim(),
+        })
+      : JSON.stringify({
+          v: 2,
+          model: params.modelUsed,
+          language,
+          voice: params.voiceId,
+          style: params.style.trim(),
+          deliveryStyle,
+          text: params.text.trim(),
+        });
   return crypto.createHash('sha256').update(payload, 'utf-8').digest('hex').slice(0, 32);
 }
 
@@ -254,16 +274,19 @@ function isRetryableTtsError(err: unknown): boolean {
 export async function synthesizeDialogueLine(
   line: DialogueLine,
   character?: CharacterDesign,
-  options: { expressive?: boolean; maxRetries?: number } = {},
+  options: { expressive?: boolean; maxRetries?: number; language?: string; deliveryStyle?: string } = {},
 ): Promise<SynthesizedLineResult> {
   if (!isTtsConfigured()) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
   const voice: VoiceId = character?.voiceId ?? 'Kore';
-  const style = character?.voiceStyle
-    ? `${character.voiceStyle}; emotion: ${line.emotion}`
-    : `Clear animated narrator; emotion: ${line.emotion}`;
+  const language = (options.language ?? 'en-US').trim() || 'en-US';
+  const style = options.deliveryStyle?.trim()
+    ? options.deliveryStyle.trim()
+    : character?.voiceStyle
+      ? `${character.voiceStyle}; emotion: ${line.emotion}`
+      : `Clear animated narrator; emotion: ${line.emotion}`;
   const modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
   const maxRetries = Math.min(3, Math.max(1, options.maxRetries ?? 3));
 
@@ -289,7 +312,7 @@ export async function synthesizeDialogueLine(
         generation_config: {
           speech_config: [
             {
-              language: 'en-US',
+              language,
               voice,
             },
           ],
@@ -338,15 +361,28 @@ export async function synthesizeDialogueLineWithCache(
   cacheDir: string,
   options: {
     expressive?: boolean;
+    language?: string;
+    deliveryStyle?: string;
     synthesizer?: typeof synthesizeDialogueLine;
   } = {},
 ): Promise<CachedDialogueAudioResult> {
   const voiceId: VoiceId = character?.voiceId ?? 'Kore';
-  const style = character?.voiceStyle
-    ? `${character.voiceStyle}; emotion: ${line.emotion}`
-    : `Clear animated narrator; emotion: ${line.emotion}`;
+  const language = (options.language ?? 'en-US').trim() || 'en-US';
+  const deliveryStyle = (options.deliveryStyle ?? '').trim();
+  const style = deliveryStyle
+    ? deliveryStyle
+    : character?.voiceStyle
+      ? `${character.voiceStyle}; emotion: ${line.emotion}`
+      : `Clear animated narrator; emotion: ${line.emotion}`;
   const modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
-  const cacheKey = computeTtsCacheKey({ text: line.text, voiceId, style, modelUsed });
+  const cacheKey = computeTtsCacheKey({
+    text: line.text,
+    voiceId,
+    style,
+    modelUsed,
+    language,
+    deliveryStyle: deliveryStyle || undefined,
+  });
   const wavPath = path.join(cacheDir, 'tts', `${cacheKey}.wav`);
   const metaPath = path.join(cacheDir, 'tts', `${cacheKey}.json`);
 
@@ -398,7 +434,11 @@ export async function synthesizeDialogueLineWithCache(
   }
 
   const synthFn = options.synthesizer ?? synthesizeDialogueLine;
-  const result = await synthFn(line, character, { expressive: options.expressive });
+  const result = await synthFn(line, character, {
+    expressive: options.expressive,
+    language,
+    deliveryStyle: deliveryStyle || undefined,
+  });
   writeAtomic(wavPath, result.wavBuffer);
   writeAtomic(
     metaPath,
@@ -556,6 +596,7 @@ export async function prepareEpisodeAudioAssets(
   options: {
     cacheDir: string;
     expressive?: boolean;
+    language?: string;
     requireTts?: boolean;
     synthesizer?: typeof synthesizeDialogueLine;
   },
@@ -601,8 +642,29 @@ export async function prepareEpisodeAudioAssets(
       }
 
       try {
+        const castVoicesInUse = manifest.characters.map((c) => c.voiceId);
+        const resolvedLanguage = options.language
+          ? normalizeVoiceLanguage(options.language, '2d_cartoon')
+          : manifest.language
+            ? normalizeVoiceLanguage(manifest.language, '2d_cartoon')
+            : undefined;
+        const direction = resolvedLanguage
+          ? buildVoiceDirectionForLanguage({
+              text: line.text,
+              language: resolvedLanguage,
+              speakerVoiceId: character?.voiceId ?? null,
+              characterVoiceStyle: character?.voiceStyle ?? null,
+              emotionHint: line.emotion,
+              isNarrator: line.speakerId === 'narrator' || !character,
+              expressiveModel: Boolean(options.expressive),
+              enableVocalBursts: false,
+              castVoicesInUse,
+            })
+          : null;
         const res = await synthesizeDialogueLineWithCache(line, character, options.cacheDir, {
           expressive: options.expressive,
+          language: resolvedLanguage,
+          deliveryStyle: direction?.style,
           synthesizer: options.synthesizer,
         });
         if (res.cacheHit) cacheHitCount += 1;

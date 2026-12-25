@@ -1,6 +1,8 @@
 export type NavSection =
   | 'studio'
   | 'productions'
+  | 'characters'
+  | 'thumbnails'
   | 'overview'
   | 'modes'
   | 'test-lab'
@@ -469,9 +471,12 @@ export type PipelineStageId =
   | 'storyboard_creation'
   | 'scene_planning'
   | 'character_asset_prep'
+  | 'character_reference_prep'
+  | 'image_generation'
   | 'voice_generation'
   | 'lip_sync_processing'
   | 'animation_rendering'
+  | 'cinematic_movement'
   | 'video_generation'
   | 'audio_mixing'
   | 'video_assembly'
@@ -545,6 +550,7 @@ export interface ProductionStoryboard {
   title: string;
   synopsis: string;
   mode: ProductionMode;
+  language?: 'bn-BD' | 'en-US';
   targetDurationSeconds: number;
   sceneCount: number;
   characters: Array<{
@@ -575,6 +581,9 @@ export interface PipelineLogEntry {
 export interface VoiceAssetSummary {
   lineId: string;
   speakerId: string;
+  voiceId?: string;
+  language?: string;
+  emotion?: string;
   textPreview: string;
   modelUsed: string | null;
   durationSeconds: number;
@@ -582,10 +591,213 @@ export interface VoiceAssetSummary {
   status: 'synthesized' | 'cached' | 'skipped' | 'blocked';
 }
 
+export interface CharacterRefAssetSummary {
+  characterId: string;
+  characterName: string;
+  profileId: string | null;
+  referenceId: string | null;
+  secureUrl: string | null;
+  approved: boolean;
+  source: 'library_approved' | 'unlinked';
+}
+
+export interface SceneImageAssetSummary {
+  shotId: string;
+  status: 'generated' | 'reused' | 'failed' | 'blocked_quota' | 'blocked_not_configured';
+  publicId: string | null;
+  assetId: string | null;
+  secureUrl: string | null;
+  checksumSha256: string | null;
+  contentType: string | null;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  referenceIdsUsed: string[];
+  promptUsed: string;
+  usageRequestId: string | null;
+  error: string | null;
+  generatedAt: string;
+}
+
+export interface FluxProviderConfigStatus {
+  providerId: string;
+  modelId: string;
+  configured: boolean;
+  mode: 'worker_proxy' | 'cloudflare_rest' | 'unconfigured';
+  missingEnvVars: string[];
+  maxReferenceImages: number;
+  paidFallbackEnabled: false;
+  notes: string;
+}
+
+export interface ImageQuotaSettings {
+  budgetVerified: boolean;
+  dailyRequestLimit: number;
+  monthlyRequestLimit: number;
+  maxConcurrentRequests: number;
+  maxRetries: number;
+  verifiedNote: string;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ImageUsageSummary {
+  settings: ImageQuotaSettings;
+  dayUtc: string;
+  monthUtc: string;
+  dailyUsed: number;
+  dailyRemaining: number | null;
+  monthlyUsed: number;
+  monthlyRemaining: number | null;
+  inFlightRequests: number;
+  providerReportedNeuronsMonthly: number;
+  unreportedRequestCountMonthly: number;
+  quotaBlockedTotal: number;
+  failedTotal: number;
+}
+
+export interface CharacterImmutableTraits {
+  canonicalAppearance: string;
+  facialStructure: string;
+  ageAppearance: string;
+  hairstyle: string;
+  eyeDescription: string;
+  fixedClothing: string;
+  accessories: string;
+  visualFeatures: string;
+}
+
+export interface CharacterReferenceRecord {
+  id: string;
+  characterId: string;
+  ownerUserId: string;
+  label: string;
+  status: 'pending' | 'approved' | 'rejected';
+  isPrimary: boolean;
+  cloudinaryAssetId: string | null;
+  cloudinaryPublicId: string;
+  secureUrl: string;
+  checksumSha256: string;
+  contentType: 'image/png' | 'image/jpeg' | 'image/webp';
+  width: number;
+  height: number;
+  sizeBytes: number;
+  source: 'upload' | 'flux_generated';
+  promptUsed: string | null;
+  usedInRunIds: string[];
+  createdAt: string;
+  approvedAt: string | null;
+  approvedBy: string | null;
+}
+
+export interface CharacterProfile {
+  id: string;
+  ownerUserId: string;
+  name: string;
+  styleMode: 'realistic_cinematic' | '2d_cartoon';
+  immutableTraits: CharacterImmutableTraits;
+  voiceId: 'Kore' | 'Puck' | 'Charon' | 'Zephyr' | 'Fenrir';
+  primaryReferenceId: string | null;
+  references: CharacterReferenceRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ThumbnailStyle = 'realistic_cinematic' | '2d_cartoon';
+
+export interface ThumbnailConcept {
+  title: string;
+  headline: string;
+  subjectAndComposition: string;
+  facialExpressionAndEmotion: string;
+  lightingAndEnvironment: string;
+  imagePrompt: string;
+  seoTitle: string;
+  seoDescription: string;
+  keywords: string[];
+  style?: ThumbnailStyle;
+  brandLabel?: string;
+}
+
+export interface ThumbnailAssetRecord {
+  id: string;
+  runId: string;
+  productionRunId: string | null;
+  ownerUserId: string;
+  style: ThumbnailStyle;
+  concept: ThumbnailConcept;
+  providerId: string;
+  modelId: string;
+  imageUrl: string | null;
+  cloudinaryUrl: string | null;
+  backgroundUrl: string | null;
+  compositedUrl: string | null;
+  compositedSvg: string | null;
+  headlineText: string;
+  brandLabel: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  referenceIdsUsed: string[];
+  usageRequestId: string | null;
+  status: string;
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  approvedBy: string | null;
+  approvedAt: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PipelineAssetsState {
   compiledSifCount?: number;
   lipSyncCueCount?: number;
+  characterReferences?: CharacterRefAssetSummary[];
+  sceneImages?: SceneImageAssetSummary[];
+  movementPlan?: Array<{
+    shotId: string;
+    profileId: string;
+    profileLabel: string;
+    intensity: 'subtle' | 'balanced' | 'dynamic';
+    durationSeconds: number;
+    transitionOut: string;
+    transitionDurationSeconds: number;
+    parallaxMode: 'layered_parallax' | 'ken_burns_flat';
+    parallaxHonestyNote: string;
+    sourceCameraHint: string;
+  }>;
+  qualityReport?: {
+    passed: boolean;
+    checkedAt: string;
+    avSyncDriftSeconds: number | null;
+    audioClippedSamples: number | null;
+    audioPeakAmplitude: number | null;
+    blackSegments: Array<{ startSeconds: number; endSeconds: number; durationSeconds: number }>;
+    checks: Array<{
+      category: 'video' | 'audio' | 'images' | 'production';
+      name: string;
+      passed: boolean;
+      severity: 'error' | 'warning' | 'info';
+      detail: string;
+    }>;
+    warnings: string[];
+    errors: string[];
+    summary: string;
+  } | null;
+  thumbnailAsset?: {
+    id: string;
+    compositedUrl: string | null;
+    backgroundUrl: string | null;
+    approvalStatus: 'pending' | 'approved' | 'rejected';
+  } | null;
   voiceAssets?: VoiceAssetSummary[];
+  subtitles?: {
+    language: 'bn-BD' | 'en-US';
+    format: 'srt';
+    cueCount: number;
+    srtContent: string;
+  } | null;
   localVideoPath?: string | null;
   localVideoAvailable?: boolean;
   localArtifactId?: string | null;
@@ -651,6 +863,9 @@ export interface ProductionRun {
   prompt: string;
   mode: ProductionMode;
   cinematicProviderId: CinematicProviderId | null;
+  cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
+  movementIntensity?: 'subtle' | 'balanced' | 'dynamic';
+  ttsLanguage?: string;
   durationSeconds: number;
   aspectRatio: '16:9' | '9:16';
   resolution: string;
@@ -674,5 +889,115 @@ export interface ProductionRun {
   startedAt: string | null;
   completedAt: string | null;
 }
+
+export interface QuotaCategorySummary {
+  config: {
+    category: string;
+    label: string;
+    provider: string;
+    unit: 'requests' | 'minutes' | 'bytes' | 'transformations';
+    dailyLimit: number;
+    monthlyLimit: number;
+    warningThresholdPercent: number;
+    paused: boolean;
+    verified: boolean;
+    note: string;
+    updatedAt: string;
+    updatedBy: string | null;
+  };
+  dailyUsed: number;
+  dailyRemaining: number | null;
+  monthlyUsed: number;
+  monthlyRemaining: number | null;
+  providerReportedMonthly: number;
+  estimatedUnreportedMonthly: number;
+  blockedCountMonthly: number;
+  failedCountMonthly: number;
+  percentOfMonthly: number | null;
+  status: 'ok' | 'warning' | 'critical' | 'blocked' | 'unverified' | 'paused';
+}
+
+export interface QuotaGovernanceSummary {
+  dayUtc: string;
+  monthUtc: string;
+  globalPaused: boolean;
+  paidFallbackEnabled: false;
+  categories: QuotaCategorySummary[];
+  warnings: string[];
+  recentEvents: Array<{
+    id: string;
+    category: string;
+    provider: string;
+    units: number;
+    unit: string;
+    usageSource: 'provider_reported' | 'estimated_unreported';
+    status: string;
+    errorMessage: string | null;
+    createdAt: string;
+  }>;
+  cloudinaryTracked?: {
+    dataSource: 'tracked_metadata_estimate';
+    videoCount: number;
+    videoBytes: number;
+    sceneImageCount: number;
+    sceneImageBytes: number;
+    characterRefCount: number;
+    characterRefBytes: number;
+    thumbnailCount: number;
+    thumbnailBytes: number;
+    totalStoredBytes: number;
+    failedUploads: number;
+    duplicateSkipped: number;
+    retentionSafetyRule: string;
+  };
+}
+
+export interface CinematicCapacityReport {
+  generatedAt: string;
+  mode: 'realistic_cinematic_still_motion';
+  target: {
+    episodesPerDay: number;
+    episodesPerMonth: number;
+    episodeDurationMinutes: number;
+    totalFinishedMinutesPerMonth: number;
+    mandatoryPaidAiSpendUsd: 0;
+  };
+  benchmarkStatus: 'not_proven_until_real_authorized_benchmark';
+  benchmarkNote: string;
+  githubActions: {
+    inspectedWorkflows: Array<{
+      path: string;
+      runnerType: string;
+      timeoutMinutes: number;
+      artifactRetentionDays: number;
+      cacheEnabled: boolean;
+      concurrencyGroup: string;
+      cancelInProgress: boolean;
+      retryStrategy: string;
+    }>;
+    measuredVsEstimated: Array<{
+      metric: string;
+      oneTenMinEpisode: string;
+      thirtyTenMinEpisodes: string;
+      dataSource: 'measured' | 'estimated';
+    }>;
+    planVisibilityCaveat: string;
+  };
+  cloudinary: {
+    freeCreditsNote: string;
+    multiBitrateMatrix: Array<{
+      label: string;
+      videoBitrateMbps: number;
+      audioBitrateKbps: number;
+      sizePer10MinMb: number;
+      storage30EpisodesGb: number;
+      fitsCloudinary25CreditsIf1xEgress: boolean;
+    }>;
+    estimatedImageAssets30EpisodesMb: number;
+    retentionPolicyRules: string[];
+  };
+  distinctionNote: string;
+}
+
 
 
