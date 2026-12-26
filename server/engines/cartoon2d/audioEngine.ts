@@ -288,7 +288,7 @@ export async function synthesizeDialogueLine(
     : character?.voiceStyle
       ? `${character.voiceStyle}; emotion: ${line.emotion}`
       : `Clear animated narrator; emotion: ${line.emotion}`;
-  const modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  let modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
   const maxRetries = Math.min(3, Math.max(1, options.maxRetries ?? 3));
 
   let lastError: unknown = null;
@@ -338,6 +338,11 @@ export async function synthesizeDialogueLine(
       };
     } catch (err) {
       lastError = err;
+      const errText = err instanceof Error ? err.message : String(err);
+      if (modelUsed === 'gemini-3.8-flash-lite-tts' && /429|rate limit|quota/i.test(errText)) {
+        modelUsed = 'gemini-3.8-flash-tts';
+        continue;
+      }
       if (!isRetryableTtsError(err) || attempt >= maxRetries) {
         if (err instanceof Error) {
           throw new Error(redactKey(err.message));
