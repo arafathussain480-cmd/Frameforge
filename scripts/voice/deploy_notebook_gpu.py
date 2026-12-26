@@ -44,23 +44,29 @@ subprocess.run(["uv", "pip", "install", "--python", str(venv_python), *deps], ch
 subprocess.run([str(venv_python), "-m", "spacy", "download", "en_core_web_sm"], check=True)
 print("[PASS] Python 3.12 venv and dependencies installed.")
 
-# Download both Mithi models
-flash_dir = Path("./mithi-v2-flash").resolve()
-flash_dir.mkdir(parents=True, exist_ok=True)
-print(f"Downloading Mithi v2 Flash (Bengali primary) to {flash_dir}...")
-subprocess.run([
-    str(venv_python), "-c",
-    f"from huggingface_hub import snapshot_download; snapshot_download(repo_id='Oomni/mithi-v2-flash', local_dir=r'{flash_dir}')"
-], check=True)
+# Reuse existing complete model folders; download only if files are missing.
+from huggingface_hub import snapshot_download
 
-tiny_dir = Path("./mithi-tiny-weights").resolve()
-tiny_dir.mkdir(parents=True, exist_ok=True)
-print(f"Downloading Mithi Tiny (English primary) to {tiny_dir}...")
-subprocess.run([
-    str(venv_python), "-c",
-    f"from huggingface_hub import snapshot_download; snapshot_download(repo_id='Oomni/mithi-tiny', local_dir=r'{tiny_dir}')"
-], check=True)
-print("[PASS] Both Mithi models downloaded successfully.")
+models = [
+    ("Mithi v2 Flash (Bengali)", "Oomni/mithi-v2-flash",
+     Path("./mithi-v2-flash"), ["voices.safetensors", "config.json", "run.py"]),
+    ("Mithi Tiny (English)", "Oomni/mithi-tiny",
+     Path("./mithi-tiny-weights"), ["voices.safetensors", "chars.json", "word_encoder.safetensors"]),
+]
+
+for label, repo, model_dir, required in models:
+    missing = [name for name in required if not (model_dir / name).is_file()]
+    if not missing:
+        print(f"[REUSE] {label}: existing model files verified.")
+        continue
+    print(f"[DOWNLOAD] {label}: missing {missing}")
+    model_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id=repo, local_dir=str(model_dir))
+    missing = [name for name in required if not (model_dir / name).is_file()]
+    if missing:
+        raise RuntimeError(f"{label} incomplete after download: {missing}")
+
+print("[PASS] Both Mithi model folders verified.")
 
 worker_token = os.environ.get("VOICE_WORKER_TOKEN", "").strip()
 if not worker_token:
