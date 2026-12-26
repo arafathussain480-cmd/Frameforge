@@ -64,7 +64,7 @@ function getAudioAiClient(): GoogleGenAI {
   return audioAi;
 }
 
-export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' | 'gemini-3.1-flash-tts-preview' | 'gemini-2.5-flash-preview-tts';
 
 export interface SynthesizedLineResult {
   lineId: string;
@@ -339,8 +339,15 @@ export async function synthesizeDialogueLine(
     } catch (err) {
       lastError = err;
       const errText = err instanceof Error ? err.message : String(err);
-      if (modelUsed === 'gemini-3.8-flash-lite-tts' && /429|rate limit|quota/i.test(errText)) {
-        modelUsed = 'gemini-3.8-flash-tts';
+      const nextModel: Partial<Record<TtsModelId, TtsModelId>> = {
+        'gemini-3.8-flash-lite-tts': 'gemini-3.8-flash-tts',
+        'gemini-3.8-flash-tts': 'gemini-3.1-flash-tts-preview',
+        'gemini-3.1-flash-tts-preview': 'gemini-2.5-flash-preview-tts',
+      };
+      const fallbackModel = nextModel[modelUsed];
+      if (fallbackModel && /429|rate limit|quota|404|not found|not supported/i.test(errText)) {
+        modelUsed = fallbackModel;
+        attempt -= 1;
         continue;
       }
       if (!isRetryableTtsError(err) || attempt >= maxRetries) {
