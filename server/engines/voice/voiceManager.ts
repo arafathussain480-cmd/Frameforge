@@ -565,7 +565,7 @@ export class VoiceAutomationManager {
 
         if (!decision.eligible || !decision.chosenProviderId) {
           segmentFailureReason =
-            decision.pauseReason ?? segmentFailureReason ?? 'No eligible free voice provider or worker.';
+            segmentFailureReason ?? decision.pauseReason ?? 'No eligible free voice provider or worker.';
           break;
         }
 
