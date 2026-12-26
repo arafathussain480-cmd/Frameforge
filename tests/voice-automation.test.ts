@@ -953,6 +953,173 @@ async function main() {
       );
     });
 
+    await test('9. Health payload & backend parser accurately report unloaded models, stale supportedProviders, and redacted bn-BD diagnostics', async () => {
+      // 9a. Python _build_health_payload must return ok=False and empty supportedProviders when load failed.
+      const pyFailedLoad = spawnSync(
+        'python3',
+        [
+          '-c',
+          [
+            'import json, sys',
+            'sys.path.insert(0, "scripts/voice")',
+            'import mithi_worker as w',
+            'orig = w._inspect_environment',
+            'def fake_inspect(*args, **kwargs):',
+            '    return {"ok": True, "deviceUsed": "cuda", "supportedProviders": ["mithi-v2-flash", "mithi-tiny"], "models": {"mithi-v2-flash": {"ok": True, "modelRepo": "Oomni/mithi-v2-flash", "supportedLanguages": ["bn", "en"]}, "mithi-tiny": {"ok": True, "modelRepo": "Oomni/mithi-tiny", "supportedLanguages": ["bn", "en"]}}}',
+            'w._inspect_environment = fake_inspect',
+            'pool = {"mithi-v2-flash": {"instance": None, "error": "CUDA OOM"}, "mithi-tiny": {"instance": None, "error": "missing"}}',
+            'r_none = w._build_health_payload({}, "cuda", pool)',
+            'pool["mithi-v2-flash"]["instance"] = object()',
+            'pool["mithi-v2-flash"]["error"] = None',
+            'r_flash = w._build_health_payload({}, "cuda", pool)',
+            'w._inspect_environment = orig',
+            'print(json.dumps({"none": r_none, "flash": r_flash}))',
+          ].join('\n'),
+        ],
+        { encoding: 'utf-8' },
+      );
+      assert.equal(pyFailedLoad.status, 0, pyFailedLoad.stderr);
+      const pyHealth = JSON.parse(pyFailedLoad.stdout) as {
+        none: { ok: boolean; modelLoaded: boolean; supportedProviders: string[]; loadError: string; models: Record<string, { ok: boolean }> };
+        flash: { ok: boolean; modelLoaded: boolean; supportedProviders: string[]; provider: string; models: Record<string, { ok: boolean }> };
+      };
+      assert.equal(pyHealth.none.ok, false);
+      assert.equal(pyHealth.none.modelLoaded, false);
+      assert.deepEqual(pyHealth.none.supportedProviders, []);
+      assert.equal(pyHealth.none.models['mithi-v2-flash'].ok, false);
+      assert.match(pyHealth.none.loadError, /CUDA OOM/);
+
+      assert.equal(pyHealth.flash.ok, true);
+      assert.equal(pyHealth.flash.modelLoaded, true);
+      assert.deepEqual(pyHealth.flash.supportedProviders, ['mithi-v2-flash']);
+      assert.equal(pyHealth.flash.provider, 'mithi-v2-flash');
+      assert.equal(pyHealth.flash.models['mithi-v2-flash'].ok, true);
+      assert.equal(pyHealth.flash.models['mithi-tiny'].ok, false);
+
+      // 9b. Backend rejects HTTP 200 with modelLoaded=false or stale unloaded models, and surfaces redacted loadError.
+      process.env.VOICE_ALLOW_LOCALHOST_WORKERS = 'true';
+      process.env.VOICE_KAGGLE_WORKER_URL = 'https://kaggle-mock.example.com';
+      process.env.VOICE_KAGGLE_WORKER_TOKEN = 'secret-token-value';
+      const offlineLocal = async () => ({
+        available: false,
+        healthy: false,
+        device: 'cpu' as const,
+        gpuName: null,
+        vramMb: null,
+        supportedProviders: [],
+        missingPrerequisites: ['torch'],
+        error: 'Local Mithi CPU prerequisites incomplete (python:torch)',
+      });
+
+      const mgrUnloaded = new SmartCpuGpuManager({
+        localProbe: offlineLocal,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              modelLoaded: false,
+              supportedProviders: ['mithi-v2-flash'],
+              loadError: 'mithi-v2-flash failed with Bearer super-secret-token',
+              models: {
+                'mithi-v2-flash': { ok: true, modelLoaded: false, modelRepo: 'Oomni/mithi-v2-flash', supportedLanguages: ['bn', 'en'], loadError: 'CUDA out of memory' },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      });
+      const unloadedWorkers = await mgrUnloaded.probeAllWorkers();
+      const kaggleUnloaded = unloadedWorkers.find((w) => w.workerId === 'kaggle-gpu-worker');
+      assert.ok(kaggleUnloaded);
+      assert.equal(kaggleUnloaded.healthy, false);
+      assert.equal(kaggleUnloaded.available, false);
+      assert.deepEqual(kaggleUnloaded.supportedProviders, []);
+      assert.match(kaggleUnloaded.error ?? '', /mithi-v2-flash failed/);
+      assert.ok(!(kaggleUnloaded.error ?? '').includes('super-secret-token'));
+      assert.match(kaggleUnloaded.error ?? '', /Bearer \[REDACTED\]/);
+
+      const store = new VoiceAutomationStore({
+        filePath: path.join(tmpDir, 'voice-store-9.json'),
+        usePostgres: false,
+      });
+      const flashCap = await new MithiV2FlashProvider({ gpuManager: mgrUnloaded }).getCapability({
+        dailyMinutesUsed: 0,
+        monthlyMinutesUsed: 0,
+        dailyRequestsUsed: 0,
+        monthlyRequestsUsed: 0,
+        dailyMinuteLimit: 15,
+        monthlyMinuteLimit: 300,
+        evaluationStatus: 'not_evaluated',
+        qualityBenchmark: await store.getQualityBenchmarkSummary('mithi-v2-flash'),
+        workers: unloadedWorkers,
+      });
+      const blockedPlan = mgrUnloaded.selectExecutionPlan({
+        settings: await store.getSettings(),
+        capabilities: [flashCap],
+        workers: unloadedWorkers,
+        language: 'bn-BD',
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(blockedPlan.eligible, false);
+      assert.match(blockedPlan.pauseReason ?? '', /^No eligible Mithi voice model \(mithi-v2-flash or mithi-tiny\) is currently healthy for bn-BD\./);
+      assert.match(blockedPlan.pauseReason ?? '', /Gemini TTS and paid fallbacks disabled/i);
+      assert.match(blockedPlan.pauseReason ?? '', /Diagnostics:.*kaggle-gpu-worker:/);
+      assert.ok(!(blockedPlan.pauseReason ?? '').includes('super-secret-token'));
+
+      // 9c. Backend accepts worker when ONLY mithi-v2-flash is loaded and routes bn-BD to it.
+      const mgrFlashOnly = new SmartCpuGpuManager({
+        localProbe: offlineLocal,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              modelLoaded: true,
+              cudaAvailable: true,
+              supportedProviders: ['mithi-v2-flash', 'mithi-tiny'],
+              models: {
+                'mithi-v2-flash': { ok: true, modelLoaded: true, modelRepo: 'Oomni/mithi-v2-flash', supportedLanguages: ['bn', 'en'] },
+                'mithi-tiny': { ok: false, modelLoaded: false, modelRepo: 'Oomni/mithi-tiny', supportedLanguages: ['bn', 'en'], loadError: 'not loaded' },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      });
+      const flashWorkers = await mgrFlashOnly.probeAllWorkers();
+      const kaggleFlash = flashWorkers.find((w) => w.workerId === 'kaggle-gpu-worker');
+      assert.ok(kaggleFlash);
+      assert.equal(kaggleFlash.healthy, true);
+      assert.deepEqual(kaggleFlash.supportedProviders, ['mithi-v2-flash']);
+
+      const flashOnlySettings = await store.updateSettings({ gpuPolicy: 'prefer_gpu_when_healthy' }, 'admin');
+      const flashCapHealthy = await new MithiV2FlashProvider({ gpuManager: mgrFlashOnly }).getCapability({
+        dailyMinutesUsed: 0,
+        monthlyMinutesUsed: 0,
+        dailyRequestsUsed: 0,
+        monthlyRequestsUsed: 0,
+        dailyMinuteLimit: 15,
+        monthlyMinuteLimit: 300,
+        evaluationStatus: 'not_evaluated',
+        qualityBenchmark: await store.getQualityBenchmarkSummary('mithi-v2-flash'),
+        workers: flashWorkers,
+      });
+      const bnReadyPlan = mgrFlashOnly.selectExecutionPlan({
+        settings: flashOnlySettings,
+        capabilities: [flashCapHealthy],
+        workers: flashWorkers,
+        language: 'bn-BD',
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(bnReadyPlan.eligible, true);
+      assert.equal(bnReadyPlan.chosenProviderId, 'mithi-v2-flash');
+      assert.equal(bnReadyPlan.executionDevice, 'gpu');
+
+      delete process.env.VOICE_KAGGLE_WORKER_URL;
+      delete process.env.VOICE_KAGGLE_WORKER_TOKEN;
+    });
+
     console.log(`\nResults: ${passed} passed`);
   } finally {
     if (origAllowLocal === undefined) delete process.env.VOICE_ALLOW_LOCALHOST_WORKERS;

@@ -725,14 +725,17 @@ def _build_health_payload(
     for mid in ("mithi-v2-flash", "mithi-tiny"):
         entry = model_pool.get(mid, {})
         loaded = entry.get("instance") is not None
+        disk_ok = bool(report["models"][mid]["ok"])
         report["models"][mid]["modelLoaded"] = loaded
         report["models"][mid]["loadError"] = entry.get("error")
-        if loaded and report["models"][mid]["ok"]:
+        report["models"][mid]["ok"] = bool(disk_ok and loaded)
+        if loaded and disk_ok:
             loaded_providers.append(mid)
 
     report["modelLoaded"] = len(loaded_providers) > 0
+    report["supportedProviders"] = loaded_providers
+    report["ok"] = len(loaded_providers) > 0
     if loaded_providers:
-        report["supportedProviders"] = loaded_providers
         report["provider"] = loaded_providers[0]
         report["modelRepo"] = MODEL_REGISTRY[loaded_providers[0]]["repoId"]
     report["loadError"] = None if loaded_providers else (
@@ -741,7 +744,7 @@ def _build_health_payload(
             for mid in ("mithi-v2-flash", "mithi-tiny")
             if model_pool.get(mid, {}).get("error")
         )
-        or None
+        or "No Mithi voice models loaded in worker memory."
     )
     return report
 

@@ -340,7 +340,7 @@ export class SmartCpuGpuManager {
     const fetchFn = this.customFetch ?? fetch;
     const healthUrl = `${validated.url.toString().replace(/\/+$/, '')}/health`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    const timeout = setTimeout(() => controller.abort(), 10_000);
     try {
       const res = await fetchFn(healthUrl, {
         method: 'GET',
@@ -351,8 +351,11 @@ export class SmartCpuGpuManager {
         signal: controller.signal,
       });
       const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      const ok = res.ok && body.ok === true;
       const modelsParsed = parseModelStatuses(body.models);
+      const rawModels =
+        body.models && typeof body.models === 'object'
+          ? (body.models as Record<string, Record<string, unknown>>)
+          : null;
 
       let reportedProviders: VoiceProviderId[];
       if (Array.isArray(body.supportedProviders)) {
@@ -366,6 +369,49 @@ export class SmartCpuGpuManager {
       } else {
         reportedProviders = ['mithi-tiny'];
       }
+
+      if (rawModels) {
+        reportedProviders = reportedProviders.filter((id) => {
+          const info = rawModels[id];
+          if (!info || typeof info !== 'object') return true;
+          if (info.modelLoaded === false) return false;
+          if (info.ok === false) return false;
+          return true;
+        });
+      }
+
+      const modelLoadedOk = body.modelLoaded !== false;
+      const ok = res.ok && body.ok === true && modelLoadedOk && reportedProviders.length > 0;
+
+      const perModelErrorSummary = rawModels
+        ? Object.entries(rawModels)
+            .map(([id, info]) => {
+              if (!info || typeof info !== 'object') return null;
+              const detail =
+                typeof info.loadError === 'string' && info.loadError.trim()
+                  ? info.loadError.trim()
+                  : typeof info.modelDirError === 'string' && info.modelDirError.trim()
+                    ? info.modelDirError.trim()
+                    : null;
+              return detail ? `${id}: ${detail}` : null;
+            })
+            .filter((v): v is string => Boolean(v))
+            .join('; ')
+        : '';
+
+      const rawError = ok
+        ? null
+        : typeof body.error === 'string' && body.error.trim()
+          ? body.error.trim()
+          : typeof body.loadError === 'string' && body.loadError.trim()
+            ? body.loadError.trim()
+            : perModelErrorSummary
+              ? perModelErrorSummary
+              : !modelLoadedOk
+                ? 'Worker responded HTTP 200 but reported modelLoaded=false.'
+                : res.ok && body.ok === true && reportedProviders.length === 0
+                  ? 'Worker responded HTTP 200 but no Mithi models are loaded and healthy.'
+                  : `Health check returned HTTP ${res.status}`;
 
       return {
         workerId: cfg.workerId,
@@ -384,11 +430,7 @@ export class SmartCpuGpuManager {
         supportedLanguagesByProvider: modelsParsed.supportedLanguagesByProvider,
         modelStatuses: modelsParsed.modelStatuses,
         lastCheckedAt: now,
-        error: ok
-          ? null
-          : typeof body.error === 'string'
-            ? body.error
-            : `Health check returned HTTP ${res.status}`,
+        error: rawError ? rawError.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]') : null,
         lifecycleNote: cfg.lifecycleNote,
       };
     } catch (err) {
@@ -622,6 +664,15 @@ export class SmartCpuGpuManager {
     }
 
     if (planCandidates.length === 0) {
+      const workerDiagnostics = workers
+        .map((w) => {
+          const reason = (w.error ?? (w.healthy ? `does not support ${language}` : 'unhealthy'))
+            .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+            .slice(0, 140);
+          return `${w.workerId}: ${reason}`;
+        })
+        .join('; ');
+      const diagSuffix = workerDiagnostics ? ` Diagnostics: ${workerDiagnostics}.` : '';
       return {
         eligible: false,
         chosenProviderId: null,
@@ -629,9 +680,9 @@ export class SmartCpuGpuManager {
         executionDevice: null,
         fallbackCandidates: [],
         pauseReason:
-          `No eligible Mithi voice model (${primaryId}${allowCrossModel ? ` or ${secondaryId}` : ''}) is currently healthy for ${language}. Job paused cleanly with completed checkpoints preserved (Gemini TTS and paid fallbacks disabled).`,
+          `No eligible Mithi voice model (${primaryId}${allowCrossModel ? ` or ${secondaryId}` : ''}) is currently healthy for ${language}. Job paused cleanly with completed checkpoints preserved (Gemini TTS and paid fallbacks disabled).${diagSuffix}`,
         explanation:
-          `Neither Mithi v2 Flash nor Mithi Tiny has a healthy worker supporting ${language}.`,
+          `Neither Mithi v2 Flash nor Mithi Tiny has a healthy worker supporting ${language}.${diagSuffix}`,
       };
     }
 
