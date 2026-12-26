@@ -3359,13 +3359,6 @@ export function createApp(options: CreateAppOptions = {}) {
       });
       return;
     }
-    if (voiceProvider === 'gemini-tts') {
-      res.status(400).json({
-        error:
-          'Gemini TTS has been permanently removed from FrameForge voice generation. Use auto, mithi-v2-flash, or mithi-tiny.',
-      });
-      return;
-    }
 
     const outcome = await activePipelineEngine.startProductionRun({
       ownerUserId: user.id,

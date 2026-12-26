@@ -9,8 +9,14 @@ coverage/
 data/
 out/
 .venv-voice/
+.venv-voice-312/
 .local/
 models/
+mithi-v2-flash/
+mithi-tiny-weights/
 *.safetensors
 *.onnx
+__pycache__/
+*.pyc
+*.pyo
 scripts/voice/diagnostics-output/

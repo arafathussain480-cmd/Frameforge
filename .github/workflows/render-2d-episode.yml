@@ -12,7 +12,7 @@ on:
         required: false
         default: ""
       require_tts:
-        description: "If 'true', fail if dialogue exists and GEMINI_API_KEY secret is missing"
+        description: "Legacy flag (default false). Production voice generation uses Mithi-only workers (mithi-v2-flash / mithi-tiny); Gemini TTS is disabled."
         required: false
         default: "false"
 
