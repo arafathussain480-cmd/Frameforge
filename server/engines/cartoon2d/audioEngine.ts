@@ -64,7 +64,7 @@ function getAudioAiClient(): GoogleGenAI {
   return audioAi;
 }
 
-export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' | 'gemini-3.1-flash-tts-preview' | 'gemini-2.5-flash-preview-tts';
+export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
 
 export interface SynthesizedLineResult {
   lineId: string;
@@ -288,7 +288,7 @@ export async function synthesizeDialogueLine(
     : character?.voiceStyle
       ? `${character.voiceStyle}; emotion: ${line.emotion}`
       : `Clear animated narrator; emotion: ${line.emotion}`;
-  let modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  const modelUsed: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
   const maxRetries = Math.min(3, Math.max(1, options.maxRetries ?? 3));
 
   let lastError: unknown = null;
@@ -338,18 +338,6 @@ export async function synthesizeDialogueLine(
       };
     } catch (err) {
       lastError = err;
-      const errText = err instanceof Error ? err.message : String(err);
-      const nextModel: Partial<Record<TtsModelId, TtsModelId>> = {
-        'gemini-3.8-flash-lite-tts': 'gemini-3.8-flash-tts',
-        'gemini-3.8-flash-tts': 'gemini-3.1-flash-tts-preview',
-        'gemini-3.1-flash-tts-preview': 'gemini-2.5-flash-preview-tts',
-      };
-      const fallbackModel = nextModel[modelUsed];
-      if (fallbackModel && /429|rate limit|quota|404|not found|not supported/i.test(errText)) {
-        modelUsed = fallbackModel;
-        attempt -= 1;
-        continue;
-      }
       if (!isRetryableTtsError(err) || attempt >= maxRetries) {
         if (err instanceof Error) {
           throw new Error(redactKey(err.message));

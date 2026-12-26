@@ -2475,17 +2475,28 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.get('/api/tts/profiles', requireAuth, (_req: Request, res: Response) => {
     res.json({
-      configured: isTtsConfigured(),
+      architecture: 'mithi-only',
+      geminiTtsEnabled: false,
+      providers: ['mithi-v2-flash', 'mithi-tiny'],
+      configured: Boolean(
+        (process.env.VOICE_MITHI_V2_FLASH_DIR ?? '').trim() ||
+          (process.env.VOICE_MITHI_TINY_DIR ?? process.env.VOICE_MITHI_MODEL_DIR ?? '').trim() ||
+          (process.env.VOICE_KAGGLE_WORKER_URL ?? '').trim() ||
+          (process.env.VOICE_COLAB_WORKER_URL ?? '').trim() ||
+          (process.env.VOICE_CPU_WORKER_URL ?? '').trim(),
+      ),
       defaultLanguage: BANGLA_DEFAULT_LANGUAGE,
       defaultLanguageByMode: DEFAULT_VOICE_LANGUAGE_BY_MODE,
       supportedLanguages: listSupportedVoiceLanguages(),
       supportedVoices: [...SUPPORTED_GEMINI_VOICES],
-      defaultNarratorVoice: NARRATOR_DEFAULT_VOICE,
+      defaultNarratorVoice: 'siddhant',
       equalQualityPolicy: true,
       humanListeningRequired: true,
       models: {
-        standard: 'gemini-3.8-flash-lite-tts',
-        expressive: 'gemini-3.8-flash-tts',
+        bengaliPrimary: 'Oomni/mithi-v2-flash',
+        englishPrimary: 'Oomni/mithi-tiny',
+        standard: 'Oomni/mithi-tiny',
+        expressive: 'Oomni/mithi-v2-flash',
       },
       profiles: BANGLA_VOICE_PROFILES,
       banglaProfiles: BANGLA_VOICE_PROFILES,
@@ -2504,7 +2515,15 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const patch: Parameters<VoiceAutomationManager['updateSettings']>[0] = {};
     if (typeof body.preferredProvider === 'string' && body.preferredProvider.trim()) {
-      patch.preferredProvider = safeString(body.preferredProvider, 48);
+      const candidateProvider = safeString(body.preferredProvider, 48);
+      if (candidateProvider === 'gemini-tts') {
+        res.status(400).json({
+          error:
+            'Gemini TTS has been permanently removed from FrameForge voice generation. Use auto, mithi-v2-flash, or mithi-tiny.',
+        });
+        return;
+      }
+      patch.preferredProvider = candidateProvider;
     }
     if (body.defaultCartoonLanguage === 'bn-BD' || body.defaultCartoonLanguage === 'en-US') {
       patch.defaultCartoonLanguage = body.defaultCartoonLanguage;
@@ -2524,13 +2543,14 @@ export function createApp(options: CreateAppOptions = {}) {
       patch.defaultVoices = {
         female: safeString(dv.female, 32) || 'charvi',
         male: safeString(dv.male, 32) || 'satvik',
-        narrator: safeString(dv.narrator, 32) || 'Charon',
+        narrator: safeString(dv.narrator, 32) || 'siddhant',
       };
     }
 
     const adminOnlyFieldsRequested =
       typeof body.dailyFreeMinuteCap === 'number' ||
       typeof body.monthlyFreeMinuteCap === 'number' ||
+      typeof body.allowCrossModelMithiFallback === 'boolean' ||
       typeof body.allowGeminiOptionalFallback === 'boolean' ||
       typeof body.pauseWhenCapacityUnavailable === 'boolean';
 
@@ -2541,14 +2561,21 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
+    if (body.allowGeminiOptionalFallback === true) {
+      res.status(400).json({
+        error: 'Gemini TTS fallback is permanently disabled in FrameForge Mithi-only voice architecture.',
+      });
+      return;
+    }
+
     if (typeof body.dailyFreeMinuteCap === 'number') {
       patch.dailyFreeMinuteCap = body.dailyFreeMinuteCap;
     }
     if (typeof body.monthlyFreeMinuteCap === 'number') {
       patch.monthlyFreeMinuteCap = body.monthlyFreeMinuteCap;
     }
-    if (typeof body.allowGeminiOptionalFallback === 'boolean') {
-      patch.allowGeminiOptionalFallback = body.allowGeminiOptionalFallback;
+    if (typeof body.allowCrossModelMithiFallback === 'boolean') {
+      patch.allowCrossModelMithiFallback = body.allowCrossModelMithiFallback;
     }
     if (typeof body.pauseWhenCapacityUnavailable === 'boolean') {
       patch.pauseWhenCapacityUnavailable = body.pauseWhenCapacityUnavailable;
@@ -3325,6 +3352,20 @@ export function createApp(options: CreateAppOptions = {}) {
         : 'balanced';
     const ttsLanguage = normalizeVoiceLanguage(safeString(req.body?.ttsLanguage, 16), modeRaw);
     const voiceProvider = safeString(req.body?.voiceProvider, 40) || undefined;
+    if (voiceProvider === 'gemini-tts') {
+      res.status(400).json({
+        error:
+          'Gemini TTS has been permanently removed from FrameForge voice generation. Use auto, mithi-v2-flash, or mithi-tiny.',
+      });
+      return;
+    }
+    if (voiceProvider === 'gemini-tts') {
+      res.status(400).json({
+        error:
+          'Gemini TTS has been permanently removed from FrameForge voice generation. Use auto, mithi-v2-flash, or mithi-tiny.',
+      });
+      return;
+    }
 
     const outcome = await activePipelineEngine.startProductionRun({
       ownerUserId: user.id,

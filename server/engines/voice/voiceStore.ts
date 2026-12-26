@@ -31,11 +31,12 @@ export function getDefaultVoiceAutomationSettings(): VoiceAutomationSettings {
     defaultVoices: {
       female: 'charvi',
       male: 'satvik',
-      narrator: 'Charon',
+      narrator: 'siddhant',
     },
     gpuPolicy: 'prefer_cpu_for_mithi',
     pauseWhenCapacityUnavailable: true,
-    allowGeminiOptionalFallback: true,
+    allowCrossModelMithiFallback: true,
+    allowGeminiOptionalFallback: false,
     dailyFreeMinuteCap: 15,
     monthlyFreeMinuteCap: 300,
     updatedAt: new Date().toISOString(),
@@ -89,8 +90,8 @@ export class VoiceAutomationStore {
         version: 1,
         settings: getDefaultVoiceAutomationSettings(),
         providerEvaluations: {
+          'mithi-v2-flash': 'not_evaluated',
           'mithi-tiny': 'not_evaluated',
-          'gemini-tts': 'not_evaluated',
         },
         jobs: [],
         usageEvents: [],
@@ -100,20 +101,26 @@ export class VoiceAutomationStore {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as Partial<PersistedVoiceState>;
       const defaults = getDefaultVoiceAutomationSettings();
+      const loadedPreferred = parsed.settings?.preferredProvider;
+      const sanitizedPreferred =
+        loadedPreferred === 'gemini-tts' || !loadedPreferred ? 'auto' : loadedPreferred;
+      const { ['gemini-tts']: _ignoredGeminiEval, ...restEvals } = parsed.providerEvaluations ?? {};
       return {
         version: 1,
         settings: {
           ...defaults,
           ...(parsed.settings ?? {}),
+          preferredProvider: sanitizedPreferred,
+          allowGeminiOptionalFallback: false,
           defaultVoices: {
             ...defaults.defaultVoices,
             ...(parsed.settings?.defaultVoices ?? {}),
           },
         },
         providerEvaluations: {
+          'mithi-v2-flash': 'not_evaluated',
           'mithi-tiny': 'not_evaluated',
-          'gemini-tts': 'not_evaluated',
-          ...(parsed.providerEvaluations ?? {}),
+          ...restEvals,
         },
         jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
         usageEvents: Array.isArray(parsed.usageEvents) ? parsed.usageEvents : [],
@@ -124,8 +131,8 @@ export class VoiceAutomationStore {
         version: 1,
         settings: getDefaultVoiceAutomationSettings(),
         providerEvaluations: {
+          'mithi-v2-flash': 'not_evaluated',
           'mithi-tiny': 'not_evaluated',
-          'gemini-tts': 'not_evaluated',
         },
         jobs: [],
         usageEvents: [],
@@ -152,9 +159,17 @@ export class VoiceAutomationStore {
     return this.withMutex(async () => {
       const state = this.loadState();
       const cur = state.settings;
+      const nextPreferred =
+        patch.preferredProvider !== undefined
+          ? patch.preferredProvider === 'gemini-tts'
+            ? 'auto'
+            : patch.preferredProvider
+          : cur.preferredProvider === 'gemini-tts'
+            ? 'auto'
+            : cur.preferredProvider;
       const next: VoiceAutomationSettings = {
         ...cur,
-        ...(patch.preferredProvider !== undefined ? { preferredProvider: patch.preferredProvider } : {}),
+        preferredProvider: nextPreferred,
         ...(patch.defaultCartoonLanguage ? { defaultCartoonLanguage: patch.defaultCartoonLanguage } : {}),
         ...(patch.defaultCinematicLanguage ? { defaultCinematicLanguage: patch.defaultCinematicLanguage } : {}),
         ...(patch.defaultVoices
@@ -169,9 +184,10 @@ export class VoiceAutomationStore {
         ...(typeof patch.pauseWhenCapacityUnavailable === 'boolean'
           ? { pauseWhenCapacityUnavailable: patch.pauseWhenCapacityUnavailable }
           : {}),
-        ...(typeof patch.allowGeminiOptionalFallback === 'boolean'
-          ? { allowGeminiOptionalFallback: patch.allowGeminiOptionalFallback }
+        ...(typeof patch.allowCrossModelMithiFallback === 'boolean'
+          ? { allowCrossModelMithiFallback: patch.allowCrossModelMithiFallback }
           : {}),
+        allowGeminiOptionalFallback: false,
         ...(typeof patch.dailyFreeMinuteCap === 'number' && Number.isFinite(patch.dailyFreeMinuteCap)
           ? { dailyFreeMinuteCap: Math.max(0, Math.min(240, Number(patch.dailyFreeMinuteCap.toFixed(2)))) }
           : {}),

@@ -1,7 +1,7 @@
 import type { ProductionMode } from '../../types.ts';
 import type { SupportedVoiceLanguage, VoiceDeliveryEmotion } from '../voiceLanguage.ts';
 
-export type VoiceProviderId = 'mithi-tiny' | 'gemini-tts' | (string & {});
+export type VoiceProviderId = 'mithi-v2-flash' | 'mithi-tiny' | (string & {});
 
 export type VoiceExecutionDevice = 'cpu' | 'gpu';
 
@@ -92,6 +92,16 @@ export interface VoiceWorkerHealth {
   vramMb: number | null;
   freeQuotaRemainingMinutes: number | null;
   supportedProviders: VoiceProviderId[];
+  supportedLanguagesByProvider?: Record<string, SupportedVoiceLanguage[]>;
+  modelStatuses?: Record<
+    string,
+    {
+      available: boolean;
+      loaded: boolean;
+      modelRepo: string;
+      missingFiles: string[];
+    }
+  >;
   lastCheckedAt: string | null;
   error: string | null;
   lifecycleNote: string;
@@ -108,7 +118,9 @@ export interface VoiceAutomationSettings {
   };
   gpuPolicy: GpuResourcePolicy;
   pauseWhenCapacityUnavailable: boolean;
-  allowGeminiOptionalFallback: boolean;
+  allowCrossModelMithiFallback: boolean;
+  /** @deprecated Gemini TTS is permanently disabled; always coerced to false. */
+  allowGeminiOptionalFallback: false;
   dailyFreeMinuteCap: number;
   monthlyFreeMinuteCap: number;
   updatedAt: string;

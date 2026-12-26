@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { SupportedVoiceLanguage } from '../voiceLanguage.ts';
 import type {
   GpuManagerDecision,
   VoiceAutomationSettings,
@@ -79,12 +80,56 @@ export function getMithiScriptPath(): string {
   return path.resolve(process.cwd(), 'scripts', 'voice', 'mithi_worker.py');
 }
 
+function normalizeModelLanguages(raw: unknown): SupportedVoiceLanguage[] {
+  if (!Array.isArray(raw)) return ['bn-BD', 'en-US'];
+  const out = new Set<SupportedVoiceLanguage>();
+  for (const item of raw) {
+    const val = String(item).trim().toLowerCase();
+    if (val === 'bn' || val === 'bn-bd') out.add('bn-BD');
+    if (val === 'en' || val === 'en-us') out.add('en-US');
+  }
+  return out.size > 0 ? Array.from(out) : [];
+}
+
+function parseModelStatuses(
+  rawModels: unknown,
+): {
+  modelStatuses?: VoiceWorkerHealth['modelStatuses'];
+  supportedProviders?: VoiceProviderId[];
+  supportedLanguagesByProvider?: Record<string, SupportedVoiceLanguage[]>;
+} {
+  if (!rawModels || typeof rawModels !== 'object') return {};
+  const modelStatuses: NonNullable<VoiceWorkerHealth['modelStatuses']> = {};
+  const supportedProviders: VoiceProviderId[] = [];
+  const supportedLanguagesByProvider: Record<string, SupportedVoiceLanguage[]> = {};
+
+  for (const [id, info] of Object.entries(rawModels as Record<string, unknown>)) {
+    if (!info || typeof info !== 'object') continue;
+    const obj = info as Record<string, unknown>;
+    const ok = obj.ok === true;
+    const loaded = obj.modelLoaded === true;
+    const missingFiles = Array.isArray(obj.missingModelFiles)
+      ? obj.missingModelFiles.map(String)
+      : [];
+    const modelRepo = typeof obj.modelRepo === 'string' ? obj.modelRepo : id;
+    modelStatuses[id] = { available: ok, loaded, modelRepo, missingFiles };
+    if (ok) {
+      supportedProviders.push(id as VoiceProviderId);
+    }
+    supportedLanguagesByProvider[id] = normalizeModelLanguages(obj.supportedLanguages);
+  }
+  return { modelStatuses, supportedProviders, supportedLanguagesByProvider };
+}
+
 export async function probeLocalMithiCpuEnvironment(): Promise<{
   available: boolean;
   healthy: boolean;
   device: VoiceExecutionDevice;
   gpuName: string | null;
   vramMb: number | null;
+  supportedProviders: VoiceProviderId[];
+  supportedLanguagesByProvider?: Record<string, SupportedVoiceLanguage[]>;
+  modelStatuses?: VoiceWorkerHealth['modelStatuses'];
   missingPrerequisites: string[];
   error: string | null;
 }> {
@@ -96,80 +141,74 @@ export async function probeLocalMithiCpuEnvironment(): Promise<{
       device: 'cpu',
       gpuName: null,
       vramMb: null,
+      supportedProviders: [],
       missingPrerequisites: ['scripts/voice/mithi_worker.py'],
       error: 'Local Mithi worker script is missing.',
     };
   }
 
-  const modelDir = (process.env.VOICE_MITHI_MODEL_DIR ?? '').trim();
-  const args = [scriptPath, '--check-only', '--device', 'cpu'];
-  if (modelDir) {
-    args.push('--model-dir', modelDir);
-  }
+  const flashDir = (process.env.VOICE_MITHI_V2_FLASH_DIR ?? '').trim();
+  const tinyDir = (process.env.VOICE_MITHI_TINY_DIR ?? process.env.VOICE_MITHI_MODEL_DIR ?? '').trim();
+  const args = [scriptPath, '--check-only', '--model', 'all', '--device', 'cpu'];
+  if (flashDir) args.push('--flash-model-dir', flashDir);
+  if (tinyDir) args.push('--tiny-model-dir', tinyDir);
+
+  const buildFromParsed = (parsed: Record<string, unknown>) => {
+    const missing: string[] = [];
+    if (Array.isArray(parsed.missingDependencies)) {
+      for (const dep of parsed.missingDependencies) missing.push(`python:${String(dep)}`);
+    }
+    const modelsParsed = parseModelStatuses(parsed.models);
+    const readyProviders = Array.isArray(parsed.supportedProviders)
+      ? (parsed.supportedProviders as VoiceProviderId[])
+      : modelsParsed.supportedProviders ?? [];
+
+    if (modelsParsed.modelStatuses) {
+      for (const [mid, st] of Object.entries(modelsParsed.modelStatuses)) {
+        if (!st.available) {
+          const envHint = mid === 'mithi-v2-flash' ? 'VOICE_MITHI_V2_FLASH_DIR' : 'VOICE_MITHI_MODEL_DIR';
+          const hasDir = mid === 'mithi-v2-flash' ? Boolean(flashDir) : Boolean(tinyDir);
+          missing.push(
+            hasDir
+              ? `${mid}:model_files(${st.missingFiles.join(',')})`
+              : `${envHint} (${st.modelRepo} weights)`,
+          );
+        }
+      }
+    } else if (!parsed.modelFilesPresent) {
+      missing.push(
+        tinyDir
+          ? `model_files(${(Array.isArray(parsed.missingModelFiles) ? parsed.missingModelFiles : []).join(',')})`
+          : 'VOICE_MITHI_MODEL_DIR (Oomni/mithi-tiny weights)',
+      );
+    }
+
+    const ok = Boolean(parsed.ok) && readyProviders.length > 0;
+    return {
+      available: ok,
+      healthy: ok,
+      device: 'cpu' as const,
+      gpuName: typeof parsed.gpuName === 'string' ? parsed.gpuName : null,
+      vramMb: typeof parsed.vramMb === 'number' ? parsed.vramMb : null,
+      supportedProviders: readyProviders,
+      supportedLanguagesByProvider: modelsParsed.supportedLanguagesByProvider,
+      modelStatuses: modelsParsed.modelStatuses,
+      missingPrerequisites: missing,
+      error: ok ? null : `Local Mithi CPU prerequisites incomplete (${missing.join(', ')})`,
+    };
+  };
 
   try {
     const { stdout } = await execFileAsync(getPythonBinaryPath(), args, {
       timeout: 8_000,
       maxBuffer: 512 * 1024,
     });
-    const parsed = JSON.parse(stdout) as {
-      ok?: boolean;
-      missingDependencies?: string[];
-      modelFilesPresent?: boolean;
-      missingModelFiles?: string[];
-      gpuName?: string | null;
-      vramMb?: number | null;
-    };
-    const missing: string[] = [];
-    if (Array.isArray(parsed.missingDependencies)) {
-      for (const dep of parsed.missingDependencies) missing.push(`python:${dep}`);
-    }
-    if (!parsed.modelFilesPresent) {
-      missing.push(
-        modelDir
-          ? `model_files(${(parsed.missingModelFiles ?? []).join(',')})`
-          : 'VOICE_MITHI_MODEL_DIR (Oomni/mithi-tiny weights)',
-      );
-    }
-    const ok = Boolean(parsed.ok);
-    return {
-      available: ok,
-      healthy: ok,
-      device: 'cpu',
-      gpuName: parsed.gpuName ?? null,
-      vramMb: typeof parsed.vramMb === 'number' ? parsed.vramMb : null,
-      missingPrerequisites: missing,
-      error: ok ? null : `Local Mithi CPU prerequisites incomplete (${missing.join(', ')})`,
-    };
+    return buildFromParsed(JSON.parse(stdout) as Record<string, unknown>);
   } catch (err: unknown) {
-    // Non-zero exit from --check-only still puts JSON report in stdout when dependencies/files are missing.
     const maybeErr = err as { stdout?: string; message?: string };
     if (maybeErr?.stdout) {
       try {
-        const parsed = JSON.parse(maybeErr.stdout) as {
-          ok?: boolean;
-          missingDependencies?: string[];
-          modelFilesPresent?: boolean;
-          missingModelFiles?: string[];
-        };
-        const missing: string[] = [];
-        for (const dep of parsed.missingDependencies ?? []) missing.push(`python:${dep}`);
-        if (!parsed.modelFilesPresent) {
-          missing.push(
-            modelDir
-              ? `model_files(${(parsed.missingModelFiles ?? []).join(',')})`
-              : 'VOICE_MITHI_MODEL_DIR (Oomni/mithi-tiny weights)',
-          );
-        }
-        return {
-          available: false,
-          healthy: false,
-          device: 'cpu',
-          gpuName: null,
-          vramMb: null,
-          missingPrerequisites: missing,
-          error: `Local Mithi CPU prerequisites missing: ${missing.join(', ')}`,
-        };
+        return buildFromParsed(JSON.parse(maybeErr.stdout) as Record<string, unknown>);
       } catch {
         // fall through
       }
@@ -180,6 +219,7 @@ export async function probeLocalMithiCpuEnvironment(): Promise<{
       device: 'cpu',
       gpuName: null,
       vramMb: null,
+      supportedProviders: [],
       missingPrerequisites: ['python3/mithi_worker_check'],
       error: maybeErr?.message ?? 'Failed to probe local Python Mithi environment.',
     };
@@ -218,7 +258,7 @@ export class SmartCpuGpuManager {
         url: (process.env.VOICE_KAGGLE_WORKER_URL ?? '').trim() || null,
         token: (process.env.VOICE_KAGGLE_WORKER_TOKEN ?? process.env.VOICE_WORKER_TOKEN ?? '').trim() || null,
         lifecycleNote:
-          'Temporary user-started Kaggle notebook worker via authenticated HTTPS tunnel. FrameForge never scrapes or auto-launches Kaggle.',
+          'Temporary user-started Kaggle notebook worker via authenticated HTTPS tunnel serving Mithi v2 Flash (bn-BD) and Mithi Tiny (en-US).',
       },
       {
         workerId: 'colab-gpu-worker',
@@ -228,13 +268,14 @@ export class SmartCpuGpuManager {
         url: (process.env.VOICE_COLAB_WORKER_URL ?? '').trim() || null,
         token: (process.env.VOICE_COLAB_WORKER_TOKEN ?? process.env.VOICE_WORKER_TOKEN ?? '').trim() || null,
         lifecycleNote:
-          'Temporary user-started Google Colab GPU worker via authenticated HTTPS tunnel. FrameForge never scrapes or auto-launches Colab.',
+          'Temporary user-started Google Colab GPU worker via authenticated HTTPS tunnel serving Mithi v2 Flash (bn-BD) and Mithi Tiny (en-US).',
       },
     ];
   }
 
   private async probeRemoteWorker(cfg: ConfiguredWorkerEndpoint): Promise<VoiceWorkerHealth> {
     const now = new Date().toISOString();
+    const defaultSupported: VoiceProviderId[] = ['mithi-v2-flash', 'mithi-tiny'];
     if (!cfg.url) {
       return {
         workerId: cfg.workerId,
@@ -248,7 +289,7 @@ export class SmartCpuGpuManager {
         gpuName: null,
         vramMb: null,
         freeQuotaRemainingMinutes: null,
-        supportedProviders: ['mithi-tiny'],
+        supportedProviders: defaultSupported,
         lastCheckedAt: now,
         error: 'Not configured (worker endpoint URL not set).',
         lifecycleNote: cfg.lifecycleNote,
@@ -269,7 +310,7 @@ export class SmartCpuGpuManager {
         gpuName: null,
         vramMb: null,
         freeQuotaRemainingMinutes: null,
-        supportedProviders: ['mithi-tiny'],
+        supportedProviders: defaultSupported,
         lastCheckedAt: now,
         error: validated.error,
         lifecycleNote: cfg.lifecycleNote,
@@ -289,7 +330,7 @@ export class SmartCpuGpuManager {
         gpuName: null,
         vramMb: null,
         freeQuotaRemainingMinutes: null,
-        supportedProviders: ['mithi-tiny'],
+        supportedProviders: defaultSupported,
         lastCheckedAt: now,
         error: 'Worker Bearer token is missing.',
         lifecycleNote: cfg.lifecycleNote,
@@ -311,6 +352,21 @@ export class SmartCpuGpuManager {
       });
       const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       const ok = res.ok && body.ok === true;
+      const modelsParsed = parseModelStatuses(body.models);
+
+      let reportedProviders: VoiceProviderId[];
+      if (Array.isArray(body.supportedProviders)) {
+        reportedProviders = body.supportedProviders
+          .map((p) => String(p))
+          .filter((p) => p !== 'gemini-tts') as VoiceProviderId[];
+      } else if (modelsParsed.supportedProviders) {
+        reportedProviders = modelsParsed.supportedProviders;
+      } else if (typeof body.provider === 'string' && body.provider !== 'gemini-tts') {
+        reportedProviders = [body.provider as VoiceProviderId];
+      } else {
+        reportedProviders = ['mithi-tiny'];
+      }
+
       return {
         workerId: cfg.workerId,
         type: cfg.type,
@@ -324,9 +380,9 @@ export class SmartCpuGpuManager {
         vramMb: typeof body.vramMb === 'number' ? body.vramMb : null,
         freeQuotaRemainingMinutes:
           typeof body.freeQuotaRemainingMinutes === 'number' ? body.freeQuotaRemainingMinutes : null,
-        supportedProviders: Array.isArray(body.supportedProviders)
-          ? (body.supportedProviders as VoiceProviderId[])
-          : ['mithi-tiny'],
+        supportedProviders: reportedProviders,
+        supportedLanguagesByProvider: modelsParsed.supportedLanguagesByProvider,
+        modelStatuses: modelsParsed.modelStatuses,
         lastCheckedAt: now,
         error: ok
           ? null
@@ -348,7 +404,7 @@ export class SmartCpuGpuManager {
         gpuName: null,
         vramMb: null,
         freeQuotaRemainingMinutes: null,
-        supportedProviders: ['mithi-tiny'],
+        supportedProviders: defaultSupported,
         lastCheckedAt: now,
         error: err instanceof Error ? err.message : 'Worker health probe failed.',
         lifecycleNote: cfg.lifecycleNote,
@@ -361,22 +417,36 @@ export class SmartCpuGpuManager {
   public async probeAllWorkers(): Promise<VoiceWorkerHealth[]> {
     const localProbeFn = this.customLocalProbe ?? probeLocalMithiCpuEnvironment;
     const local = await localProbeFn();
+    const hasLocalConfig =
+      Boolean((process.env.VOICE_MITHI_V2_FLASH_DIR ?? '').trim()) ||
+      Boolean((process.env.VOICE_MITHI_TINY_DIR ?? process.env.VOICE_MITHI_MODEL_DIR ?? '').trim()) ||
+      local.available;
+
+    const localSupported: VoiceProviderId[] =
+      local.supportedProviders && local.supportedProviders.length > 0
+        ? local.supportedProviders
+        : local.available
+          ? ['mithi-tiny']
+          : ['mithi-v2-flash', 'mithi-tiny'];
+
     const localWorker: VoiceWorkerHealth = {
       workerId: 'local-cpu-worker',
       type: 'local_cpu',
       displayName: 'Local Host CPU (Python Worker)',
       device: 'cpu',
-      configured: Boolean((process.env.VOICE_MITHI_MODEL_DIR ?? '').trim()) || local.available,
+      configured: hasLocalConfig,
       available: local.available,
       healthy: local.healthy,
       endpointHost: 'local-subprocess',
       gpuName: local.gpuName,
       vramMb: local.vramMb,
       freeQuotaRemainingMinutes: null,
-      supportedProviders: ['mithi-tiny'],
+      supportedProviders: localSupported,
+      supportedLanguagesByProvider: local.supportedLanguagesByProvider,
+      modelStatuses: local.modelStatuses,
       lastCheckedAt: new Date().toISOString(),
       error: local.error,
-      lifecycleNote: 'Runs Oomni/mithi-tiny on local CPU when Python dependencies and model weights are present.',
+      lifecycleNote: 'Runs Oomni/mithi-v2-flash (bn-BD) and Oomni/mithi-tiny (en-US) on local CPU when Python dependencies and model weights are present.',
     };
 
     const remotes = await Promise.all(
@@ -399,10 +469,24 @@ export class SmartCpuGpuManager {
     );
   }
 
+  private workerSupportsLanguage(
+    worker: VoiceWorkerHealth,
+    providerId: VoiceProviderId,
+    language: SupportedVoiceLanguage,
+  ): boolean {
+    if (!worker.supportedProviders.includes(providerId)) return false;
+    const perProviderLangs = worker.supportedLanguagesByProvider?.[providerId];
+    if (Array.isArray(perProviderLangs)) {
+      return perProviderLangs.includes(language);
+    }
+    return true;
+  }
+
   public selectExecutionPlan(input: {
     settings: VoiceAutomationSettings;
     capabilities: VoiceProviderCapability[];
     workers: VoiceWorkerHealth[];
+    language?: SupportedVoiceLanguage;
     requestedProvider?: 'auto' | VoiceProviderId;
     estimatedAudioSeconds: number;
     quotaRemainingDailyMinutes: number;
@@ -411,16 +495,33 @@ export class SmartCpuGpuManager {
     excludedProviderIds?: Set<VoiceProviderId>;
   }): GpuManagerDecision {
     const { settings, capabilities, workers, excludedWorkerIds, excludedProviderIds } = input;
+    const language: SupportedVoiceLanguage = input.language ?? 'en-US';
+    const requested = input.requestedProvider ?? settings.preferredProvider;
 
-    // Zero paid silent fallback rule: filter strictly to free-tier-only providers.
-    const freeProviders = capabilities.filter(
+    // Hard block Gemini TTS in the Mithi-only voice architecture.
+    if (requested === 'gemini-tts') {
+      return {
+        eligible: false,
+        chosenProviderId: null,
+        chosenWorker: null,
+        executionDevice: null,
+        fallbackCandidates: [],
+        pauseReason:
+          'Gemini TTS is permanently disabled in FrameForge Mithi-only voice architecture. Use mithi-v2-flash (Bengali primary), mithi-tiny (English primary), or auto.',
+        explanation: 'Requested provider gemini-tts is blocked by Mithi-only voice policy.',
+      };
+    }
+
+    // Zero paid / zero Gemini silent fallback rule.
+    const eligibleProviders = capabilities.filter(
       (c) =>
+        c.providerId !== 'gemini-tts' &&
         !c.requiresPaidCredits &&
         c.freeTierOnly &&
+        c.supportedLanguages.includes(language) &&
         !excludedProviderIds?.has(c.providerId),
     );
 
-    // Check global configured daily/monthly free-minute caps before generating speech.
     if (settings.dailyFreeMinuteCap > 0 && input.quotaRemainingDailyMinutes <= 0) {
       return {
         eligible: false,
@@ -452,33 +553,34 @@ export class SmartCpuGpuManager {
       (w) => w.device === 'gpu' && (w.freeQuotaRemainingMinutes === null || w.freeQuotaRemainingMinutes > 0.25),
     );
 
-    const requested = input.requestedProvider ?? settings.preferredProvider;
-    const candidateProviders: VoiceProviderCapability[] = [];
+    // Language-strict model priority:
+    // - bn-BD (2D Cartoon default): primary mithi-v2-flash, fallback mithi-tiny (only if bn-BD supported & allowed)
+    // - en-US (Realistic Cinematic default): primary mithi-tiny, fallback mithi-v2-flash (only if en-US supported & allowed)
+    const primaryId: VoiceProviderId = language === 'bn-BD' ? 'mithi-v2-flash' : 'mithi-tiny';
+    const secondaryId: VoiceProviderId = language === 'bn-BD' ? 'mithi-tiny' : 'mithi-v2-flash';
 
-    const mithiCap = freeProviders.find((p) => p.providerId === 'mithi-tiny');
-    const geminiCap = freeProviders.find((p) => p.providerId === 'gemini-tts');
-    const customProviders = freeProviders.filter(
-      (p) => p.providerId !== 'mithi-tiny' && p.providerId !== 'gemini-tts',
+    const primaryCap = eligibleProviders.find((p) => p.providerId === primaryId);
+    const secondaryCap = eligibleProviders.find((p) => p.providerId === secondaryId);
+    const customProviders = eligibleProviders.filter(
+      (p) => p.providerId !== 'mithi-v2-flash' && p.providerId !== 'mithi-tiny',
     );
+    const allowCrossModel = settings.allowCrossModelMithiFallback !== false;
 
+    const candidateProviders: VoiceProviderCapability[] = [];
     if (requested !== 'auto') {
-      const exact = freeProviders.find((p) => p.providerId === requested);
+      const exact = eligibleProviders.find((p) => p.providerId === requested);
       if (exact) candidateProviders.push(exact);
-    } else {
-      // Auto policy: Mithi Tiny first (open-source Apache-2.0 CPU-capable), then any other custom free provider,
-      // then optional Gemini TTS free tier if permitted.
-      if (mithiCap) candidateProviders.push(mithiCap);
-      candidateProviders.push(...customProviders);
-      if (geminiCap && settings.allowGeminiOptionalFallback) candidateProviders.push(geminiCap);
-    }
-
-    // If user requested explicit provider and fallback is allowed in settings when auto-recovering, append backups.
-    if (requested !== 'auto') {
-      for (const extra of [mithiCap, ...customProviders, ...(settings.allowGeminiOptionalFallback ? [geminiCap] : [])]) {
-        if (extra && !candidateProviders.some((c) => c.providerId === extra.providerId)) {
-          candidateProviders.push(extra);
+      if (allowCrossModel) {
+        for (const extra of [primaryCap, secondaryCap, ...customProviders]) {
+          if (extra && !candidateProviders.some((c) => c.providerId === extra.providerId)) {
+            candidateProviders.push(extra);
+          }
         }
       }
+    } else {
+      if (primaryCap) candidateProviders.push(primaryCap);
+      candidateProviders.push(...customProviders);
+      if (allowCrossModel && secondaryCap) candidateProviders.push(secondaryCap);
     }
 
     const planCandidates: Array<{
@@ -488,26 +590,25 @@ export class SmartCpuGpuManager {
     }> = [];
 
     for (const prov of candidateProviders) {
-      if (prov.providerId === 'mithi-tiny') {
+      const isMithiWorkerModel = prov.providerId === 'mithi-v2-flash' || prov.providerId === 'mithi-tiny';
+      if (isMithiWorkerModel) {
         const allowGpu = settings.gpuPolicy === 'prefer_gpu_when_healthy';
-        // Mithi Tiny (~13.2M params) runs cleanly on CPU; keep CPU primary unless GPU policy + healthy GPU worker dictate otherwise.
         if (allowGpu) {
           for (const gw of healthyGpuWorkers) {
-            if (gw.supportedProviders.includes('mithi-tiny')) {
-              planCandidates.push({ providerId: 'mithi-tiny', worker: gw, device: 'gpu' });
+            if (this.workerSupportsLanguage(gw, prov.providerId, language)) {
+              planCandidates.push({ providerId: prov.providerId, worker: gw, device: 'gpu' });
             }
           }
         }
         for (const cw of healthyCpuWorkers) {
-          if (cw.supportedProviders.includes('mithi-tiny')) {
-            planCandidates.push({ providerId: 'mithi-tiny', worker: cw, device: 'cpu' });
+          if (this.workerSupportsLanguage(cw, prov.providerId, language)) {
+            planCandidates.push({ providerId: prov.providerId, worker: cw, device: 'cpu' });
           }
         }
-        // Even if policy was prefer_cpu_for_mithi, if NO CPU worker is available AND a healthy temporary GPU worker is up (and policy isn't cpu_only), allow GPU!
         if (settings.gpuPolicy === 'prefer_cpu_for_mithi') {
           for (const gw of healthyGpuWorkers) {
-            if (gw.supportedProviders.includes('mithi-tiny')) {
-              planCandidates.push({ providerId: 'mithi-tiny', worker: gw, device: 'gpu' });
+            if (this.workerSupportsLanguage(gw, prov.providerId, language)) {
+              planCandidates.push({ providerId: prov.providerId, worker: gw, device: 'gpu' });
             }
           }
         }
@@ -528,9 +629,9 @@ export class SmartCpuGpuManager {
         executionDevice: null,
         fallbackCandidates: [],
         pauseReason:
-          'No eligible free voice provider or CPU/GPU worker is currently configured and healthy. Job paused cleanly with completed checkpoints preserved.',
+          `No eligible Mithi voice model (${primaryId}${allowCrossModel ? ` or ${secondaryId}` : ''}) is currently healthy for ${language}. Job paused cleanly with completed checkpoints preserved (Gemini TTS and paid fallbacks disabled).`,
         explanation:
-          'Neither local/HTTP Mithi Tiny CPU workers, healthy Kaggle/Colab GPU workers, nor optional Gemini TTS free-tier credentials are available.',
+          `Neither Mithi v2 Flash nor Mithi Tiny has a healthy worker supporting ${language}.`,
       };
     }
 
@@ -542,7 +643,7 @@ export class SmartCpuGpuManager {
       executionDevice: primary.device,
       fallbackCandidates: rest,
       pauseReason: null,
-      explanation: `Selected ${primary.providerId} on ${primary.device.toUpperCase()} (${primary.worker?.displayName ?? 'provider API'}). ${rest.length} fallback candidate(s) available.`,
+      explanation: `Selected ${primary.providerId} for ${language} on ${primary.device.toUpperCase()} (${primary.worker?.displayName ?? 'provider'}). ${rest.length} fallback candidate(s) available.`,
     };
   }
 }

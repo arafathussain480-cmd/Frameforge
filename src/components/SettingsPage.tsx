@@ -489,9 +489,9 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
                   }}
                   className="w-full min-h-[40px] px-2.5 bg-[#0B0F1A] border border-[#243047] rounded-lg text-[#F1F5F9]"
                 >
-                  <option value="auto">Auto Free (Mithi Tiny CPU/GPU -&gt; Gemini Free)</option>
-                  <option value="mithi-tiny">Mithi Tiny (Apache-2.0 CPU/GPU)</option>
-                  <option value="gemini-tts">Gemini TTS (Optional Free Tier)</option>
+                  <option value="auto">Auto Mithi (bn: v2 Flash, en: Tiny)</option>
+                  <option value="mithi-v2-flash">Mithi v2 Flash (Bengali Primary, Apache-2.0)</option>
+                  <option value="mithi-tiny">Mithi Tiny (English Primary, Apache-2.0)</option>
                 </select>
               </label>
 

@@ -3,17 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { inspectWavBuffer, synthesizeDialogueLine } from '../cartoon2d/audioEngine.ts';
+import { inspectWavBuffer, type synthesizeDialogueLine } from '../cartoon2d/audioEngine.ts';
+import type { CharacterDesign } from '../cartoon2d/types.ts';
 import type { ProductionMode } from '../../types.ts';
 import {
+  buildVoiceDirectionForLanguage,
   detectVoiceDeliveryEmotion,
+  normalizeGeminiVoice,
   segmentDialogueText,
   type SupportedVoiceLanguage,
 } from '../voiceLanguage.ts';
 import { SmartCpuGpuManager, type probeLocalMithiCpuEnvironment } from './gpuManager.ts';
 import {
-  GeminiTtsProvider,
   MithiTinyProvider,
+  MithiV2FlashProvider,
   VoiceProviderRegistry,
 } from './providers.ts';
 import {
@@ -26,6 +29,8 @@ import {
   type VoiceSegmentCheckpoint,
   type VoiceSegmentInput,
   type VoiceSynthesisProvider,
+  type VoiceSynthesizeSegmentRequest,
+  type VoiceSynthesizeSegmentResult,
   type VoiceSystemStatusSnapshot,
   type VoiceWorkerHealth,
 } from './types.ts';
@@ -72,6 +77,104 @@ function writeAtomic(filePath: string, data: Buffer | string): void {
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, data);
   fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Wraps an injected test synthesis stub as a language-matched Mithi mock provider
+ * so pipeline tests work cleanly without ever registering or calling Gemini TTS.
+ */
+function createInjectedMithiTestProvider(
+  baseProvider: VoiceSynthesisProvider,
+  synthFn: typeof synthesizeDialogueLine,
+): VoiceSynthesisProvider {
+  return {
+    id: baseProvider.id,
+    displayName: `${baseProvider.displayName} (Test Stub)`,
+    modelName: baseProvider.modelName,
+    license: baseProvider.license,
+    requiresPaidCredits: false,
+    freeTierOnly: true,
+    supportedLanguages: baseProvider.supportedLanguages,
+    executionModes: ['cpu'],
+    voices: baseProvider.voices,
+    mapVoiceId: (requested, isNarrator, language) =>
+      baseProvider.mapVoiceId(requested, isNarrator, language),
+    getCapability: async (ctx) => {
+      const cap = await baseProvider.getCapability(ctx);
+      return { ...cap, configured: true, available: true };
+    },
+    synthesizeSegment: async (req: VoiceSynthesizeSegmentRequest): Promise<VoiceSynthesizeSegmentResult> => {
+      const { segment } = req;
+      const mappedVoice = baseProvider.mapVoiceId(
+        segment.requestedVoiceId,
+        segment.isNarrator,
+        segment.language,
+      );
+      const direction = buildVoiceDirectionForLanguage({
+        text: segment.text,
+        language: segment.language,
+        speakerId: segment.speakerId,
+        speakerVoiceId: normalizeGeminiVoice(
+          segment.requestedVoiceId,
+          segment.isNarrator ? 'Charon' : 'Kore',
+        ),
+        characterVoiceStyle: segment.characterVoiceStyle ?? null,
+        emotionHint: segment.emotion,
+        isNarrator: segment.isNarrator,
+        expressiveModel: Boolean(req.expressive),
+        enableVocalBursts: Boolean(req.expressive),
+      });
+      const synthChar: CharacterDesign = {
+        id: segment.speakerId,
+        name: segment.characterName || segment.speakerId,
+        role: segment.isNarrator ? 'narrator' : 'lead',
+        description: 'FrameForge test character',
+        personality: direction.emotion,
+        voiceId: direction.voiceId,
+        voiceStyle: direction.style,
+        heightScale: 1,
+        buildScale: 1,
+        palette: {
+          skinHex: '#F1C7A3',
+          hairHex: '#1F2937',
+          shirtHex: '#3B82F6',
+          pantsHex: '#1E293B',
+          accentHex: '#F59E0B',
+        },
+        rigVersion: 'voice-test-stub',
+      };
+      const started = Date.now();
+      const res = await synthFn(
+        {
+          id: segment.segmentId,
+          speakerId: segment.speakerId,
+          text: direction.directedText,
+          startOffsetSeconds: segment.startOffsetSeconds ?? 0,
+          estimatedDurationSeconds: segment.expectedDurationSeconds ?? 3,
+          emotion: 'neutral',
+        },
+        synthChar,
+        {
+          expressive: Boolean(req.expressive),
+          language: segment.language,
+          deliveryStyle: direction.style,
+        },
+      );
+      const metrics = inspectWavBuffer(res.wavBuffer);
+      return {
+        wavBuffer: res.wavBuffer,
+        sampleRate: metrics.sampleRate > 0 ? metrics.sampleRate : 24000,
+        channels: metrics.channels > 0 ? metrics.channels : 1,
+        durationSeconds: metrics.durationSeconds > 0 ? metrics.durationSeconds : res.durationSeconds,
+        elapsedMs: Math.max(1, Date.now() - started),
+        providerId: baseProvider.id,
+        modelUsed: baseProvider.modelName,
+        voiceUsed: mappedVoice,
+        executionDevice: 'cpu',
+        workerId: 'injected-test-stub',
+      };
+    },
+  };
 }
 
 /**
@@ -167,7 +270,7 @@ export class VoiceAutomationManager {
   public readonly gpuManager: SmartCpuGpuManager;
   public readonly registry: VoiceProviderRegistry;
   private readonly retryBaseMs: number;
-  private readonly customGeminiSynth?: typeof synthesizeDialogueLine;
+  private readonly customTestSynth?: typeof synthesizeDialogueLine;
 
   constructor(options: {
     store?: VoiceAutomationStore;
@@ -175,7 +278,7 @@ export class VoiceAutomationManager {
     registry?: VoiceProviderRegistry;
     fetchImpl?: typeof fetch;
     localProbe?: typeof probeLocalMithiCpuEnvironment;
-    geminiSynthesizer?: typeof synthesizeDialogueLine;
+    testSynthesizer?: typeof synthesizeDialogueLine;
     retryBaseMs?: number;
   } = {}) {
     this.store = options.store ?? defaultVoiceStore;
@@ -186,17 +289,17 @@ export class VoiceAutomationManager {
         localProbe: options.localProbe,
       });
     this.retryBaseMs = options.retryBaseMs ?? 300;
-    this.customGeminiSynth = options.geminiSynthesizer;
+    this.customTestSynth = options.testSynthesizer;
 
     if (options.registry) {
       this.registry = options.registry;
     } else {
       this.registry = new VoiceProviderRegistry();
       this.registry.register(
-        new MithiTinyProvider({ gpuManager: this.gpuManager, fetchImpl: options.fetchImpl }),
+        new MithiV2FlashProvider({ gpuManager: this.gpuManager, fetchImpl: options.fetchImpl }),
       );
       this.registry.register(
-        new GeminiTtsProvider({ synthesizer: options.geminiSynthesizer }),
+        new MithiTinyProvider({ gpuManager: this.gpuManager, fetchImpl: options.fetchImpl }),
       );
     }
   }
@@ -286,7 +389,6 @@ export class VoiceAutomationManager {
     lines: VoiceDialogueLineRequest[];
     language: SupportedVoiceLanguage;
     settings: VoiceAutomationSettings;
-    previewProviderId: VoiceProviderId;
     maxSegmentChars?: number;
   }): VoiceSegmentInput[] {
     const segments: VoiceSegmentInput[] = [];
@@ -361,18 +463,22 @@ export class VoiceAutomationManager {
     const settings = await this.store.getSettings();
     const workers = await this.gpuManager.probeAllWorkers();
 
-    // If a test or caller explicitly passed a synthesizerOverride, temporarily wrap GeminiTtsProvider for this run.
-    const activeSynthOverride = input.synthesizerOverride ?? this.customGeminiSynth;
-    const runtimeGemini = activeSynthOverride
-      ? new GeminiTtsProvider({ synthesizer: activeSynthOverride })
-      : this.registry.get('gemini-tts');
-
+    const defaultPrimaryId: VoiceProviderId =
+      input.language === 'bn-BD' ? 'mithi-v2-flash' : 'mithi-tiny';
     const requestedProvider = input.preferredProvider ?? settings.preferredProvider;
+
+    const activeSynthOverride = input.synthesizerOverride ?? this.customTestSynth;
+    const baseOverrideTarget =
+      this.registry.get(defaultPrimaryId) ?? this.registry.get('mithi-tiny') ?? this.registry.list()[0];
+    const injectedMithiStub =
+      activeSynthOverride && baseOverrideTarget
+        ? createInjectedMithiTestProvider(baseOverrideTarget, activeSynthOverride)
+        : undefined;
+
     const segmentInputs = this.buildSegmentsFromLines({
       lines: input.lines,
       language: input.language,
       settings,
-      previewProviderId: requestedProvider === 'auto' ? 'mithi-tiny' : requestedProvider,
     });
 
     const now = new Date().toISOString();
@@ -531,16 +637,36 @@ export class VoiceAutomationManager {
       let segmentSynthesized = false;
       let segmentFailureReason: string | null = null;
 
-      // Attempt eligible providers/workers in preference/fallback order with mid-job recovery.
+      // Attempt eligible Mithi providers/workers in language-strict primary -> fallback order.
       while (!segmentSynthesized) {
         const capabilities = await this.getCapabilities(workers);
-        // Replace gemini-tts capability with override readiness if test override was passed.
-        if (activeSynthOverride) {
-          const idx = capabilities.findIndex((c) => c.providerId === 'gemini-tts');
+        const effectiveWorkers = [...workers];
+
+        if (injectedMithiStub) {
+          const idx = capabilities.findIndex((c) => c.providerId === injectedMithiStub.id);
           if (idx >= 0) {
             capabilities[idx] = { ...capabilities[idx], configured: true, available: true };
           }
+          effectiveWorkers.push({
+            workerId: 'injected-test-stub',
+            type: 'local_cpu',
+            displayName: 'Injected Test Mithi Stub',
+            device: 'cpu',
+            configured: true,
+            available: true,
+            healthy: true,
+            endpointHost: 'in-process-test',
+            gpuName: null,
+            vramMb: null,
+            freeQuotaRemainingMinutes: null,
+            supportedProviders: [injectedMithiStub.id],
+            supportedLanguagesByProvider: { [injectedMithiStub.id]: ['bn-BD', 'en-US'] },
+            lastCheckedAt: new Date().toISOString(),
+            error: null,
+            lifecycleNote: 'In-process test stub for unit tests only.',
+          });
         }
+
         const usage = await this.store.getUsageSummary();
         const remainingDaily =
           settings.dailyFreeMinuteCap > 0
@@ -554,7 +680,8 @@ export class VoiceAutomationManager {
         const decision = this.gpuManager.selectExecutionPlan({
           settings,
           capabilities,
-          workers,
+          workers: effectiveWorkers,
+          language: input.language,
           requestedProvider: input.preferredProvider,
           estimatedAudioSeconds: segInput.expectedDurationSeconds ?? 3,
           quotaRemainingDailyMinutes: remainingDaily,
@@ -565,13 +692,13 @@ export class VoiceAutomationManager {
 
         if (!decision.eligible || !decision.chosenProviderId) {
           segmentFailureReason =
-            segmentFailureReason ?? decision.pauseReason ?? 'No eligible free voice provider or worker.';
+            decision.pauseReason ?? segmentFailureReason ?? 'No eligible Mithi voice provider or worker.';
           break;
         }
 
         const provider =
-          decision.chosenProviderId === 'gemini-tts' && runtimeGemini
-            ? runtimeGemini
+          injectedMithiStub && decision.chosenProviderId === injectedMithiStub.id && decision.chosenWorker?.workerId === 'injected-test-stub'
+            ? injectedMithiStub
             : this.registry.get(decision.chosenProviderId);
         if (!provider) {
           excludedProviders.add(decision.chosenProviderId);
@@ -677,8 +804,9 @@ export class VoiceAutomationManager {
               continue;
             }
 
-            // Exclude failing worker/provider and fall back cleanly (e.g., GPU worker dropped -> CPU fallback).
-            if (decision.chosenWorker) {
+            if (vErr.code === 'NOT_CONFIGURED' || vErr.code === 'DEPENDENCIES_MISSING') {
+              excludedProviders.add(decision.chosenProviderId);
+            } else if (decision.chosenWorker) {
               excludedWorkers.add(decision.chosenWorker.workerId);
               this.gpuManager.markWorkerUnhealthy(decision.chosenWorker.workerId, vErr.message);
             } else {
@@ -691,11 +819,11 @@ export class VoiceAutomationManager {
 
       if (!segmentSynthesized) {
         cp.status = 'paused';
-        cp.error = segmentFailureReason ?? 'Voice synthesis paused due to unavailable free resources.';
+        cp.error = segmentFailureReason ?? 'Voice synthesis paused due to unavailable Mithi resources.';
         cp.updatedAt = new Date().toISOString();
         job.status = 'paused';
         job.pauseReason =
-          segmentFailureReason ?? 'Free voice providers/workers unavailable; job paused cleanly with completed checkpoints.';
+          segmentFailureReason ?? 'Mithi voice models/workers unavailable; job paused cleanly with completed checkpoints.';
         job.errorMessage = job.pauseReason;
         job.updatedAt = new Date().toISOString();
         this.recomputeJobTotals(job);
@@ -704,7 +832,7 @@ export class VoiceAutomationManager {
           voiceJobId: job.voiceJobId,
           episodeId: job.episodeId,
           segmentId: cp.segmentId,
-          providerId: requestedProvider === 'auto' ? 'mithi-tiny' : requestedProvider,
+          providerId: requestedProvider === 'auto' ? defaultPrimaryId : requestedProvider,
           workerId: 'none',
           executionDevice: 'cpu',
           language: cp.language,

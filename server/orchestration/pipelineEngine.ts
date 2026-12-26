@@ -2302,7 +2302,7 @@ export class PipelineEngine {
                     filePath: path.join(runCacheDir, 'voice-store.json'),
                     usePostgres: false,
                   }),
-                  geminiSynthesizer: this.deps.synthesizeTts,
+                  testSynthesizer: this.deps.synthesizeTts,
                 })
               : this.deps.voiceManager ?? defaultVoiceManager;
 
@@ -2313,7 +2313,8 @@ export class PipelineEngine {
           lines: lineRequests,
           cacheDir: runCacheDir,
           idempotencyKey: `pipeline:${run.id}:voice:v1`,
-          preferredProvider: run.voiceProvider ?? (hasInjectedSynth ? 'gemini-tts' : 'auto'),
+          preferredProvider:
+            run.voiceProvider && run.voiceProvider !== 'gemini-tts' ? run.voiceProvider : 'auto',
           assembleEpisodeAudio: run.mode === 'realistic_cinematic',
           synthesizerOverride: hasInjectedSynth ? this.deps.synthesizeTts : undefined,
           onSegmentComplete: async (jobSnapshot) => {

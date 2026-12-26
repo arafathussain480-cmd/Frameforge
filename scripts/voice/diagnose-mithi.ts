@@ -26,8 +26,8 @@ export interface DiagnosticWavVerification {
 export interface MithiDiagnosticReport {
   ok: boolean;
   mode: 'check-only' | 'self-test';
-  provider: 'mithi-tiny';
-  modelRepo: 'Oomni/mithi-tiny';
+  provider: 'mithi-v2-flash' | 'mithi-tiny';
+  modelRepo: 'Oomni/mithi-v2-flash' | 'Oomni/mithi-tiny';
   license: 'Apache-2.0';
   evaluationStatus: 'not_evaluated';
   pythonBin: string;
@@ -40,13 +40,20 @@ export interface MithiDiagnosticReport {
 
 export async function runMithiDiagnostic(options: {
   checkOnly?: boolean;
+  model?: 'mithi-v2-flash' | 'mithi-tiny';
   modelDir?: string;
   outDir?: string;
   device?: 'cpu' | 'cuda';
 } = {}): Promise<MithiDiagnosticReport> {
   const pythonBin = getPythonBinaryPath();
   const scriptPath = getMithiScriptPath();
-  const modelDir = (options.modelDir ?? process.env.VOICE_MITHI_MODEL_DIR ?? '').trim() || null;
+  const model = options.model ?? 'mithi-tiny';
+  const modelRepo = model === 'mithi-v2-flash' ? 'Oomni/mithi-v2-flash' : 'Oomni/mithi-tiny';
+  const envDir =
+    model === 'mithi-v2-flash'
+      ? process.env.VOICE_MITHI_V2_FLASH_DIR
+      : process.env.VOICE_MITHI_TINY_DIR ?? process.env.VOICE_MITHI_MODEL_DIR;
+  const modelDir = (options.modelDir ?? envDir ?? '').trim() || null;
   const outDir = path.resolve(options.outDir ?? path.join('scripts', 'voice', 'diagnostics-output'));
   const device = options.device ?? 'cpu';
   const mode = options.checkOnly ? 'check-only' : 'self-test';
@@ -55,8 +62,8 @@ export async function runMithiDiagnostic(options: {
     return {
       ok: false,
       mode,
-      provider: 'mithi-tiny',
-      modelRepo: 'Oomni/mithi-tiny',
+      provider: model,
+      modelRepo,
       license: 'Apache-2.0',
       evaluationStatus: 'not_evaluated',
       pythonBin,
@@ -68,7 +75,7 @@ export async function runMithiDiagnostic(options: {
     };
   }
 
-  const args = [scriptPath, options.checkOnly ? '--check-only' : '--self-test', '--device', device];
+  const args = [scriptPath, options.checkOnly ? '--check-only' : '--self-test', '--model', model, '--device', device];
   if (modelDir) args.push('--model-dir', modelDir);
   if (!options.checkOnly) args.push('--out-dir', outDir, '--json');
 
@@ -100,8 +107,8 @@ export async function runMithiDiagnostic(options: {
     return {
       ok: envOk,
       mode,
-      provider: 'mithi-tiny',
-      modelRepo: 'Oomni/mithi-tiny',
+      provider: model,
+      modelRepo,
       license: 'Apache-2.0',
       evaluationStatus: 'not_evaluated',
       pythonBin,
@@ -153,8 +160,8 @@ export async function runMithiDiagnostic(options: {
   return {
     ok: allValid,
     mode,
-    provider: 'mithi-tiny',
-    modelRepo: 'Oomni/mithi-tiny',
+    provider: model,
+    modelRepo,
     license: 'Apache-2.0',
     evaluationStatus: 'not_evaluated',
     pythonBin,
@@ -166,25 +173,28 @@ export async function runMithiDiagnostic(options: {
       ? null
       : (typeof parsed?.error === 'string' ? parsed.error : null) ||
         execFailedMessage ||
-        'Live synthesis diagnostic did not produce two valid Bangla and English WAV files.',
+        `Live synthesis diagnostic for ${model} did not produce two valid Bangla and English WAV files.`,
   };
 }
 
 function parseCliArgs(argv: string[]) {
   let checkOnly = false;
+  let model: 'mithi-v2-flash' | 'mithi-tiny' = 'mithi-tiny';
   let modelDir = '';
   let outDir = '';
   let device: 'cpu' | 'cuda' = 'cpu';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--check-only') checkOnly = true;
-    else if (arg === '--model-dir' && argv[i + 1]) modelDir = argv[++i];
+    else if (arg === '--model' && (argv[i + 1] === 'mithi-v2-flash' || argv[i + 1] === 'mithi-tiny')) {
+      model = argv[++i] as 'mithi-v2-flash' | 'mithi-tiny';
+    } else if (arg === '--model-dir' && argv[i + 1]) modelDir = argv[++i];
     else if (arg === '--out-dir' && argv[i + 1]) outDir = argv[++i];
     else if (arg === '--device' && (argv[i + 1] === 'cpu' || argv[i + 1] === 'cuda')) {
       device = argv[++i] as 'cpu' | 'cuda';
     }
   }
-  return { checkOnly, modelDir, outDir, device };
+  return { checkOnly, model, modelDir, outDir, device };
 }
 
 const isEntrypoint =

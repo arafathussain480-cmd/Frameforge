@@ -1111,6 +1111,7 @@ export interface VoiceAutomationSettings {
   };
   gpuPolicy: GpuResourcePolicy;
   pauseWhenCapacityUnavailable: boolean;
+  allowCrossModelMithiFallback?: boolean;
   allowGeminiOptionalFallback: boolean;
   dailyFreeMinuteCap: number;
   monthlyFreeMinuteCap: number;

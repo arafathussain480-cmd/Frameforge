@@ -13,7 +13,7 @@ import {
   probeLocalMithiCpuEnvironment,
   validateWorkerUrl,
 } from '../server/engines/voice/gpuManager.ts';
-import { MithiTinyProvider } from '../server/engines/voice/providers.ts';
+import { MithiTinyProvider, MithiV2FlashProvider } from '../server/engines/voice/providers.ts';
 import { VoiceAutomationStore } from '../server/engines/voice/voiceStore.ts';
 import { segmentDialogueText } from '../server/engines/voiceLanguage.ts';
 import {
@@ -64,9 +64,8 @@ async function main() {
   const origKaggleToken = process.env.VOICE_KAGGLE_WORKER_TOKEN;
 
   try {
-    await test('1. Mithi Tiny honesty & license: reports Apache-2.0, unverified evaluationStatus, and real missing deps locally', async () => {
+    await test('1. Mithi-only registry: registers Mithi v2 Flash (bn-BD primary, 10 voices) and Mithi Tiny (en-US primary, 2 voices) with ZERO Gemini TTS', async () => {
       const localCheck = await probeLocalMithiCpuEnvironment();
-      // Local AI Studio container intentionally lacks PyTorch / Oomni/mithi-tiny weights.
       assert.equal(localCheck.available, false);
       assert.ok(localCheck.missingPrerequisites.length >= 1);
 
@@ -78,14 +77,49 @@ async function main() {
       const mgr = new VoiceAutomationManager({ store, gpuManager: gpuMgr });
       const status = await mgr.getStatus();
 
-      const mithi = status.providers.find((p) => p.providerId === 'mithi-tiny');
-      assert.ok(mithi);
-      assert.equal(mithi.license.spdx, 'Apache-2.0');
-      assert.equal(mithi.license.commercialUseAllowed, true);
-      assert.equal(mithi.evaluationStatus, 'not_evaluated');
-      assert.equal(mithi.requiresPaidCredits, false);
-      assert.equal(mithi.voices.map((v) => v.id).sort().join(','), 'charvi,satvik');
-      assert.deepEqual(mithi.supportedLanguages, ['bn-BD', 'en-US']);
+      assert.equal(status.providers.find((p) => p.providerId === 'gemini-tts'), undefined);
+      assert.equal(mgr.registry.get('gemini-tts'), undefined);
+      assert.throws(() =>
+        mgr.registerProvider({
+          id: 'gemini-tts',
+          displayName: 'Blocked',
+          modelName: 'gemini-tts',
+          license: { spdx: 'N/A', commercialUseAllowed: false, attributionRequired: false, notes: '' },
+          requiresPaidCredits: false,
+          freeTierOnly: true,
+          supportedLanguages: ['en-US'],
+          executionModes: ['cpu'],
+          voices: [],
+          mapVoiceId: () => 'x',
+          getCapability: async () => {
+            throw new Error('never');
+          },
+          synthesizeSegment: async () => {
+            throw new Error('never');
+          },
+        }),
+      );
+
+      const flash = status.providers.find((p) => p.providerId === 'mithi-v2-flash');
+      assert.ok(flash);
+      assert.equal(flash.modelName, 'Oomni/mithi-v2-flash');
+      assert.equal(flash.license.spdx, 'Apache-2.0');
+      assert.equal(flash.evaluationStatus, 'not_evaluated');
+      assert.equal(flash.requiresPaidCredits, false);
+      assert.equal(flash.voices.length, 10);
+      assert.deepEqual(flash.supportedLanguages, ['bn-BD', 'en-US']);
+
+      const tiny = status.providers.find((p) => p.providerId === 'mithi-tiny');
+      assert.ok(tiny);
+      assert.equal(tiny.modelName, 'Oomni/mithi-tiny');
+      assert.equal(tiny.license.spdx, 'Apache-2.0');
+      assert.equal(tiny.evaluationStatus, 'not_evaluated');
+      assert.equal(tiny.requiresPaidCredits, false);
+      assert.equal(tiny.voices.map((v) => v.id).sort().join(','), 'charvi,satvik');
+      assert.deepEqual(tiny.supportedLanguages, ['bn-BD', 'en-US']);
+
+      assert.equal(status.settings.allowGeminiOptionalFallback, false);
+      assert.equal(status.settings.allowCrossModelMithiFallback, true);
       assert.equal(status.quota.paidFallbackEnabled, false);
     });
 
@@ -96,7 +130,7 @@ async function main() {
       assert.equal(validateWorkerUrl('https://kaggle-worker.example.com').ok, true);
     });
 
-    await test('3. SmartCpuGpuManager prefers CPU for Mithi Tiny by default, respects GPU policy when healthy, and blocks paid providers', async () => {
+    await test('3. Language-strict SmartCpuGpuManager routing: bn-BD -> mithi-v2-flash, en-US -> mithi-tiny, rejects gemini-tts & paid providers', async () => {
       const gpuMgr = new SmartCpuGpuManager();
       const store = new VoiceAutomationStore({
         filePath: path.join(tmpDir, 'voice-store-3.json'),
@@ -116,7 +150,11 @@ async function main() {
           gpuName: null,
           vramMb: null,
           freeQuotaRemainingMinutes: null,
-          supportedProviders: ['mithi-tiny'],
+          supportedProviders: ['mithi-v2-flash', 'mithi-tiny'],
+          supportedLanguagesByProvider: {
+            'mithi-v2-flash': ['bn-BD', 'en-US'],
+            'mithi-tiny': ['bn-BD', 'en-US'],
+          },
           lastCheckedAt: new Date().toISOString(),
           error: null,
           lifecycleNote: '',
@@ -133,7 +171,11 @@ async function main() {
           gpuName: 'Tesla T4',
           vramMb: 15000,
           freeQuotaRemainingMinutes: 120,
-          supportedProviders: ['mithi-tiny'],
+          supportedProviders: ['mithi-v2-flash', 'mithi-tiny'],
+          supportedLanguagesByProvider: {
+            'mithi-v2-flash': ['bn-BD', 'en-US'],
+            'mithi-tiny': ['bn-BD', 'en-US'],
+          },
           lastCheckedAt: new Date().toISOString(),
           error: null,
           lifecycleNote: '',
@@ -151,7 +193,7 @@ async function main() {
           requiresPaidCredits: true,
           freeTierOnly: false,
           executionModes: ['gpu' as const],
-          supportedLanguages: ['en-US' as const],
+          supportedLanguages: ['en-US' as const, 'bn-BD' as const],
           voices: [],
           evaluationStatus: 'ready' as const,
           qualityBenchmark: {
@@ -179,6 +221,17 @@ async function main() {
           missingPrerequisites: [],
           notes: '',
         },
+        await new MithiV2FlashProvider({ gpuManager: gpuMgr }).getCapability({
+          dailyMinutesUsed: 0,
+          monthlyMinutesUsed: 0,
+          dailyRequestsUsed: 0,
+          monthlyRequestsUsed: 0,
+          dailyMinuteLimit: 15,
+          monthlyMinuteLimit: 300,
+          evaluationStatus: 'not_evaluated',
+          qualityBenchmark: await store.getQualityBenchmarkSummary('mithi-v2-flash'),
+          workers,
+        }),
         await new MithiTinyProvider({ gpuManager: gpuMgr }).getCapability({
           dailyMinutesUsed: 0,
           monthlyMinutesUsed: 0,
@@ -192,39 +245,115 @@ async function main() {
         }),
       ];
 
-      // Default policy keeps Mithi Tiny on CPU.
-      const cpuFirst = gpuMgr.selectExecutionPlan({
+      // Bengali routes to Mithi v2 Flash on CPU by default.
+      const bnPlan = gpuMgr.selectExecutionPlan({
         settings: await store.getSettings(),
         capabilities: baseCaps,
         workers,
+        language: 'bn-BD',
         estimatedAudioSeconds: 5,
         quotaRemainingDailyMinutes: 15,
         quotaRemainingMonthlyMinutes: 300,
       });
-      assert.equal(cpuFirst.eligible, true);
-      assert.equal(cpuFirst.chosenProviderId, 'mithi-tiny');
-      assert.equal(cpuFirst.executionDevice, 'cpu');
+      assert.equal(bnPlan.eligible, true);
+      assert.equal(bnPlan.chosenProviderId, 'mithi-v2-flash');
+      assert.equal(bnPlan.executionDevice, 'cpu');
 
-      // Prefer GPU when healthy routes to Kaggle T4.
-      const gpuPolicySettings = await store.updateSettings({ gpuPolicy: 'prefer_gpu_when_healthy' }, 'admin');
-      const gpuPlan = gpuMgr.selectExecutionPlan({
-        settings: gpuPolicySettings,
+      // English routes to Mithi Tiny on CPU by default.
+      const enPlan = gpuMgr.selectExecutionPlan({
+        settings: await store.getSettings(),
         capabilities: baseCaps,
         workers,
+        language: 'en-US',
         estimatedAudioSeconds: 5,
         quotaRemainingDailyMinutes: 15,
         quotaRemainingMonthlyMinutes: 300,
       });
-      assert.equal(gpuPlan.eligible, true);
-      assert.equal(gpuPlan.chosenProviderId, 'mithi-tiny');
-      assert.equal(gpuPlan.executionDevice, 'gpu');
-      assert.equal(gpuPlan.chosenWorker?.workerId, 'kaggle-gpu-worker');
+      assert.equal(enPlan.eligible, true);
+      assert.equal(enPlan.chosenProviderId, 'mithi-tiny');
+      assert.equal(enPlan.executionDevice, 'cpu');
+
+      // Prefer GPU routes Bengali to Mithi v2 Flash on Kaggle T4, English to Mithi Tiny on Kaggle T4.
+      const gpuSettings = await store.updateSettings({ gpuPolicy: 'prefer_gpu_when_healthy' }, 'admin');
+      const bnGpuPlan = gpuMgr.selectExecutionPlan({
+        settings: gpuSettings,
+        capabilities: baseCaps,
+        workers,
+        language: 'bn-BD',
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(bnGpuPlan.chosenProviderId, 'mithi-v2-flash');
+      assert.equal(bnGpuPlan.executionDevice, 'gpu');
+      assert.equal(bnGpuPlan.chosenWorker?.workerId, 'kaggle-gpu-worker');
+
+      const enGpuPlan = gpuMgr.selectExecutionPlan({
+        settings: gpuSettings,
+        capabilities: baseCaps,
+        workers,
+        language: 'en-US',
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(enGpuPlan.chosenProviderId, 'mithi-tiny');
+      assert.equal(enGpuPlan.executionDevice, 'gpu');
+
+      // Explicit gemini-tts request is hard-blocked.
+      const blockedGemini = gpuMgr.selectExecutionPlan({
+        settings: gpuSettings,
+        capabilities: baseCaps,
+        workers,
+        language: 'en-US',
+        requestedProvider: 'gemini-tts',
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(blockedGemini.eligible, false);
+      assert.match(blockedGemini.pauseReason ?? '', /Gemini TTS is permanently disabled/i);
+
+      // Language-strict cross-model fallback: Bengali falls back to mithi-tiny ONLY when bn-BD is supported.
+      const flashExcluded = gpuMgr.selectExecutionPlan({
+        settings: gpuSettings,
+        capabilities: baseCaps,
+        workers,
+        language: 'bn-BD',
+        excludedProviderIds: new Set(['mithi-v2-flash']),
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(flashExcluded.eligible, true);
+      assert.equal(flashExcluded.chosenProviderId, 'mithi-tiny');
+
+      const englishOnlyTinyWorkers: VoiceWorkerHealth[] = workers.map((w) => ({
+        ...w,
+        supportedLanguagesByProvider: {
+          'mithi-v2-flash': ['bn-BD'],
+          'mithi-tiny': ['en-US'],
+        },
+      }));
+      const refusedWrongLang = gpuMgr.selectExecutionPlan({
+        settings: gpuSettings,
+        capabilities: baseCaps,
+        workers: englishOnlyTinyWorkers,
+        language: 'bn-BD',
+        excludedProviderIds: new Set(['mithi-v2-flash']),
+        estimatedAudioSeconds: 5,
+        quotaRemainingDailyMinutes: 15,
+        quotaRemainingMonthlyMinutes: 300,
+      });
+      assert.equal(refusedWrongLang.eligible, false);
+      assert.match(refusedWrongLang.pauseReason ?? '', /Gemini TTS and paid fallbacks disabled/i);
 
       // Daily cap reached pauses without using paid-voice-sim.
       const exhausted = gpuMgr.selectExecutionPlan({
-        settings: gpuPolicySettings,
+        settings: gpuSettings,
         capabilities: baseCaps,
         workers,
+        language: 'en-US',
         estimatedAudioSeconds: 5,
         quotaRemainingDailyMinutes: 0,
         quotaRemainingMonthlyMinutes: 300,
@@ -233,8 +362,9 @@ async function main() {
       assert.match(exhausted.pauseReason ?? '', /daily free voice minute cap/i);
     });
 
-    await test('4. Mock HTTP Kaggle GPU worker -> falls back mid-job to CPU worker without re-synthesizing checkpointed segment', async () => {
-      let kaggleCalls = 0;
+    await test('4. Dual-model mock HTTP Kaggle worker routes bn-BD -> mithi-v2-flash & en-US -> mithi-tiny, pauses cleanly on disconnect with ZERO Gemini fallback', async () => {
+      const receivedRequests: Array<{ model: string; lang: string; voice: string }> = [];
+      let failAfterCount = 99;
       const kaggleServer = http.createServer((req, res) => {
         if (req.headers.authorization !== 'Bearer secret-kaggle-token') {
           res.statusCode = 401;
@@ -246,35 +376,48 @@ async function main() {
           res.end(
             JSON.stringify({
               ok: true,
-              provider: 'mithi-tiny',
+              provider: 'mithi-v2-flash',
               cudaAvailable: true,
               gpuName: 'Tesla T4 (Mock)',
               vramMb: 15109,
-              supportedProviders: ['mithi-tiny'],
+              supportedProviders: ['mithi-v2-flash', 'mithi-tiny'],
+              models: {
+                'mithi-v2-flash': { ok: true, modelLoaded: true, modelRepo: 'Oomni/mithi-v2-flash', supportedLanguages: ['bn', 'en'], missingModelFiles: [] },
+                'mithi-tiny': { ok: true, modelLoaded: true, modelRepo: 'Oomni/mithi-tiny', supportedLanguages: ['bn', 'en'], missingModelFiles: [] },
+              },
             }),
           );
           return;
         }
         if (req.url === '/synthesize') {
-          kaggleCalls += 1;
-          // Succeed on first segment, then simulate GPU session disconnect/crash on second segment!
-          if (kaggleCalls === 1) {
-            const wav = makeTestWavBuffer(0.75, 24000, 0.35);
+          let raw = '';
+          req.on('data', (chunk) => { raw += chunk; });
+          req.on('end', () => {
+            const body = JSON.parse(raw) as { model?: string; provider?: string; lang?: string; voice?: string };
+            const modelId = body.model ?? body.provider ?? 'unknown';
+            receivedRequests.push({ model: modelId, lang: body.lang ?? '', voice: body.voice ?? '' });
+            if (receivedRequests.length > failAfterCount) {
+              res.statusCode = 503;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Kaggle GPU session disconnected mid-job' }));
+              return;
+            }
+            const wav = makeTestWavBuffer(0.7, 24000, 0.35);
             res.setHeader('Content-Type', 'application/json');
             res.end(
               JSON.stringify({
                 ok: true,
+                provider: modelId,
+                modelUsed: modelId === 'mithi-v2-flash' ? 'Oomni/mithi-v2-flash' : 'Oomni/mithi-tiny',
                 audioBase64: wav.toString('base64'),
-                durationSeconds: 0.75,
-                elapsedMs: 120,
+                durationSeconds: 0.7,
+                elapsedMs: 95,
                 deviceUsed: 'gpu',
+                voiceUsed: body.voice ?? 'charvi',
+                languageUsed: body.lang ?? 'en',
               }),
             );
-          } else {
-            res.statusCode = 503;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'Kaggle GPU session disconnected mid-job' }));
-          }
+          });
           return;
         }
         res.statusCode = 404;
@@ -294,84 +437,77 @@ async function main() {
           usePostgres: false,
         });
         await store.updateSettings({ gpuPolicy: 'prefer_gpu_when_healthy' }, 'admin');
+        const mgr = new VoiceAutomationManager({ store, retryBaseMs: 10 });
 
-        let geminiFallbackCalls = 0;
-        const mgr = new VoiceAutomationManager({
-          store,
-          retryBaseMs: 10,
-          geminiSynthesizer: async (line) => {
-            geminiFallbackCalls += 1;
-            return {
-              lineId: line.id,
-              wavBuffer: makeTestWavBuffer(0.65, 24000, 0.3),
-              durationSeconds: 0.65,
-              rmsEnvelope: [0.25],
-              modelUsed: 'gemini-3.8-flash-lite-tts',
-            };
-          },
-        });
-
-        const job = await mgr.synthesizeEpisodeScript({
-          episodeId: 'ep_fallback_1',
+        // 2D Cartoon Bengali -> MUST call mithi-v2-flash.
+        const bnJob = await mgr.synthesizeEpisodeScript({
+          episodeId: 'ep_bn_flash',
           mode: '2d_cartoon',
           language: 'bn-BD',
-          idempotencyKey: 'ep_fallback_1:voice',
-          cacheDir: path.join(tmpDir, 'cache-4'),
+          idempotencyKey: 'ep_bn_flash:v1',
+          cacheDir: path.join(tmpDir, 'cache-4-bn'),
           assembleEpisodeAudio: true,
           lines: [
-            {
-              lineId: 'l1',
-              sceneId: 's1',
-              speakerId: 'mina',
-              characterName: 'Mina',
-              requestedVoiceId: 'Kore',
-              text: 'প্রথম বাক্যটি খুব সুন্দর।',
-              startOffsetSeconds: 0,
-            },
-            {
-              lineId: 'l2',
-              sceneId: 's1',
-              speakerId: 'narrator',
-              characterName: 'Narrator',
-              requestedVoiceId: 'Charon',
-              isNarrator: true,
-              text: 'দ্বিতীয় বাক্যে জিপিইউ ডিসকানেক্ট হলেও সিপিইউ ফলব্যাক কাজ করবে।',
-              startOffsetSeconds: 1.0,
-            },
+            { lineId: 'l1', sceneId: 's1', speakerId: 'mina', characterName: 'Mina', requestedVoiceId: 'ahana', text: 'নমস্কার, আজ আমরা একটি সুন্দর গল্প শুনব।' },
           ],
         });
+        assert.equal(bnJob.status, 'completed');
+        assert.equal(bnJob.segments[0].providerUsed, 'mithi-v2-flash');
+        assert.equal(bnJob.segments[0].modelUsed, 'Oomni/mithi-v2-flash');
+        assert.equal(bnJob.segments[0].voiceId, 'ahana');
+        assert.equal(receivedRequests[0].model, 'mithi-v2-flash');
+        assert.equal(receivedRequests[0].lang, 'bn');
+        assert.ok(bnJob.mixedEpisodeWavPath && fs.existsSync(bnJob.mixedEpisodeWavPath));
 
-        assert.equal(job.status, 'completed');
-        assert.equal(job.completedSegments, 2);
-        assert.equal(kaggleCalls, 3);
-        assert.equal(geminiFallbackCalls, 1);
-        assert.equal(job.segments[0].executionDevice, 'gpu');
-        assert.equal(job.segments[0].providerUsed, 'mithi-tiny');
-        assert.equal(job.segments[1].executionDevice, 'cpu');
-        assert.equal(job.segments[1].providerUsed, 'gemini-tts');
-        assert.ok(job.mixedEpisodeWavPath && fs.existsSync(job.mixedEpisodeWavPath));
+        // Realistic Cinematic English -> MUST call mithi-tiny.
+        const enJob = await mgr.synthesizeEpisodeScript({
+          episodeId: 'ep_en_tiny',
+          mode: 'realistic_cinematic',
+          language: 'en-US',
+          idempotencyKey: 'ep_en_tiny:v1',
+          cacheDir: path.join(tmpDir, 'cache-4-en'),
+          assembleEpisodeAudio: true,
+          lines: [
+            { lineId: 'l1', sceneId: 's1', speakerId: 'narrator', characterName: 'Narrator', requestedVoiceId: 'satvik', isNarrator: true, text: 'The harbor lights reflected across the calm morning water.' },
+          ],
+        });
+        assert.equal(enJob.status, 'completed');
+        assert.equal(enJob.segments[0].providerUsed, 'mithi-tiny');
+        assert.equal(enJob.segments[0].modelUsed, 'Oomni/mithi-tiny');
+        assert.equal(enJob.segments[0].voiceId, 'satvik');
+        assert.equal(receivedRequests[1].model, 'mithi-tiny');
+        assert.equal(receivedRequests[1].lang, 'en');
 
-        // Deterministic cache + idempotency check: second call must NEVER re-invoke Kaggle or Gemini!
-        const replay = await mgr.synthesizeEpisodeScript({
-          episodeId: 'ep_fallback_1',
+        // Mid-job disconnect pauses safely preserving segment 1 (NO Gemini fallback).
+        failAfterCount = 3; // Allow 1st segment of next job, fail on 2nd segment.
+        const pausedJob = await mgr.synthesizeEpisodeScript({
+          episodeId: 'ep_disconnect_pause',
           mode: '2d_cartoon',
           language: 'bn-BD',
-          idempotencyKey: 'ep_fallback_1:voice',
-          cacheDir: path.join(tmpDir, 'cache-4'),
+          idempotencyKey: 'ep_disconnect_pause:v1',
+          cacheDir: path.join(tmpDir, 'cache-4-pause'),
           lines: [
-            {
-              lineId: 'l1',
-              sceneId: 's1',
-              speakerId: 'mina',
-              characterName: 'Mina',
-              requestedVoiceId: 'Kore',
-              text: 'প্রথম বাক্যটি খুব সুন্দর।',
-            },
+            { lineId: 'l1', sceneId: 's1', speakerId: 'a', characterName: 'A', text: 'প্রথম বাক্য সফলভাবে সংরক্ষিত হবে।' },
+            { lineId: 'l2', sceneId: 's2', speakerId: 'b', characterName: 'B', text: 'দ্বিতীয় বাক্যে সংযোগ বিচ্ছিন্ন হলে কাজ থামবে।' },
           ],
         });
-        assert.equal(replay.voiceJobId, job.voiceJobId);
-        assert.equal(kaggleCalls, 3);
-        assert.equal(geminiFallbackCalls, 1);
+        assert.equal(pausedJob.status, 'paused');
+        assert.equal(pausedJob.completedSegments, 1);
+        assert.equal(pausedJob.segments[0].status, 'completed');
+        assert.equal(pausedJob.segments[0].providerUsed, 'mithi-v2-flash');
+        assert.equal(pausedJob.segments[1].status, 'paused');
+        assert.ok(pausedJob.segments[0].wavPath && fs.existsSync(pausedJob.segments[0].wavPath));
+
+        // Recover worker -> resume skips segment 1 and completes segment 2 only.
+        failAfterCount = 99;
+        const reqsBeforeResume = receivedRequests.length;
+        const resumed = await mgr.resumeVoiceJob(pausedJob.voiceJobId, {
+          cacheDir: path.join(tmpDir, 'cache-4-pause'),
+        });
+        assert.ok(resumed);
+        assert.equal(resumed.status, 'completed');
+        assert.equal(resumed.completedSegments, 2);
+        assert.equal(receivedRequests.length, reqsBeforeResume + 1, 'Segment 1 reused checkpoint without regenerating');
       } finally {
         await new Promise<void>((resolve) => kaggleServer.close(() => resolve()));
         delete process.env.VOICE_KAGGLE_WORKER_URL;
@@ -445,28 +581,9 @@ async function main() {
       };
 
       const mgr = new VoiceAutomationManager({ store, retryBaseMs: 5 });
-      await mgr.updateSettings({ allowGeminiOptionalFallback: false }, 'admin');
+      await mgr.updateSettings({ allowCrossModelMithiFallback: false }, 'admin');
       mgr.registerProvider(fakeOpenSourceProvider);
 
-      const pausedJob = await mgr.synthesizeEpisodeScript({
-        episodeId: 'ep_pause_resume',
-        mode: 'realistic_cinematic',
-        language: 'en-US',
-        idempotencyKey: 'ep_pause_resume:v1',
-        preferredProvider: 'fake-open-cpu',
-        cacheDir: path.join(tmpDir, 'cache-5'),
-        lines: [
-          {
-            lineId: 'l1',
-            sceneId: 's1',
-            speakerId: 'narrator',
-            characterName: 'Narrator',
-            text: 'Dr. Reed checked the 2.5 meter harbor gauge before dawn. Meanwhile the storm approached.',
-          },
-        ],
-      });
-
-      // Sentence boundary splitting keeps "Dr." and "2.5" intact!
       const splitCheck = segmentDialogueText(
         'Dr. Reed checked the 2.5 meter harbor gauge before dawn. Meanwhile the storm approached.',
         'en-US',
@@ -474,10 +591,7 @@ async function main() {
       );
       assert.equal(splitCheck.length, 2);
       assert.ok(splitCheck[0].includes('Dr. Reed checked the 2.5'));
-      assert.equal(pausedJob.totalSegments, 1);
-      assert.equal(pausedJob.status, 'completed');
 
-      // Force multi-segment pause test with fresh provider call counter:
       calls = 0;
       const pausedMulti = await mgr.synthesizeEpisodeScript({
         episodeId: 'ep_pause_resume_2',
@@ -496,7 +610,6 @@ async function main() {
       assert.equal(pausedMulti.segments[0].status, 'completed');
       assert.equal(pausedMulti.segments[1].status, 'paused');
 
-      // Recover provider -> resume from checkpoint -> segment 1 MUST NOT regenerate!
       const callsBeforeResume = calls;
       failAfterFirst = false;
       const resumed = await mgr.resumeVoiceJob(pausedMulti.voiceJobId, {
@@ -508,16 +621,16 @@ async function main() {
       assert.equal(calls, callsBeforeResume + 1, 'Segment 1 reused checkpoint without regenerating');
     });
 
-    await test('6. FFmpeg buildTimedEpisodeVoiceWav assembles real stereo 48kHz episode WAV & cache keys isolate provider/language', async () => {
+    await test('6. FFmpeg buildTimedEpisodeVoiceWav assembles real stereo 48kHz episode WAV & cache keys isolate Mithi models', async () => {
       const k1 = computeVoiceSegmentCacheKey({
-        providerId: 'mithi-tiny',
+        providerId: 'mithi-v2-flash',
         voiceId: 'charvi',
         language: 'bn-BD',
         emotion: 'normal',
         text: 'স্বাগতম',
       });
       const k2 = computeVoiceSegmentCacheKey({
-        providerId: 'gemini-tts',
+        providerId: 'mithi-tiny',
         voiceId: 'charvi',
         language: 'bn-BD',
         emotion: 'normal',
@@ -566,7 +679,7 @@ async function main() {
       assert.ok(mixed.durationSeconds >= 1.4);
     });
 
-    await test('7. /api/voice/* endpoints enforce auth, CSRF, and admin RBAC on quota cap updates', async () => {
+    await test('7. /api/voice/* and /api/tts/profiles enforce auth, CSRF, RBAC, Mithi-only metadata, and reject gemini-tts', async () => {
       const baseRepo = new FileRepository();
       const memUsers: Array<import('../server/types.ts').DashboardUser> = [];
       const memSessions: Array<import('../server/types.ts').StoredSession> = [];
@@ -608,11 +721,9 @@ async function main() {
       const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
 
       try {
-        // Unauthenticated fails 401.
         const unauth = await fetch(`${base}/api/voice/status`);
         assert.equal(unauth.status, 401);
 
-        // Setup initial admin.
         const setupRes = await fetch(`${base}/api/auth/setup`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -622,23 +733,55 @@ async function main() {
         const cookie = setupRes.headers.get('set-cookie')!.split(';')[0];
         const setupJson = (await setupRes.json()) as { csrfToken: string };
 
-        // Authenticated GET /api/voice/status works.
-        const statusRes = await fetch(`${base}/api/voice/status`, {
+        // /api/tts/profiles reports Mithi-only architecture.
+        const profilesRes = await fetch(`${base}/api/tts/profiles`, {
           headers: { Cookie: cookie },
         });
-        assert.equal(statusRes.status, 200);
-        const statusJson = (await statusRes.json()) as { settings: { preferredProvider: string } };
-        assert.equal(statusJson.settings.preferredProvider, 'auto');
+        assert.equal(profilesRes.status, 200);
+        const profilesJson = (await profilesRes.json()) as {
+          architecture: string;
+          geminiTtsEnabled: boolean;
+          providers: string[];
+          models: { bengaliPrimary: string; englishPrimary: string };
+        };
+        assert.equal(profilesJson.architecture, 'mithi-only');
+        assert.equal(profilesJson.geminiTtsEnabled, false);
+        assert.deepEqual(profilesJson.providers, ['mithi-v2-flash', 'mithi-tiny']);
+        assert.equal(profilesJson.models.bengaliPrimary, 'Oomni/mithi-v2-flash');
+        assert.equal(profilesJson.models.englishPrimary, 'Oomni/mithi-tiny');
+
+        // Reject gemini-tts in PATCH /api/voice/settings.
+        const badGeminiPatch = await fetch(`${base}/api/voice/settings`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: cookie,
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': setupJson.csrfToken,
+          },
+          body: JSON.stringify({ preferredProvider: 'gemini-tts' }),
+        });
+        assert.equal(badGeminiPatch.status, 400);
+
+        const badGeminiFallback = await fetch(`${base}/api/voice/settings`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: cookie,
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': setupJson.csrfToken,
+          },
+          body: JSON.stringify({ allowGeminiOptionalFallback: true }),
+        });
+        assert.equal(badGeminiFallback.status, 400);
 
         // Missing CSRF token rejected 403.
         const noCsrf = await fetch(`${base}/api/voice/settings`, {
           method: 'PATCH',
           headers: { Cookie: cookie, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ preferredProvider: 'mithi-tiny' }),
+          body: JSON.stringify({ preferredProvider: 'mithi-v2-flash' }),
         });
         assert.equal(noCsrf.status, 403);
 
-        // Admin PATCH with CSRF succeeds.
+        // Admin PATCH with CSRF succeeds for mithi-v2-flash.
         const adminPatch = await fetch(`${base}/api/voice/settings`, {
           method: 'PATCH',
           headers: {
@@ -647,18 +790,19 @@ async function main() {
             'X-CSRF-Token': setupJson.csrfToken,
           },
           body: JSON.stringify({
-            preferredProvider: 'mithi-tiny',
+            preferredProvider: 'mithi-v2-flash',
             dailyFreeMinuteCap: 12,
           }),
         });
         assert.equal(adminPatch.status, 200);
         const updatedJson = (await adminPatch.json()) as {
-          settings: { preferredProvider: string; dailyFreeMinuteCap: number };
+          settings: { preferredProvider: string; dailyFreeMinuteCap: number; allowGeminiOptionalFallback: boolean };
         };
-        assert.equal(updatedJson.settings.preferredProvider, 'mithi-tiny');
+        assert.equal(updatedJson.settings.preferredProvider, 'mithi-v2-flash');
         assert.equal(updatedJson.settings.dailyFreeMinuteCap, 12);
+        assert.equal(updatedJson.settings.allowGeminiOptionalFallback, false);
 
-        // Operator can update execution settings (200) but cannot alter quota caps (403).
+        // Operator can switch provider but cannot alter quota caps (403).
         const opCreate = await fetch(`${base}/api/auth/users`, {
           method: 'POST',
           headers: {
@@ -709,7 +853,7 @@ async function main() {
       }
     });
 
-    await test('8. Phase 2 readiness: check-only, self-test honesty, download failure reporting, and explicit unsupported language/voice errors', async () => {
+    await test('8. Dual-model Python worker checks: check-only reports both models, validates voices per model, and rejects gemini-tts', async () => {
       const checkDiag = await runMithiDiagnostic({ checkOnly: true });
       assert.equal(checkDiag.ok, false);
       assert.equal(checkDiag.modelRepo, 'Oomni/mithi-tiny');
@@ -720,6 +864,7 @@ async function main() {
         missingDependencies?: string[];
         supportedVoices?: string[];
         supportedLanguages?: string[];
+        models?: Record<string, { modelRepo: string; supportedVoices: string[]; primaryForLanguage: string }>;
       };
       assert.ok(Array.isArray(env.missingModelFiles));
       assert.ok(env.missingModelFiles!.includes('config.json'));
@@ -729,49 +874,60 @@ async function main() {
       assert.ok(env.missingDependencies!.includes('spacy_model:en_core_web_sm'));
       assert.deepEqual(env.supportedVoices, ['charvi', 'satvik']);
       assert.deepEqual(env.supportedLanguages, ['bn', 'en']);
+      assert.ok(env.models?.['mithi-v2-flash']);
+      assert.equal(env.models!['mithi-v2-flash'].modelRepo, 'Oomni/mithi-v2-flash');
+      assert.equal(env.models!['mithi-v2-flash'].primaryForLanguage, 'bn');
+      assert.equal(env.models!['mithi-v2-flash'].supportedVoices.length, 10);
+      assert.equal(env.models!['mithi-tiny'].primaryForLanguage, 'en');
 
-      const diagOutDir = path.join(tmpDir, 'diag-wav-out');
-      const selfDiag = await runMithiDiagnostic({
-        checkOnly: false,
-        outDir: diagOutDir,
-      });
-      assert.equal(selfDiag.ok, false);
-      assert.equal(selfDiag.evaluationStatus, 'not_evaluated');
-      assert.equal(selfDiag.samples.length, 0);
+      const flashDiag = await runMithiDiagnostic({ checkOnly: true, model: 'mithi-v2-flash' });
+      assert.equal(flashDiag.ok, false);
+      assert.equal(flashDiag.provider, 'mithi-v2-flash');
+      assert.equal(flashDiag.modelRepo, 'Oomni/mithi-v2-flash');
 
-      // Download fails explicitly when huggingface_hub is missing (never pretends weights downloaded).
+      // Download fails explicitly when huggingface_hub is missing.
       const dlRes = spawnSync(
         'python3',
-        ['scripts/voice/mithi_worker.py', '--download-model', '--model-dir', path.join(tmpDir, 'dl-model')],
+        ['scripts/voice/mithi_worker.py', '--download-model', '--model', 'mithi-v2-flash', '--model-dir', path.join(tmpDir, 'dl-model')],
         { encoding: 'utf-8' },
       );
       assert.notEqual(dlRes.status, 0);
       assert.match(dlRes.stderr, /huggingface_hub/i);
 
-      // Unsupported language fails explicitly in both Python worker and MithiTinyProvider (never silently coerces).
+      // Python worker rejects gemini-tts, unsupported languages, and model-mismatched voices.
+      const badGeminiPy = spawnSync(
+        'python3',
+        ['-c', 'import sys; sys.path.insert(0, "scripts/voice"); import mithi_worker as w; w._normalize_model_id("gemini-tts")'],
+        { encoding: 'utf-8' },
+      );
+      assert.notEqual(badGeminiPy.status, 0);
+      assert.match(badGeminiPy.stderr, /Gemini TTS is permanently disabled/i);
+
       const badLangPy = spawnSync(
         'python3',
-        [
-          '-c',
-          'import sys; sys.path.insert(0, "scripts/voice"); import mithi_worker as w; w._normalize_language("fr")',
-        ],
+        ['-c', 'import sys; sys.path.insert(0, "scripts/voice"); import mithi_worker as w; w._normalize_language("fr")'],
         { encoding: 'utf-8' },
       );
       assert.notEqual(badLangPy.status, 0);
       assert.match(badLangPy.stderr, /Unsupported language/i);
 
-      const badVoicePy = spawnSync(
+      const flashVoiceOk = spawnSync(
         'python3',
-        [
-          '-c',
-          'import sys; sys.path.insert(0, "scripts/voice"); import mithi_worker as w; w._normalize_voice("fakevoice")',
-        ],
+        ['-c', 'import sys; sys.path.insert(0, "scripts/voice"); import mithi_worker as w; print(w._normalize_voice("anirban", "mithi-v2-flash"))'],
         { encoding: 'utf-8' },
       );
-      assert.notEqual(badVoicePy.status, 0);
-      assert.match(badVoicePy.stderr, /Unsupported voice/i);
+      assert.equal(flashVoiceOk.status, 0);
+      assert.equal(flashVoiceOk.stdout.trim(), 'anirban');
 
-      const prov = new MithiTinyProvider({ gpuManager: new SmartCpuGpuManager() });
+      const tinyRejectsFlashOnlyVoice = spawnSync(
+        'python3',
+        ['-c', 'import sys; sys.path.insert(0, "scripts/voice"); import mithi_worker as w; w._normalize_voice("anirban", "mithi-tiny")'],
+        { encoding: 'utf-8' },
+      );
+      assert.notEqual(tinyRejectsFlashOnlyVoice.status, 0);
+      assert.match(tinyRejectsFlashOnlyVoice.stderr, /Unsupported voice/i);
+
+      const prov = new MithiV2FlashProvider({ gpuManager: new SmartCpuGpuManager() });
       await assert.rejects(
         () =>
           prov.synthesizeSegment({
