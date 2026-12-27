@@ -1,0 +1,10 @@
+services:
+  voice:
+    build:
+      context: .
+      dockerfile: Dockerfile.voice
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      - VOICE_WORKER_TOKEN=${VOICE_WORKER_TOKEN}
