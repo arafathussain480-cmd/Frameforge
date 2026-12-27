@@ -10,3 +10,4 @@ phonemizer-fork==3.3.2
 spacy==3.8.21
 num2words==0.5.14
 huggingface_hub==2.8.0
+sentencepiece
