@@ -340,7 +340,7 @@ export class SmartCpuGpuManager {
     const fetchFn = this.customFetch ?? fetch;
     const healthUrl = `${validated.url.toString().replace(/\/+$/, '')}/health`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10_000);
+    const timeout = setTimeout(() => controller.abort(), 90_000);
     try {
       const res = await fetchFn(healthUrl, {
         method: 'GET',

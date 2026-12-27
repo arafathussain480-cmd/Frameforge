@@ -89,7 +89,7 @@ async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<Vo
     const fetchFn = cfg.fetchImpl ?? fetch;
     const endpoint = `${validated.url.toString().replace(/\/+$/, '')}/synthesize`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
+    const timeout = setTimeout(() => controller.abort(), 180_000);
     try {
       const started = Date.now();
       const res = await fetchFn(endpoint, {
