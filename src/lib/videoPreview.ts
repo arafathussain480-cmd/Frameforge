@@ -17,8 +17,13 @@ export function resolveProductionVideoPreview(
       (qualityStage?.status === 'completed' && run.assets.videoProbe?.valid !== false),
   );
 
-  const cloudinaryUrl =
+  const cloudinaryFullUrl =
     run.finalReport?.cloudinaryUrl ?? run.assets.cloudinary?.secureUrl ?? null;
+  const cloudinaryPreviewUrl =
+    run.assets.cloudinary?.previewUrl ??
+    run.assets.episodeProgress?.assembly.final_video.previewUrl ??
+    null;
+  const cloudinaryUrl = cloudinaryPreviewUrl ?? cloudinaryFullUrl;
 
   const hasLocalFile =
     Boolean(run.assets.localVideoPath) && run.assets.localVideoAvailable !== false;
@@ -26,7 +31,12 @@ export function resolveProductionVideoPreview(
 
   if (isQualityVerified && (cloudinaryUrl || localUrl)) {
     const primaryUrl = cloudinaryUrl ?? localUrl!;
-    const fallbackUrl = cloudinaryUrl && localUrl ? localUrl : null;
+    const fallbackUrl =
+      cloudinaryPreviewUrl && cloudinaryFullUrl && cloudinaryPreviewUrl !== cloudinaryFullUrl
+        ? cloudinaryFullUrl
+        : cloudinaryUrl && localUrl
+          ? localUrl
+          : null;
     return {
       kind: 'playable',
       primaryUrl,

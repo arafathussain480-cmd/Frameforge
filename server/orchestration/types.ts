@@ -2,6 +2,7 @@ import type { CinematicProviderId, CinematicProjectManifest } from '../engines/c
 import type { MovementIntensity, ShotMovementPlan } from '../engines/cinematic/movementEngine.ts';
 import type { CinematicQualityReport } from '../engines/cinematic/qualityControl.ts';
 import type { EpisodeManifest } from '../engines/cartoon2d/types.ts';
+import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
 import type { PublishDestinationResult, PublishPlatform } from '../publishing/service.ts';
 import type { ProductionMode } from '../types.ts';
 
@@ -225,10 +226,12 @@ export interface PipelineAssetsState {
     assetId: string | null;
     publicId: string | null;
     secureUrl: string | null;
+    previewUrl?: string | null;
     checksumSha256: string | null;
     sizeBytes: number;
     thumbnailUrl: string | null;
   } | null;
+  episodeProgress?: EpisodeProgressRecord | null;
   ownerApproval?: {
     status: 'not_needed' | 'pending_review' | 'approved' | 'changes_requested' | 'publishing_cancelled';
     requestedAt?: string | null;

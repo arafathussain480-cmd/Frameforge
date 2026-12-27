@@ -33,6 +33,7 @@ import {
   resolveProductionVideoPreview,
 } from '../lib/videoPreview';
 import type { ProductionRun } from '../types';
+import { EpisodeProgressTracker } from './EpisodeProgressTracker';
 import { ProductionTimeline } from './ProductionTimeline';
 import { StatusText, jobStatusMeta } from './StatusText';
 
@@ -412,6 +413,15 @@ export function ProductionDetailsView({
         selectedKey={selectedStep?.key ?? null}
         onSelectStep={setSelectedStepKey}
       />
+
+      {/* Vertical Episode Scene & Assembly Progress Tracker */}
+      {run.assets.episodeProgress && (
+        <EpisodeProgressTracker
+          progress={run.assets.episodeProgress}
+          runStatus={run.status}
+          nowMs={nowMs}
+        />
+      )}
 
       {/* Alerts: Action Errors, Blockers, or Possible Stuck Stage Warnings */}
       {actionError && (

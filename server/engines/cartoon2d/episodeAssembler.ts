@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import type { QualityValidationReport, SceneTransitionType } from './types.ts';
 
@@ -152,7 +153,7 @@ export async function assembleEpisodeMp4(params: {
     normalizedPaths.push(listPath);
     const listBody = normalizedPaths
       .slice(0, params.segments.length)
-      .map((p) => `file '${p.replace(/'/g, "'\\''")}'`)
+      .map((p) => `file '${path.resolve(p).replace(/'/g, "'\\''")}'`)
       .join('\n');
     fs.writeFileSync(listPath, `${listBody}\n`, 'utf-8');
 

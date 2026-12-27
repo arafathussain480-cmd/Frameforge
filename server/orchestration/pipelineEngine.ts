@@ -6,6 +6,7 @@ import { compileSceneToSynfigXml } from '../engines/cartoon2d/rigCompiler.ts';
 import { generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
 import { synthesizeDialogueLine } from '../engines/cartoon2d/audioEngine.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, VoiceId } from '../engines/cartoon2d/types.ts';
+import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
 import { planCinematicProject } from '../engines/cinematic/orchestrator.ts';
 import { getCinematicProvider } from '../engines/cinematic/providers.ts';
 import type { CinematicProjectManifest, CinematicProviderId } from '../engines/cinematic/types.ts';
@@ -117,6 +118,7 @@ export interface PipelineRuntimeDeps {
     probe: FullMediaProbe | null;
     framesRendered: number | null;
     error: string | null;
+    progress?: EpisodeProgressRecord | null;
   }>;
   generateCinematicVideo: (run: ProductionRun, manifest: CinematicProjectManifest) => Promise<{
     ok: boolean;
@@ -2472,6 +2474,9 @@ export class PipelineEngine {
         const freshStage = freshRun.stages.find((s) => s.id === 'animation_rendering')!;
         freshRun.assets.localVideoPath = outcome.localVideoPath;
         freshRun.assets.videoProbe = outcome.probe;
+        if (outcome.progress) {
+          freshRun.assets.episodeProgress = outcome.progress;
+        }
         freshRun.linkedJobId = outcome.externalRunId ?? freshRun.linkedJobId;
         if (outcome.framesRendered !== null) {
           freshStage.progressPercent = 100;
@@ -2735,6 +2740,7 @@ export class PipelineEngine {
           assetId: up.assetId,
           publicId: up.publicId,
           secureUrl: up.secureUrl,
+          previewUrl: CloudinaryStorageAdapter.buildPreviewVideoUrl(up.secureUrl),
           checksumSha256: up.checksumSha256,
           sizeBytes: up.sizeBytes,
           thumbnailUrl: run.publishConfig.thumbnailUrl,

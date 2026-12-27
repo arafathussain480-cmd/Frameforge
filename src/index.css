@@ -39,7 +39,33 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
+@keyframes ff-running-light {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(220%);
+    opacity: 0;
+  }
+}
+
+.ff-running-light {
+  animation: ff-running-light 1.35s linear infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .ff-running-light {
+    animation: none !important;
+    display: none !important;
+  }
   *,
   *::before,
   *::after {

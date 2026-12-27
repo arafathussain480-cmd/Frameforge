@@ -3507,6 +3507,119 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(run.assets.manifest2d);
   }));
 
+  app.get('/api/pipeline/runs/:id/progress', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && run.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    res.json({ progress: run.assets.episodeProgress ?? null });
+  }));
+
+  app.post('/api/pipeline/runs/:id/progress', asyncHandler(async (req: Request, res: Response) => {
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    const signedToken = safeString(req.query.token, 256);
+    let authorized = false;
+    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
+      authorized = true;
+    } else {
+      const session = await resolveSessionFromRequest(req, repo);
+      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      res.status(403).json({ error: 'Forbidden: valid progress token or owner session required.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || !Array.isArray(body.scenes) || !body.assembly || typeof body.assembly !== 'object') {
+      res.status(400).json({ error: 'Invalid progress record payload.' });
+      return;
+    }
+    const allowedRunStatuses = new Set(['waiting', 'running', 'completed', 'failed', 'stopped']);
+    const allowedSceneStatuses = new Set(['waiting', 'rendering', 'done', 'failed']);
+    const allowedAsmStatuses = new Set(['waiting', 'working', 'done', 'failed']);
+    const asmRaw = body.assembly as Record<string, Record<string, unknown> | undefined>;
+    const normalizeAsm = (id: 'audio' | 'join' | 'final_video', label: string) => {
+      const src = asmRaw[id] ?? {};
+      const st = safeString(src.status, 24);
+      return {
+        id,
+        label,
+        status: (allowedAsmStatuses.has(st) ? st : 'waiting') as 'waiting' | 'working' | 'done' | 'failed',
+        startedAt: typeof src.startedAt === 'string' ? src.startedAt.slice(0, 64) : null,
+        endedAt: typeof src.endedAt === 'string' ? src.endedAt.slice(0, 64) : null,
+        error: typeof src.error === 'string' ? src.error.slice(0, 600) : null,
+        filePath: typeof src.filePath === 'string' ? path.basename(src.filePath).slice(0, 160) : null,
+        cloudinaryUrl: isValidHttpUrl(typeof src.cloudinaryUrl === 'string' ? src.cloudinaryUrl : null),
+        previewUrl: isValidHttpUrl(typeof src.previewUrl === 'string' ? src.previewUrl : null),
+      };
+    };
+    const rawRunStatus = safeString(body.status, 24);
+    const sanitizedProgress = {
+      schemaVersion: 1 as const,
+      episodeId: safeString(body.episodeId, 120) || run.id,
+      manifestHash: safeString(body.manifestHash, 64),
+      status: (allowedRunStatuses.has(rawRunStatus) ? rawRunStatus : 'running') as 'waiting' | 'running' | 'completed' | 'failed' | 'stopped',
+      updatedAt: typeof body.updatedAt === 'string' ? body.updatedAt.slice(0, 64) : new Date().toISOString(),
+      startedAt: typeof body.startedAt === 'string' ? body.startedAt.slice(0, 64) : null,
+      endedAt: typeof body.endedAt === 'string' ? body.endedAt.slice(0, 64) : null,
+      error: typeof body.error === 'string' ? body.error.slice(0, 600) : null,
+      scenes: body.scenes.slice(0, 120).map((rawItem) => {
+        const s = (rawItem ?? {}) as Record<string, unknown>;
+        const st = safeString(s.status, 24);
+        return {
+          episodeId: safeString(s.episodeId, 120) || run.id,
+          manifestHash: safeString(s.manifestHash, 64),
+          sceneId: safeString(s.sceneId, 80),
+          sceneHash: safeString(s.sceneHash, 64),
+          cacheKey: safeString(s.cacheKey, 200),
+          status: (allowedSceneStatuses.has(st) ? st : 'waiting') as 'waiting' | 'rendering' | 'done' | 'failed',
+          reused: Boolean(s.reused),
+          startedAt: typeof s.startedAt === 'string' ? s.startedAt.slice(0, 64) : null,
+          endedAt: typeof s.endedAt === 'string' ? s.endedAt.slice(0, 64) : null,
+          error: typeof s.error === 'string' ? s.error.slice(0, 600) : null,
+          filePath: typeof s.filePath === 'string' ? path.basename(s.filePath).slice(0, 160) : null,
+          cloudinaryUrl: isValidHttpUrl(typeof s.cloudinaryUrl === 'string' ? s.cloudinaryUrl : null),
+          cloudinaryPublicId: typeof s.cloudinaryPublicId === 'string' ? s.cloudinaryPublicId.slice(0, 240) : null,
+        };
+      }),
+      assembly: {
+        audio: normalizeAsm('audio', 'Audio'),
+        join: normalizeAsm('join', 'Join'),
+        final_video: normalizeAsm('final_video', 'Final Video'),
+      },
+    };
+
+    const store = (activePipelineEngine as unknown as { deps: { store: { mutate: (id: string, fn: (r: ProductionRun) => void, evt: string) => Promise<ProductionRun | null> } } }).deps.store;
+    const updated = await store.mutate(
+      run.id,
+      (latest) => {
+        latest.assets.episodeProgress = sanitizedProgress;
+        const doneCount = sanitizedProgress.scenes.filter((s) => s.status === 'done').length;
+        const totalCount = sanitizedProgress.scenes.length;
+        const animStage = latest.stages.find((s) => s.id === 'animation_rendering');
+        if (animStage && totalCount > 0 && animStage.status !== 'completed') {
+          animStage.progressPercent = Math.round((doneCount / totalCount) * 100);
+          animStage.progressDetail = `${doneCount}/${totalCount} scenes done`;
+          animStage.lastActivityAt = new Date().toISOString();
+        }
+      },
+      'stage_update',
+    );
+    res.json({ ok: true, progress: updated?.assets.episodeProgress ?? sanitizedProgress });
+  }));
+
   app.get('/api/pipeline/runs/:id/video', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const user = req.authSession!.user;
     const run = await activePipelineEngine.getRun(req.params.id);

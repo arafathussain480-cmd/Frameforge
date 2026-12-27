@@ -783,6 +783,54 @@ export interface ThumbnailAssetRecord {
   updatedAt: string;
 }
 
+export type SceneProgressStatus = 'waiting' | 'rendering' | 'done' | 'failed';
+export type AssemblyStepStatus = 'waiting' | 'working' | 'done' | 'failed';
+
+export interface SceneProgressEntry {
+  episodeId: string;
+  manifestHash: string;
+  sceneId: string;
+  sceneHash: string;
+  cacheKey: string;
+  status: SceneProgressStatus;
+  reused: boolean;
+  startedAt: string | null;
+  endedAt: string | null;
+  error: string | null;
+  filePath: string | null;
+  cloudinaryUrl: string | null;
+  cloudinaryPublicId: string | null;
+}
+
+export interface AssemblyStepProgressEntry {
+  id: 'audio' | 'join' | 'final_video';
+  label: string;
+  status: AssemblyStepStatus;
+  startedAt: string | null;
+  endedAt: string | null;
+  error: string | null;
+  filePath: string | null;
+  cloudinaryUrl: string | null;
+  previewUrl: string | null;
+}
+
+export interface EpisodeProgressRecord {
+  schemaVersion: 1;
+  episodeId: string;
+  manifestHash: string;
+  status: 'waiting' | 'running' | 'completed' | 'failed' | 'stopped';
+  updatedAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  error: string | null;
+  scenes: SceneProgressEntry[];
+  assembly: {
+    audio: AssemblyStepProgressEntry;
+    join: AssemblyStepProgressEntry;
+    final_video: AssemblyStepProgressEntry;
+  };
+}
+
 export interface PipelineAssetsState {
   compiledSifCount?: number;
   lipSyncCueCount?: number;
@@ -850,10 +898,12 @@ export interface PipelineAssetsState {
     assetId: string | null;
     publicId: string | null;
     secureUrl: string | null;
+    previewUrl?: string | null;
     checksumSha256: string | null;
     sizeBytes: number;
     thumbnailUrl: string | null;
   } | null;
+  episodeProgress?: EpisodeProgressRecord | null;
   ownerApproval?: {
     status: 'not_needed' | 'pending_review' | 'approved' | 'changes_requested' | 'publishing_cancelled';
     requestedAt?: string | null;

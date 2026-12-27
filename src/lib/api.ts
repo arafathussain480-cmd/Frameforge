@@ -390,6 +390,10 @@ export const api = {
     }),
   getProductionRun: (id: string) =>
     requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}`),
+  getProductionProgress: (id: string) =>
+    requestJson<{ progress: ProductionRun['assets']['episodeProgress'] }>(
+      `/api/pipeline/runs/${encodeURIComponent(id)}/progress`,
+    ),
   pauseProductionRun: (id: string) =>
     requestJson<{ run: ProductionRun }>(`/api/pipeline/runs/${encodeURIComponent(id)}/pause`, {
       method: 'POST',

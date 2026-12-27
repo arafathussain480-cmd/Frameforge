@@ -7,6 +7,7 @@ import { ARTIFACTS_DIR } from '../store.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { probeMediaStreams, type FullMediaProbe } from '../worker/artifactProcessor.ts';
+import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -92,6 +93,7 @@ export interface RemoteEpisodeRenderOutcome {
   framesRendered: number | null;
   error: string | null;
   report: Record<string, unknown> | null;
+  progress?: EpisodeProgressRecord | null;
 }
 
 function ghHeaders(token: string): Record<string, string> {
@@ -108,6 +110,7 @@ async function extractEpisodeZip(zipBuffer: Buffer, runId: string): Promise<{
   localVideoPath: string | null;
   probe: FullMediaProbe | null;
   report: Record<string, unknown> | null;
+  progress: EpisodeProgressRecord | null;
   error: string | null;
 }> {
   const safeId = runId.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -121,7 +124,7 @@ async function extractEpisodeZip(zipBuffer: Buffer, runId: string): Promise<{
     const pyScript = `
 import os, stat, sys, zipfile
 zip_path, extract_dir = sys.argv[1], sys.argv[2]
-allowed = {"episode.mp4", "test-animation.mp4", "episode-report.json", "test-report.json"}
+allowed = {"episode.mp4", "test-animation.mp4", "episode-report.json", "test-report.json", "progress.json"}
 with zipfile.ZipFile(zip_path, "r") as zf:
     for info in zf.infolist():
         if info.is_dir(): continue
@@ -149,24 +152,34 @@ with zipfile.ZipFile(zip_path, "r") as zf:
       report = JSON.parse(fs.readFileSync(reportPath, 'utf-8')) as Record<string, unknown>;
     }
 
+    let progress: EpisodeProgressRecord | null = null;
+    const progressPath = path.join(extractDir, 'progress.json');
+    if (fs.existsSync(progressPath)) {
+      try {
+        progress = JSON.parse(fs.readFileSync(progressPath, 'utf-8')) as EpisodeProgressRecord;
+      } catch {
+        progress = null;
+      }
+    }
+
     const mp4Source = fs.existsSync(path.join(extractDir, 'episode.mp4'))
       ? path.join(extractDir, 'episode.mp4')
       : path.join(extractDir, 'test-animation.mp4');
     if (!fs.existsSync(mp4Source)) {
-      return { ok: false, localVideoPath: null, probe: null, report, error: 'Episode artifact archive did not include episode.mp4.' };
+      return { ok: false, localVideoPath: null, probe: null, report, progress, error: 'Episode artifact archive did not include episode.mp4.' };
     }
 
     fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
     const finalPath = path.resolve(ARTIFACTS_DIR, `${safeId}.mp4`);
     if (!finalPath.startsWith(ARTIFACTS_DIR + path.sep)) {
-      return { ok: false, localVideoPath: null, probe: null, report, error: 'Unsafe destination path.' };
+      return { ok: false, localVideoPath: null, probe: null, report, progress, error: 'Unsafe destination path.' };
     }
     fs.copyFileSync(mp4Source, finalPath);
     const probe = await probeMediaStreams(finalPath);
     if (!probe.valid) {
-      return { ok: false, localVideoPath: finalPath, probe, report, error: probe.error ?? 'FFprobe validation failed.' };
+      return { ok: false, localVideoPath: finalPath, probe, report, progress, error: probe.error ?? 'FFprobe validation failed.' };
     }
-    return { ok: true, localVideoPath: finalPath, probe, report, error: null };
+    return { ok: true, localVideoPath: finalPath, probe, report, progress, error: null };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -202,6 +215,7 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
 
   const accessToken = createManifestAccessToken(params.runId, Date.now() + 2 * 60 * 60 * 1000);
   const manifestUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/manifest?token=${encodeURIComponent(accessToken)}`;
+  const progressUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/progress?token=${encodeURIComponent(accessToken)}`;
 
   const dispatchUrl = `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/workflows/${EPISODE_WORKFLOW_FILE}/dispatches`;
   const dispatchRes = await fetchImpl(dispatchUrl, {
@@ -215,6 +229,7 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
       inputs: {
         job_id: params.runId,
         manifest_url: manifestUrl,
+        progress_url: progressUrl,
         require_tts: params.requireTts ? 'true' : 'false',
       },
     }),
@@ -373,6 +388,7 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
       framesRendered: totalFrames,
       error: extracted.error,
       report: extracted.report,
+      progress: extracted.progress,
     };
   }
 

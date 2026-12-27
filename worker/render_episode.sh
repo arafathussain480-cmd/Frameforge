@@ -13,6 +13,9 @@ set -euo pipefail
 MANIFEST_PATH="${1:-}"
 OUT_DIR="${2:-out}"
 AUDIO_CACHE_DIR="${AUDIO_CACHE_DIR:-$OUT_DIR/audio-cache}"
+SCENE_CACHE_DIR="${SCENE_CACHE_DIR:-$OUT_DIR/scene-cache}"
+PROGRESS_FILE="${PROGRESS_FILE:-$OUT_DIR/progress.json}"
+PROGRESS_UPDATE_URL="${PROGRESS_UPDATE_URL:-}"
 REQUIRE_TTS="${REQUIRE_TTS:-false}"
 
 if [[ -z "$MANIFEST_PATH" || ! -f "$MANIFEST_PATH" ]]; then
@@ -20,11 +23,20 @@ if [[ -z "$MANIFEST_PATH" || ! -f "$MANIFEST_PATH" ]]; then
   exit 2
 fi
 
-mkdir -p "$OUT_DIR/scenes" "$AUDIO_CACHE_DIR"
+mkdir -p "$OUT_DIR/scenes" "$AUDIO_CACHE_DIR" "$SCENE_CACHE_DIR"
 LOG_FILE="$OUT_DIR/worker.log"
 REPORT_FILE="$OUT_DIR/episode-report.json"
 FINAL_MP4="$OUT_DIR/episode.mp4"
 touch "$LOG_FILE"
+
+dump_log_on_failure() {
+  local rc=$?
+  if [[ "$rc" -ne 0 && -f "$LOG_FILE" ]]; then
+    echo "ERROR: render_episode.sh failed (exit code $rc). Last 80 lines of $LOG_FILE:" >&2
+    tail -n 80 "$LOG_FILE" >&2 || true
+  fi
+}
+trap dump_log_on_failure EXIT
 
 log() {
   local ts
@@ -77,24 +89,140 @@ FPS="$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'u
 
 SCENE_IDS="$(node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(l.map(x=>x.id).join(' '));" "$OUT_DIR/scene-list.json")"
 
+log "Initializing episode progress notebook: $PROGRESS_FILE"
+node --import tsx -e "
+import fs from 'node:fs';
+import { initOrLoadEpisodeProgress, reportProgressRemoteSafe } from './server/engines/cartoon2d/episodeProgress.ts';
+(async () => {
+  const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+  const progressPath = process.argv[2];
+  const sceneCacheDir = process.argv[3];
+  const progressUrl = process.argv[4] || '';
+  const record = initOrLoadEpisodeProgress({ manifest, progressPath, sceneCacheDir });
+  await reportProgressRemoteSafe(progressUrl, record);
+})();
+" "$MANIFEST_PATH" "$PROGRESS_FILE" "$SCENE_CACHE_DIR" "$PROGRESS_UPDATE_URL" >>"$LOG_FILE" 2>&1 || log "WARN: Progress initialization failed (continuing safely)."
+
 for SCENE_ID in $SCENE_IDS; do
   SCENE_DIR="$OUT_DIR/scenes/$SCENE_ID"
   FRAMES_DIR="$SCENE_DIR/frames"
   mkdir -p "$FRAMES_DIR"
+
+  # Check local scene cache and optional Cloudinary store before rendering.
+  CHECK_RESULT="$(node --import tsx -e "
+import fs from 'node:fs';
+import path from 'node:path';
+import { EpisodeProgressTracker, buildSceneCacheFilePath, buildSceneStoragePublicId, initOrLoadEpisodeProgress, isValidLocalVideoFile } from './server/engines/cartoon2d/episodeProgress.ts';
+import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeRunner.ts';
+(async () => {
+  const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+  const outDir = process.argv[2];
+  const sceneCacheDir = process.argv[3];
+  const progressPath = process.argv[4];
+  const progressUrl = process.argv[5] || '';
+  const sceneId = process.argv[6];
+
+  const record = initOrLoadEpisodeProgress({ manifest, progressPath, sceneCacheDir });
+  const tracker = new EpisodeProgressTracker(record, progressPath, progressUrl);
+  const entry = tracker.getScene(sceneId);
+  const sceneHash = entry?.sceneHash ?? 'unknown';
+  const sceneMp4 = path.join(outDir, 'scenes', sceneId, 'scene.mp4');
+  const cachedMp4 = buildSceneCacheFilePath(sceneCacheDir, manifest.id, sceneId, sceneHash);
+  const publicId = buildSceneStoragePublicId(manifest.id, sceneId, sceneHash);
+  const cloudKey = publicId + '.mp4';
+
+  const localCandidates = [cachedMp4, entry?.status === 'done' && entry.filePath ? entry.filePath : null].filter(Boolean);
+  for (const c of localCandidates) {
+    if (isValidLocalVideoFile(c)) {
+      fs.mkdirSync(path.dirname(sceneMp4), { recursive: true });
+      if (path.resolve(c) !== path.resolve(sceneMp4)) fs.copyFileSync(c, sceneMp4);
+      if (!isValidLocalVideoFile(cachedMp4) && path.resolve(c) !== path.resolve(cachedMp4)) {
+        fs.mkdirSync(path.dirname(cachedMp4), { recursive: true });
+        fs.copyFileSync(c, cachedMp4);
+      }
+      await tracker.markSceneReused(sceneId, { filePath: sceneMp4, cloudinaryUrl: entry?.cloudinaryUrl ?? null, cloudinaryPublicId: entry?.cloudinaryPublicId ?? null });
+      console.log('REUSED_LOCAL');
+      return;
+    }
+  }
+
+  const cloud = createCloudinarySceneClient();
+  if (cloud.isConfigured()) {
+    try {
+      const exists = await cloud.checkExists(cloudKey);
+      if (exists.exists) {
+        const dl = await cloud.downloadScene(cloudKey);
+        if (dl.ok && dl.data && dl.data.length > 0) {
+          fs.mkdirSync(path.dirname(cachedMp4), { recursive: true });
+          fs.writeFileSync(cachedMp4, dl.data);
+          fs.mkdirSync(path.dirname(sceneMp4), { recursive: true });
+          fs.copyFileSync(cachedMp4, sceneMp4);
+          await tracker.markSceneReused(sceneId, { filePath: sceneMp4, cloudinaryUrl: exists.url, cloudinaryPublicId: publicId });
+          console.log('REUSED_CLOUDINARY');
+          return;
+        }
+      }
+    } catch (err) {
+      console.error('WARN: Cloudinary scene check failed:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  await tracker.markSceneRendering(sceneId);
+  console.log('RENDER');
+})().catch((err) => {
+  console.error('WARN: Scene resume check failed (rendering anyway):', err instanceof Error ? err.message : String(err));
+  console.log('RENDER');
+});
+" "$MANIFEST_PATH" "$OUT_DIR" "$SCENE_CACHE_DIR" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" 2>>"$LOG_FILE" | tail -n 1)"
+
+  if [[ "$CHECK_RESULT" == "REUSED_LOCAL" ]]; then
+    rm -rf "$FRAMES_DIR"
+    log "Scene $SCENE_ID: reused (local cache)."
+    continue
+  elif [[ "$CHECK_RESULT" == "REUSED_CLOUDINARY" ]]; then
+    rm -rf "$FRAMES_DIR"
+    log "Scene $SCENE_ID: reused (cloudinary)."
+    continue
+  fi
+
   DUR="$(node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(l.find(x=>x.id===process.argv[2]).durationSeconds);" "$OUT_DIR/scene-list.json" "$SCENE_ID")"
   END_FRAME="$(node -e "console.log(Math.max(12, Math.round(Number(process.argv[1])*Number(process.argv[2]))-1));" "$DUR" "$FPS")"
 
-  log "Rendering $SCENE_ID ($END_FRAME end-frame @ ${FPS}fps, ${WIDTH}x${HEIGHT})..."
-  synfig -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
-    -o "$FRAMES_DIR/frame.png" "$SCENE_DIR/scene.sif" >>"$LOG_FILE" 2>&1
+  log "Scene $SCENE_ID: rendering ($END_FRAME end-frame @ ${FPS}fps, ${WIDTH}x${HEIGHT})..."
+  if ! synfig -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
+    -o "$FRAMES_DIR/frame.png" "$SCENE_DIR/scene.sif" >>"$LOG_FILE" 2>&1; then
+    node --import tsx -e "
+import fs from 'node:fs';
+import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
+(async () => {
+  const r = loadProgressRecord(process.argv[1]);
+  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Synfig render failed.');
+})();
+" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
+    exit 1
+  fi
 
   FIRST_F="$(find "$FRAMES_DIR" -maxdepth 1 -name 'frame*.png' | sort | head -n 1)"
   LAST_F="$(find "$FRAMES_DIR" -maxdepth 1 -name 'frame*.png' | sort | tail -n 1)"
   if [[ -z "$FIRST_F" || -z "$LAST_F" ]]; then
+    node --import tsx -e "
+import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
+(async () => {
+  const r = loadProgressRecord(process.argv[1]);
+  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Synfig produced no frames.');
+})();
+" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
     log "ERROR: Synfig produced no frames for $SCENE_ID"
     exit 1
   fi
   if [[ "$(sha256sum "$FIRST_F" | awk '{print $1}')" == "$(sha256sum "$LAST_F" | awk '{print $1}')" ]]; then
+    node --import tsx -e "
+import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
+(async () => {
+  const r = loadProgressRecord(process.argv[1]);
+  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Rendered frames appear static.');
+})();
+" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
     log "ERROR: Rendered frames for $SCENE_ID appear static."
     exit 1
   fi
@@ -107,12 +235,74 @@ for SCENE_ID in $SCENE_IDS; do
     PATTERN="$FRAMES_DIR/frame.%0${#NUM_STR}d.png"
   fi
 
-  ffmpeg -y -framerate "$FPS" -start_number "$START_NUM" -i "$PATTERN" \
+  if ! ffmpeg -y -framerate "$FPS" -start_number "$START_NUM" -i "$PATTERN" \
     -c:v libx264 -pix_fmt yuv420p -crf 22 -preset medium -movflags +faststart \
-    "$SCENE_DIR/scene.mp4" >>"$LOG_FILE" 2>&1
+    "$SCENE_DIR/scene.mp4" >>"$LOG_FILE" 2>&1; then
+    node --import tsx -e "
+import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
+(async () => {
+  const r = loadProgressRecord(process.argv[1]);
+  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'FFmpeg scene encode failed.');
+})();
+" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
+    exit 1
+  fi
 
   # Free intermediate PNG frames to keep runner disk usage bounded during 10-minute renders.
   rm -rf "$FRAMES_DIR"
+
+  # Cache finished scene locally and optionally upload once to Cloudinary (fail-safe).
+  node --import tsx -e "
+import fs from 'node:fs';
+import path from 'node:path';
+import { EpisodeProgressTracker, buildSceneCacheFilePath, buildSceneStoragePublicId, initOrLoadEpisodeProgress } from './server/engines/cartoon2d/episodeProgress.ts';
+import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeRunner.ts';
+(async () => {
+  const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+  const outDir = process.argv[2];
+  const sceneCacheDir = process.argv[3];
+  const progressPath = process.argv[4];
+  const progressUrl = process.argv[5] || '';
+  const sceneId = process.argv[6];
+
+  const record = initOrLoadEpisodeProgress({ manifest, progressPath, sceneCacheDir });
+  const tracker = new EpisodeProgressTracker(record, progressPath, progressUrl);
+  const entry = tracker.getScene(sceneId);
+  const sceneHash = entry?.sceneHash ?? 'unknown';
+  const sceneMp4 = path.join(outDir, 'scenes', sceneId, 'scene.mp4');
+  const cachedMp4 = buildSceneCacheFilePath(sceneCacheDir, manifest.id, sceneId, sceneHash);
+  fs.mkdirSync(path.dirname(cachedMp4), { recursive: true });
+  fs.copyFileSync(sceneMp4, cachedMp4);
+
+  let cloudUrl = entry?.cloudinaryUrl ?? null;
+  let cloudPublicId = entry?.cloudinaryPublicId ?? null;
+  const publicId = buildSceneStoragePublicId(manifest.id, sceneId, sceneHash);
+  const cloudKey = publicId + '.mp4';
+  const cloud = createCloudinarySceneClient();
+  if (cloud.isConfigured() && !cloudUrl) {
+    try {
+      const exists = await cloud.checkExists(cloudKey);
+      if (exists.exists && exists.url) {
+        cloudUrl = exists.url;
+        cloudPublicId = publicId;
+      } else {
+        const bytes = fs.readFileSync(sceneMp4);
+        const up = await cloud.uploadVideo({ key: cloudKey, data: bytes });
+        if (up.ok && up.secureUrl) {
+          cloudUrl = up.secureUrl;
+          cloudPublicId = up.publicId ?? publicId;
+        } else {
+          console.log('WARN: Scene Cloudinary upload skipped/failed for ' + sceneId + ': ' + up.message);
+        }
+      }
+    } catch (err) {
+      console.log('WARN: Scene Cloudinary upload error for ' + sceneId + ': ' + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+  await tracker.markSceneDone(sceneId, { filePath: sceneMp4, cloudinaryUrl: cloudUrl, cloudinaryPublicId: cloudPublicId });
+})().catch((err) => console.log('WARN: Scene post-save failed (continuing safely):', err instanceof Error ? err.message : String(err)));
+" "$MANIFEST_PATH" "$OUT_DIR" "$SCENE_CACHE_DIR" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
+
   log "Scene $SCENE_ID encoded."
 done
 
@@ -122,76 +312,147 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { mixSceneAudioTrack, prepareEpisodeAudioAssets } from './server/engines/cartoon2d/audioEngine.ts';
 import { assembleEpisodeMp4, validateFinalEpisodeQuality } from './server/engines/cartoon2d/episodeAssembler.ts';
+import { EpisodeProgressTracker, initOrLoadEpisodeProgress, sanitizeIdSegment } from './server/engines/cartoon2d/episodeProgress.ts';
+import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeRunner.ts';
+import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 
 (async () => {
   const manifestPath = process.argv[1];
   const outDir = process.argv[2];
   const cacheDir = process.argv[3];
   const requireTts = process.argv[4] === 'true';
+  const progressPath = process.argv[5];
+  const progressUrl = process.argv[6] || '';
+  const sceneCacheDir = process.argv[7];
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
   const sceneList = JSON.parse(fs.readFileSync(path.join(outDir, 'scene-list.json'), 'utf-8'));
+  const record = initOrLoadEpisodeProgress({ manifest, progressPath, sceneCacheDir });
+  const tracker = new EpisodeProgressTracker(record, progressPath, progressUrl);
 
-  const audioPlan = await prepareEpisodeAudioAssets(manifest, {
-    cacheDir,
-    requireTts,
-  });
-  fs.writeFileSync(path.join(outDir, 'audio-plan.json'), JSON.stringify(audioPlan, null, 2));
-
-  if (requireTts && audioPlan.ttsStatus !== 'ready' && audioPlan.ttsStatus !== 'no_dialogue') {
-    console.error('Required TTS audio unavailable:', audioPlan.blockerReason || audioPlan.ttsStatus);
-    process.exit(1);
-  }
-
+  // Assembly Step 1: Audio
+  await tracker.markAssemblyWorking('audio');
+  let audioPlan;
   let maxPeakAmplitude = 0;
   let totalClippedSamples = 0;
   const segments = [];
-
-  for (const s of sceneList) {
-    const sceneDir = path.join(outDir, 'scenes', s.id);
-    const wavPath = path.join(sceneDir, 'audio.wav');
-    const planScene = audioPlan.scenes.find((p) => p.sceneId === s.id);
-
-    const mixMetrics = await mixSceneAudioTrack({
-      workDir: path.join(sceneDir, 'audio_work'),
-      outputWavPath: wavPath,
-      sceneDurationSeconds: s.durationSeconds,
-      musicMood: planScene?.musicMood || s.mood || 'calm',
-      sfxCues: planScene?.sfxCues || [],
-      dialogueClips: (planScene?.dialogueClips || []).map((c) => ({
-        filePath: c.filePath,
-        startOffsetSeconds: c.startOffsetSeconds,
-      })),
+  try {
+    audioPlan = await prepareEpisodeAudioAssets(manifest, {
+      cacheDir,
+      requireTts,
     });
+    fs.writeFileSync(path.join(outDir, 'audio-plan.json'), JSON.stringify(audioPlan, null, 2));
 
-    if (mixMetrics.peakAmplitude > maxPeakAmplitude) maxPeakAmplitude = mixMetrics.peakAmplitude;
-    totalClippedSamples += mixMetrics.clippedSamples;
+    if (requireTts && audioPlan.ttsStatus !== 'ready' && audioPlan.ttsStatus !== 'no_dialogue') {
+      throw new Error('Required TTS audio unavailable: ' + (audioPlan.blockerReason || audioPlan.ttsStatus));
+    }
 
-    segments.push({
-      videoPath: path.join(sceneDir, 'scene.mp4'),
-      audioPath: wavPath,
-      durationSeconds: s.durationSeconds,
-      transitionOut: s.transitionOut || 'fade',
-      transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
-    });
+    for (const s of sceneList) {
+      const sceneDir = path.join(outDir, 'scenes', s.id);
+      const wavPath = path.join(sceneDir, 'audio.wav');
+      const planScene = audioPlan.scenes.find((p) => p.sceneId === s.id);
+
+      const mixMetrics = await mixSceneAudioTrack({
+        workDir: path.join(sceneDir, 'audio_work'),
+        outputWavPath: wavPath,
+        sceneDurationSeconds: s.durationSeconds,
+        musicMood: planScene?.musicMood || s.mood || 'calm',
+        sfxCues: planScene?.sfxCues || [],
+        dialogueClips: (planScene?.dialogueClips || []).map((c) => ({
+          filePath: c.filePath,
+          startOffsetSeconds: c.startOffsetSeconds,
+        })),
+      });
+
+      if (mixMetrics.peakAmplitude > maxPeakAmplitude) maxPeakAmplitude = mixMetrics.peakAmplitude;
+      totalClippedSamples += mixMetrics.clippedSamples;
+
+      segments.push({
+        videoPath: path.join(sceneDir, 'scene.mp4'),
+        audioPath: wavPath,
+        durationSeconds: s.durationSeconds,
+        transitionOut: s.transitionOut || 'fade',
+        transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
+      });
+    }
+    await tracker.markAssemblyDone('audio');
+  } catch (err) {
+    await tracker.markAssemblyFailed('audio', err instanceof Error ? err.message : String(err));
+    throw err;
   }
 
+  // Assembly Step 2: Join scenes
   const finalPath = path.join(outDir, 'episode.mp4');
-  await assembleEpisodeMp4({
-    segments,
-    outputMp4Path: finalPath,
-    width: sceneList[0]?.width || 1280,
-    height: sceneList[0]?.height || 720,
-    fps: sceneList[0]?.fps || 24,
-  });
+  await tracker.markAssemblyWorking('join');
+  try {
+    await assembleEpisodeMp4({
+      segments,
+      outputMp4Path: finalPath,
+      width: sceneList[0]?.width || 1280,
+      height: sceneList[0]?.height || 720,
+      fps: sceneList[0]?.fps || 24,
+    });
+    await tracker.markAssemblyDone('join', { filePath: finalPath });
+  } catch (err) {
+    await tracker.markAssemblyFailed('join', err instanceof Error ? err.message : String(err));
+    throw err;
+  }
 
-  const qa = await validateFinalEpisodeQuality(finalPath, { requireAudio: true });
+  // Assembly Step 3: Final Video QA + optional Cloudinary upload (never uploads temp files)
+  await tracker.markAssemblyWorking('final_video');
+  let qa;
+  try {
+    qa = await validateFinalEpisodeQuality(finalPath, { requireAudio: true });
+    if (!qa.valid) {
+      throw new Error('Episode QA failed: ' + qa.errors.join('; '));
+    }
+  } catch (err) {
+    await tracker.markAssemblyFailed('final_video', err instanceof Error ? err.message : String(err));
+    fs.writeFileSync(path.join(outDir, 'episode-report.json'), JSON.stringify({
+      schemaVersion: 3,
+      generatedAt: new Date().toISOString(),
+      action: 'render-2d-episode',
+      status: 'failed',
+      error: err instanceof Error ? err.message : String(err),
+    }, null, 2));
+    throw err;
+  }
+
+  let cloudinaryUrl = null;
+  let previewUrl = null;
+  const cloud = createCloudinarySceneClient();
+  if (cloud.isConfigured()) {
+    try {
+      const epSeg = sanitizeIdSegment(manifest.id, 'ep');
+      const finalKey = 'frameforge/productions/' + epSeg + '/episode-' + tracker.record.manifestHash + '.mp4';
+      const exists = await cloud.checkExists(finalKey);
+      if (exists.exists && exists.url) {
+        cloudinaryUrl = exists.url;
+        console.log('Final episode MP4 already on Cloudinary (upload skipped).');
+      } else {
+        const bytes = fs.readFileSync(finalPath);
+        const up = await cloud.uploadVideo({ key: finalKey, data: bytes });
+        if (up.ok && up.secureUrl) {
+          cloudinaryUrl = up.secureUrl;
+          console.log('Final episode MP4 uploaded to Cloudinary (' + bytes.length + ' bytes).');
+        } else {
+          console.log('WARN: Final Cloudinary upload skipped/failed (keeping local MP4): ' + up.message);
+        }
+      }
+      previewUrl = CloudinaryStorageAdapter.buildPreviewVideoUrl(cloudinaryUrl);
+    } catch (err) {
+      console.log('WARN: Final Cloudinary upload error (keeping local MP4): ' + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
   fs.writeFileSync(path.join(outDir, 'episode-report.json'), JSON.stringify({
     schemaVersion: 3,
     generatedAt: new Date().toISOString(),
     action: 'render-2d-episode',
-    status: qa.valid ? 'completed' : 'failed',
-    error: qa.errors.join('; ') || null,
+    status: 'completed',
+    error: null,
+    cloudinaryUrl,
+    previewUrl,
     qualityReport: qa,
     audioSummary: {
       ttsStatus: audioPlan.ttsStatus,
@@ -209,10 +470,8 @@ import { assembleEpisodeMp4, validateFinalEpisodeQuality } from './server/engine
     },
   }, null, 2));
 
-  if (!qa.valid) {
-    console.error('Episode QA failed:', qa.errors);
-    process.exit(1);
-  }
+  await tracker.markCompleted({ filePath: finalPath, cloudinaryUrl, previewUrl });
+
   console.log(
     'Episode QA passed:',
     qa.width + 'x' + qa.height,
@@ -227,6 +486,6 @@ import { assembleEpisodeMp4, validateFinalEpisodeQuality } from './server/engine
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
-" "$MANIFEST_PATH" "$OUT_DIR" "$AUDIO_CACHE_DIR" "$REQUIRE_TTS" >>"$LOG_FILE" 2>&1
+" "$MANIFEST_PATH" "$OUT_DIR" "$AUDIO_CACHE_DIR" "$REQUIRE_TTS" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_CACHE_DIR" >>"$LOG_FILE" 2>&1
 
 log "Episode render complete: $FINAL_MP4"

@@ -15,6 +15,10 @@ on:
         description: "Legacy flag (default false). Production voice generation uses Mithi-only workers (mithi-v2-flash / mithi-tiny); Gemini TTS is disabled."
         required: false
         default: "false"
+      progress_url:
+        description: "Optional HTTPS endpoint to receive live progress.json updates during rendering"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -50,6 +54,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb
 
       - name: Prepare episode manifest
+        id: manifest
         env:
           MANIFEST_URL: ${{ inputs.manifest_url }}
         run: |
@@ -153,6 +158,14 @@ jobs:
           }
           JSON
           fi
+          node --import tsx -e "
+            import fs from 'node:fs';
+            import { computeManifestHash, sanitizeIdSegment } from './server/engines/cartoon2d/episodeProgress.ts';
+            const m = JSON.parse(fs.readFileSync('out/manifest.json', 'utf8'));
+            const ep = sanitizeIdSegment(String(m.id || 'episode'), 'episode');
+            const mh = computeManifestHash(m);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'episode_id=' + ep + '\nmanifest_hash=' + mh + '\n');
+          "
 
       - name: Restore reusable TTS/SFX audio cache
         uses: actions/cache@v4
@@ -163,14 +176,40 @@ jobs:
             frameforge-audio-${{ hashFiles('manifests/**') }}-
             frameforge-audio-
 
+      - name: Restore episode scene cache & progress notebook
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            out/scene-cache
+            out/progress.json
+          key: frameforge-render-${{ steps.manifest.outputs.episode_id }}-${{ steps.manifest.outputs.manifest_hash }}-${{ github.run_id }}
+          restore-keys: |
+            frameforge-render-${{ steps.manifest.outputs.episode_id }}-${{ steps.manifest.outputs.manifest_hash }}-
+            frameforge-render-${{ steps.manifest.outputs.episode_id }}-
+
       - name: Render episode via Synfig CLI, Audio Engine & FFmpeg
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
           REQUIRE_TTS: ${{ inputs.require_tts }}
           AUDIO_CACHE_DIR: out/audio-cache
+          SCENE_CACHE_DIR: out/scene-cache
+          PROGRESS_FILE: out/progress.json
+          PROGRESS_UPDATE_URL: ${{ inputs.progress_url }}
         run: |
           chmod +x worker/render_episode.sh
           xvfb-run -a bash worker/render_episode.sh out/manifest.json out
+
+      - name: Save episode scene cache & progress notebook
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            out/scene-cache
+            out/progress.json
+          key: frameforge-render-${{ steps.manifest.outputs.episode_id }}-${{ steps.manifest.outputs.manifest_hash }}-${{ github.run_id }}
 
       - name: Upload episode MP4 and QA report
         if: always()
@@ -182,5 +221,6 @@ jobs:
             out/episode.mp4
             out/episode-report.json
             out/audio-plan.json
+            out/progress.json
             out/worker.log
           if-no-files-found: warn

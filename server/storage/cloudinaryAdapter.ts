@@ -343,6 +343,55 @@ export class CloudinaryStorageAdapter implements MediaStorageAdapter {
   }
 
   /**
+   * Builds a smaller transformed Cloudinary video preview URL (w_640, auto quality/format)
+   * for UI playback without re-uploading a separate file. Returns null if not a Cloudinary video URL.
+   */
+  public static buildPreviewVideoUrl(rawUrl: string | null | undefined): string | null {
+    const clean = stripUrlQueryAndCredentials(rawUrl);
+    if (!clean) return null;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') return null;
+      const marker = '/video/upload/';
+      const idx = parsed.pathname.indexOf(marker);
+      if (idx === -1) return null;
+      const after = parsed.pathname.slice(idx + marker.length);
+      if (!after || after.startsWith('f_auto,q_auto:eco,')) return clean;
+      parsed.pathname = `${parsed.pathname.slice(0, idx + marker.length)}f_auto,q_auto:eco,w_640,c_limit/${after}`;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Lightweight HEAD check to see if a deterministic Cloudinary asset already exists
+   * without downloading its body (saves bandwidth on retries).
+   */
+  public async checkExists(
+    key: string,
+    resourceType: 'video' | 'image' | 'raw' = 'video',
+  ): Promise<{ exists: boolean; url: string | null }> {
+    const cfg = this.getConfiguration();
+    if (!cfg.configured) return { exists: false, url: null };
+    const env = this.readEnv();
+    const safeKey = sanitizeStorageKey(key);
+    const url = `https://res.cloudinary.com/${encodeURIComponent(env.cloudName)}/${resourceType}/upload/${safeKey}`;
+    try {
+      const res = await this.fetchImpl(url, {
+        method: 'HEAD',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) {
+        return { exists: true, url: stripUrlQueryAndCredentials(url) };
+      }
+      return { exists: false, url: null };
+    } catch {
+      return { exists: false, url: null };
+    }
+  }
+
+  /**
    * Validated image upload helper restricted to explicit FrameForge image namespaces.
    * Uses overwrite=false and content-type/size checks to protect existing assets.
    */
