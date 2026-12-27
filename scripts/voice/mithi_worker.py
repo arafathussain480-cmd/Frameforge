@@ -494,6 +494,11 @@ def _load_mithi_model(model_dir: str, device: str, model_id: str = "mithi-tiny")
 
     model_path = str(Path(model_dir).expanduser().resolve())
     run_py_path = Path(model_path) / "run.py"
+    # Both upstream run.py embed package "mithi_tts"; loading both in-process
+    # makes tiny reuse flash code (plain load_file vs tiny load_q). Isolate tiny.
+    if norm_model == "mithi-tiny":
+        threads = max(1, min(4, os.cpu_count() or 2))
+        return _CliRunFallback(model_path, env_report["deviceUsed"], threads, model_id=norm_model), env_report
 
     import torch  # type: ignore
 
