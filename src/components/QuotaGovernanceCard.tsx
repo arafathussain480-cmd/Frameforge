@@ -155,19 +155,54 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
                   <tr key={item.config.category}>
                     <td className="py-2 pr-3">
                       <div className="font-medium text-[#E2E8F0]">{item.config.label}</div>
-                      <div className="text-[11px] text-[#64748B]">{item.config.provider}</div>
+                      <div className="text-[11px] text-[#64748B]">
+                        {item.config.provider}
+                        {item.hasFreeTier === false ? ' · No free tier (disabled)' : ''}
+                      </div>
                     </td>
                     <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums">
-                      {formatUnitValue(item.dailyUsed, item.config.unit)}
-                      {item.config.dailyLimit > 0
-                        ? ` / ${formatUnitValue(item.config.dailyLimit, item.config.unit)}`
-                        : ' / unset'}
+                      <div>
+                        {formatUnitValue(item.dailyUsed, item.config.unit)}
+                        {item.config.dailyLimit > 0
+                          ? ` / ${formatUnitValue(item.config.dailyLimit, item.config.unit)}`
+                          : ' / unset'}
+                      </div>
+                      {(item.dailyTokensUsed ?? 0) > 0 && (
+                        <div className="text-[10px] text-[#64748B]">
+                          {item.dailyTokensUsed?.toLocaleString()} tok
+                        </div>
+                      )}
                     </td>
-                    <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums">
-                      {formatUnitValue(item.monthlyUsed, item.config.unit)}
-                      {item.config.monthlyLimit > 0
-                        ? ` / ${formatUnitValue(item.config.monthlyLimit, item.config.unit)}`
-                        : ' / unset'}
+                    <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums min-w-[140px]">
+                      <div>
+                        {formatUnitValue(item.monthlyUsed, item.config.unit)}
+                        {item.config.monthlyLimit > 0
+                          ? ` / ${formatUnitValue(item.config.monthlyLimit, item.config.unit)}`
+                          : ' / unset'}
+                      </div>
+                      {item.percentOfMonthly !== null && (
+                        <div className="mt-1 h-1.5 w-full rounded-full bg-[#1E293B] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              item.percentOfMonthly >= 100
+                                ? 'bg-[#EF4444]'
+                                : item.percentOfMonthly >= 90
+                                  ? 'bg-[#F97316]'
+                                  : item.percentOfMonthly >= 70
+                                    ? 'bg-[#FACC15]'
+                                    : 'bg-[#22C55E]'
+                            }`}
+                            style={{ width: `${Math.min(100, item.percentOfMonthly)}%` }}
+                          />
+                        </div>
+                      )}
+                      <div className="mt-0.5 text-[10px] text-[#64748B]">
+                        {item.percentOfMonthly !== null ? `${item.percentOfMonthly}%` : '—'}
+                        {(item.monthlyTokensUsed ?? 0) > 0
+                          ? ` · ${item.monthlyTokensUsed?.toLocaleString()} tok`
+                          : ''}
+                        {item.resetsAtMonthly ? ` · resets ${item.resetsAtMonthly.slice(0, 10)}` : ''}
+                      </div>
                     </td>
                     <td className="py-2 pr-3 text-[11px] text-[#94A3B8]">
                       {item.providerReportedMonthly > 0

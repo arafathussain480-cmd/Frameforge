@@ -508,7 +508,7 @@ export function ProductionStudioPage({
                   onChange={(e) => setCinematicEngine(e.target.value as 'still_image_cinematic' | 'paid_ai_video')}
                   className="w-full min-h-[40px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
                 >
-                  <option value="still_image_cinematic">FLUX + Ken Burns Motion ($0 AI video)</option>
+                  <option value="still_image_cinematic">Motion Style — Free (FLUX Keyframes + Zoom/Pan, Not Real Video)</option>
                   <option value="paid_ai_video">Paid AI Video Provider (Blocked)</option>
                 </select>
               </div>

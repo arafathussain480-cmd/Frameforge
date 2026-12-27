@@ -34,6 +34,7 @@ import {
 } from '../lib/videoPreview';
 import type { ProductionRun } from '../types';
 import { EpisodeProgressTracker } from './EpisodeProgressTracker';
+import { MonetizationPolicyCard } from './MonetizationPolicyCard';
 import { ProductionTimeline } from './ProductionTimeline';
 import { StatusText, jobStatusMeta } from './StatusText';
 
@@ -420,6 +421,17 @@ export function ProductionDetailsView({
           progress={run.assets.episodeProgress}
           runStatus={run.status}
           nowMs={nowMs}
+        />
+      )}
+
+      {/* Advisory Monetization Policy Check & Copy-Ready Upload Metadata */}
+      {run.assets.policyReport && (
+        <MonetizationPolicyCard
+          runId={run.id}
+          report={run.assets.policyReport}
+          hasSubtitles={Boolean(run.assets.subtitles?.srtContent || run.assets.subtitleSidecarPath)}
+          subtitleTimingSource={run.assets.subtitles?.timingSource}
+          postProcessWarnings={run.assets.postProcessWarnings}
         />
       )}
 

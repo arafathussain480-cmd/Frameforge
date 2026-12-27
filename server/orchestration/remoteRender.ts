@@ -8,6 +8,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { probeMediaStreams, type FullMediaProbe } from '../worker/artifactProcessor.ts';
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
+import type { EpisodeManifest } from '../engines/cartoon2d/types.ts';
+import { defaultQuotaGovernance } from '../engines/images/quotaLedger.ts';
+import { defaultMediaSettingsStore } from '../settings/mediaSettings.ts';
+import { defaultVoiceStore } from '../engines/voice/voiceStore.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,6 +41,92 @@ export function verifyManifestAccessToken(runId: string, token: string): boolean
   const payload = `${runId}.${expiresAtMs}`;
   const expectedSig = crypto.createHmac('sha256', getManifestSigningKey()).update(payload).digest('hex');
   return constantTimeEqual(providedSig, expectedSig);
+}
+
+/**
+ * Attaches signed HTTPS download URLs for pre-rendered Mithi voice WAVs and current
+ * channel subtitle/logo settings onto a cloned EpisodeManifest for GitHub Actions.
+ * Never mutates the stored manifest or leaks filesystem paths over HTTP.
+ */
+export async function buildManifestWithSignedAssets(params: {
+  runId: string;
+  manifest: EpisodeManifest;
+  voiceJobId?: string | null;
+  appUrl: string | null;
+  signedToken?: string | null;
+}): Promise<EpisodeManifest> {
+  const cloned = structuredClone(params.manifest);
+  const baseUrl = (params.appUrl ?? '').trim().replace(/\/+$/, '');
+  const token =
+    params.signedToken?.trim() ||
+    createManifestAccessToken(params.runId, Date.now() + 2 * 60 * 60 * 1000);
+
+  // Attach completed Mithi voice segment durations & signed HTTPS URLs.
+  if (params.voiceJobId) {
+    try {
+      const voiceJob = await defaultVoiceStore.getJobById(params.voiceJobId);
+      if (voiceJob) {
+        const byLineId = new Map<string, { segmentId: string; durationSeconds: number; exists: boolean }>();
+        for (const seg of voiceJob.segments) {
+          if (seg.status !== 'completed') continue;
+          const exists = Boolean(seg.wavPath && fs.existsSync(seg.wavPath));
+          if (!byLineId.has(seg.lineId)) {
+            byLineId.set(seg.lineId, {
+              segmentId: seg.segmentId,
+              durationSeconds: seg.durationSeconds ?? 0,
+              exists,
+            });
+          } else {
+            const cur = byLineId.get(seg.lineId)!;
+            cur.durationSeconds += seg.durationSeconds ?? 0;
+          }
+        }
+        for (const scene of cloned.scenes) {
+          for (const line of scene.dialogue ?? []) {
+            const match = byLineId.get(line.id);
+            if (!match) continue;
+            if (match.durationSeconds > 0) {
+              line.actualDurationSeconds = Number(match.durationSeconds.toFixed(3));
+            }
+            line.voiceSegmentId = match.segmentId;
+            if (baseUrl.startsWith('https://') && match.exists) {
+              line.audioUrl = `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/voice/${encodeURIComponent(match.segmentId)}?token=${encodeURIComponent(token)}`;
+            }
+            // Do not expose server-local disk paths to remote runners.
+            delete line.audioFilePath;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: keep manifest intact even if voice store lookup fails.
+    }
+  }
+
+  // Attach channel subtitle & logo settings so GitHub Actions matches app Settings.
+  const media = defaultMediaSettingsStore.load();
+  const logoFilePath = defaultMediaSettingsStore.getLogoFilePath();
+  const hasLogoFile = Boolean(logoFilePath && fs.existsSync(logoFilePath));
+  cloned.mediaSettings = {
+    subtitles: {
+      enabled: media.subtitles.enabled,
+      style: media.subtitles.style,
+      textSize: media.subtitles.textSize,
+    },
+    logo: {
+      enabled: media.logo.enabled,
+      position: media.logo.position,
+      size: media.logo.size,
+      opacity: media.logo.opacity,
+      filename: media.logo.logo?.filename ?? null,
+      mimeType: media.logo.logo?.mimeType ?? null,
+      logoUrl:
+        hasLogoFile && baseUrl.startsWith('https://')
+          ? `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/logo?token=${encodeURIComponent(token)}`
+          : null,
+    },
+  };
+
+  return cloned;
 }
 
 export interface RemoteEpisodeRenderConfig {
@@ -124,7 +214,7 @@ async function extractEpisodeZip(zipBuffer: Buffer, runId: string): Promise<{
     const pyScript = `
 import os, stat, sys, zipfile
 zip_path, extract_dir = sys.argv[1], sys.argv[2]
-allowed = {"episode.mp4", "test-animation.mp4", "episode-report.json", "test-report.json", "progress.json"}
+allowed = {"episode.mp4", "episode.srt", "test-animation.mp4", "episode-report.json", "test-report.json", "progress.json"}
 with zipfile.ZipFile(zip_path, "r") as zf:
     for info in zf.infolist():
         if info.is_dir(): continue
@@ -175,6 +265,17 @@ with zipfile.ZipFile(zip_path, "r") as zf:
       return { ok: false, localVideoPath: null, probe: null, report, progress, error: 'Unsafe destination path.' };
     }
     fs.copyFileSync(mp4Source, finalPath);
+    const srtSource = path.join(extractDir, 'episode.srt');
+    if (fs.existsSync(srtSource)) {
+      const srtTarget = path.resolve(ARTIFACTS_DIR, `${safeId}.srt`);
+      if (srtTarget.startsWith(ARTIFACTS_DIR + path.sep)) {
+        try {
+          fs.copyFileSync(srtSource, srtTarget);
+        } catch {
+          // Non-fatal sidecar copy failure.
+        }
+      }
+    }
     const probe = await probeMediaStreams(finalPath);
     if (!probe.valid) {
       return { ok: false, localVideoPath: finalPath, probe, report, progress, error: probe.error ?? 'FFprobe validation failed.' };
@@ -217,6 +318,21 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
   const manifestUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/manifest?token=${encodeURIComponent(accessToken)}`;
   const progressUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/progress?token=${encodeURIComponent(accessToken)}`;
 
+  // Record estimated GitHub Actions minutes for quota visibility (never blocks unverified default setup).
+  try {
+    await defaultQuotaGovernance.checkAndRecordUsage({
+      category: 'github_actions_minutes',
+      provider: 'github-actions',
+      units: 12,
+      usageSource: 'estimated_unreported',
+      idempotencyKey: `gh-dispatch:${params.runId}:${Math.floor(Date.now() / 60_000)}`,
+      productionRunId: params.runId,
+      enforceLimit: false,
+    });
+  } catch {
+    // Non-fatal quota telemetry failure.
+  }
+
   const dispatchUrl = `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/workflows/${EPISODE_WORKFLOW_FILE}/dispatches`;
   const dispatchRes = await fetchImpl(dispatchUrl, {
     method: 'POST',
@@ -231,6 +347,7 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
         manifest_url: manifestUrl,
         progress_url: progressUrl,
         require_tts: params.requireTts ? 'true' : 'false',
+        allow_gemini_tts_fallback: 'false',
       },
     }),
     signal: AbortSignal.timeout(15_000),

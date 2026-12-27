@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
+import { resolveGeminiFallbackModel, runFreeTierChain } from '../fallback/freeTierChain.ts';
 import { getCinematicProvider } from './providers.ts';
 import {
   DEFAULT_CINEMATIC_LANGUAGE,
@@ -138,35 +139,71 @@ export async function planCinematicProject(input: {
   );
   const languageInstruction = buildScriptLanguageInstruction(language, 'realistic_cinematic');
 
-  let interaction;
-  try {
-    interaction = await getAiClient().interactions.create({
-      model: 'gemini-helium',
-      system_instruction: [
-        'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
-        'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
-        languageInstruction,
-        `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
-      ].join(' '),
-      input: [
-        `Concept: ${input.prompt.trim().slice(0, 1200)}`,
-        `Selected voice & dialogue language: ${language === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD / বাংলা)'}`,
-        `Aspect ratio: ${input.aspectRatio ?? '16:9'}`,
-        `Target duration: ${targetSec}s across ~${shotCount} shots.`,
-      ].join('\n'),
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: CINEMATIC_PLAN_SCHEMA,
+  const primaryModel = 'gemini-helium';
+  const secondaryModel = resolveGeminiFallbackModel();
+  const sysInstr = [
+    'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
+    'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
+    languageInstruction,
+    `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
+  ].join(' ');
+  const userInput = [
+    `Concept: ${input.prompt.trim().slice(0, 1200)}`,
+    `Selected voice & dialogue language: ${language === 'en-US' ? 'English (en-US)' : 'Bangla (bn-BD / বাংলা)'}`,
+    `Aspect ratio: ${input.aspectRatio ?? '16:9'}`,
+    `Target duration: ${targetSec}s across ~${shotCount} shots.`,
+  ].join('\n');
+
+  const chainRes = await runFreeTierChain({
+    job: 'story_script',
+    candidates: [
+      {
+        id: 'gemini-primary',
+        label: `Primary Gemini (${primaryModel})`,
+        provider: 'google-gemini-api',
+        model: primaryModel,
+        requiresPaidCredits: false,
+        quotaCategory: 'gemini_planning',
+        available: true,
+        execute: () =>
+          getAiClient().interactions.create({
+            model: primaryModel,
+            system_instruction: sysInstr,
+            input: userInput,
+            response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
+            store: false,
+          }),
       },
-      store: false,
-    });
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(redactKey(rawMsg, apiKey));
+      ...(secondaryModel
+        ? [
+            {
+              id: 'gemini-secondary',
+              label: `Secondary Gemini (${secondaryModel})`,
+              provider: 'google-gemini-api',
+              model: secondaryModel,
+              requiresPaidCredits: false,
+              quotaCategory: 'gemini_planning' as const,
+              available: true,
+              execute: () =>
+                getAiClient().interactions.create({
+                  model: secondaryModel,
+                  system_instruction: sysInstr,
+                  input: userInput,
+                  response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
+                  store: false,
+                }),
+            },
+          ]
+        : []),
+    ],
+    enforceQuota: true,
+  });
+
+  if (!chainRes.ok || !chainRes.value) {
+    throw new Error(redactKey(chainRes.error ?? 'Cinematic planner failed across all free models.', apiKey));
   }
 
-  const text = interaction.output_text?.trim();
+  const text = chainRes.value.output_text?.trim();
   if (!text) throw new Error('Cinematic planner returned an empty response.');
 
   const parsed = JSON.parse(text) as Record<string, unknown>;

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { ARTIFACTS_DIR } from './server/store.ts';
+import { defaultMediaSettingsStore } from './server/settings/mediaSettings.ts';
 import { getRepository } from './server/db/index.ts';
 import { closeDb, sanitizeDbError } from './server/db/client.ts';
 import { isDuplicateKeyError, type StateRepository } from './server/db/repository.ts';
@@ -155,6 +156,7 @@ import {
 } from './server/orchestration/pipelineEngine.ts';
 import { productionEventBus } from './server/orchestration/productionStore.ts';
 import {
+  buildManifestWithSignedAssets,
   getRemoteEpisodeRenderConfig,
   verifyManifestAccessToken,
 } from './server/orchestration/remoteRender.ts';
@@ -162,6 +164,13 @@ import {
   VoiceAutomationManager,
   defaultVoiceManager,
 } from './server/engines/voice/voiceManager.ts';
+import { defaultVoiceStore } from './server/engines/voice/voiceStore.ts';
+import { describeActiveFreeTierChains } from './server/engines/fallback/freeTierChain.ts';
+import {
+  getDefaultVoiceQualityDir,
+  loadLatestVoiceQualityReport,
+  runVoiceQualityTest,
+} from './scripts/voice/voice-quality-test.ts';
 import type { ProductionRun } from './server/orchestration/types.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -570,9 +579,14 @@ export function createApp(options: CreateAppOptions = {}) {
   });
   const defaultJsonParser = express.json({ limit: '512kb' });
   const referenceUploadJsonParser = express.json({ limit: '8mb' });
+  const logoUploadJsonParser = express.json({ limit: '4mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === 'POST' && /^\/api\/characters\/[^/]+\/references\/?$/.test(req.path)) {
       referenceUploadJsonParser(req, res, next);
+      return;
+    }
+    if (req.method === 'POST' && /^\/api\/settings\/media\/logo\/?$/.test(req.path)) {
+      logoUploadJsonParser(req, res, next);
       return;
     }
     defaultJsonParser(req, res, next);
@@ -2203,6 +2217,103 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   }));
 
+  app.get('/api/settings/media', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const settings = defaultMediaSettingsStore.load();
+    const logoExists = Boolean(defaultMediaSettingsStore.getLogoFilePath());
+    res.json({
+      ...settings,
+      logoExists,
+      logoUrl: logoExists ? `/api/settings/media/logo?v=${encodeURIComponent(settings.logo.logo?.sha256.slice(0, 12) ?? '1')}` : null,
+    });
+  }));
+
+  app.patch('/api/settings/media', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updated = defaultMediaSettingsStore.update({
+      subtitles: typeof body.subtitles === 'object' && body.subtitles ? body.subtitles as Record<string, unknown> : undefined,
+      logo: typeof body.logo === 'object' && body.logo ? body.logo as Record<string, unknown> : undefined,
+      policy: typeof body.policy === 'object' && body.policy ? body.policy as Record<string, unknown> : undefined,
+    });
+    const logoExists = Boolean(defaultMediaSettingsStore.getLogoFilePath());
+    res.json({
+      ...updated,
+      logoExists,
+      logoUrl: logoExists ? `/api/settings/media/logo?v=${encodeURIComponent(updated.logo.logo?.sha256.slice(0, 12) ?? '1')}` : null,
+    });
+  }));
+
+  app.get('/api/settings/media/logo', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const settings = defaultMediaSettingsStore.load();
+    const logoPath = defaultMediaSettingsStore.getLogoFilePath();
+    if (!logoPath || !settings.logo.logo) {
+      res.status(404).json({ error: 'No channel logo has been uploaded yet.' });
+      return;
+    }
+    res.setHeader('Content-Type', settings.logo.logo.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.sendFile(logoPath);
+  }));
+
+  app.post('/api/settings/media/logo', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawDataUrl = typeof body.dataUrl === 'string' ? body.dataUrl.trim() : '';
+    const rawBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+    let declaredMime = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+    const originalName = typeof body.originalName === 'string' ? body.originalName : 'channel-logo.png';
+
+    let b64 = rawBase64;
+    if (rawDataUrl) {
+      const m = /^data:([^;,]+);base64,(.+)$/s.exec(rawDataUrl);
+      if (!m) {
+        res.status(400).json({ error: 'Invalid image payload. Expected a base64 PNG, JPEG, or WebP image.' });
+        return;
+      }
+      declaredMime = m[1];
+      b64 = m[2];
+    }
+
+    if (!b64) {
+      res.status(400).json({ error: 'Missing image data. Please select a PNG, JPEG, or WebP logo file.' });
+      return;
+    }
+
+    const buf = Buffer.from(b64, 'base64');
+    const saved = defaultMediaSettingsStore.saveLogoBuffer({
+      data: buf,
+      declaredMimeType: declaredMime,
+      originalName,
+    });
+    if (!saved.ok) {
+      res.status(400).json({ error: saved.error });
+      return;
+    }
+
+    await safeAudit(req, 'settings.media_logo.upload', {
+      targetType: 'channel_logo',
+      targetId: saved.settings.logo.logo?.sha256.slice(0, 12) ?? 'logo',
+      metadata: {
+        mimeType: saved.settings.logo.logo?.mimeType,
+        sizeBytes: saved.settings.logo.logo?.sizeBytes,
+      },
+    });
+
+    res.json({
+      ...saved.settings,
+      logoExists: true,
+      logoUrl: `/api/settings/media/logo?v=${encodeURIComponent(saved.settings.logo.logo?.sha256.slice(0, 12) ?? '1')}`,
+    });
+  }));
+
+  app.delete('/api/settings/media/logo', requireAuth, requireRole('admin'), asyncHandler(async (_req: Request, res: Response) => {
+    const updated = defaultMediaSettingsStore.removeLogo();
+    res.json({
+      ...updated,
+      logoExists: false,
+      logoUrl: null,
+    });
+  }));
+
   app.patch('/api/settings', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
     const wantPaid = req.body?.paidApiCallsEnabled === true;
     const confirmation = safeString(req.body?.adminApprovalConfirmation, 64);
@@ -2632,6 +2743,40 @@ export function createApp(options: CreateAppOptions = {}) {
       metadata: { status: resumed?.status ?? 'unknown' },
     });
     res.json({ job: resumed });
+  }));
+
+  app.get('/api/voice/quality-test/latest', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ report: loadLatestVoiceQualityReport() });
+  }));
+
+  app.post('/api/voice/quality-test', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const report = await runVoiceQualityTest();
+    await safeAudit(req, 'voice.quality_test.run', {
+      targetType: 'voice_quality_test',
+      metadata: {
+        workerReachable: report.workerReachable,
+        succeededCount: report.succeededCount,
+        totalExpected: report.totalExpected,
+      },
+    });
+    res.json({ report });
+  }));
+
+  app.get('/api/voice/quality-test/audio/:filename', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const filename = safeString(req.params.filename, 120);
+    if (!filename || !/^[0-9a-zA-Z_-]+\.wav$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid audio sample filename.' });
+      return;
+    }
+    const baseDir = path.resolve(getDefaultVoiceQualityDir());
+    const target = path.resolve(baseDir, filename);
+    if (!target.startsWith(baseDir + path.sep) || !fs.existsSync(target)) {
+      res.status(404).json({ error: 'Voice quality sample not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.sendFile(target);
   }));
 
   app.get('/api/orchestration/queue', requireAuth, (_req: Request, res: Response) => {
@@ -3504,7 +3649,103 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(404).json({ error: '2D episode manifest has not been generated yet.' });
       return;
     }
-    res.json(run.assets.manifest2d);
+    const configuredAppUrl = getRemoteEpisodeRenderConfig().appUrl;
+    const reqHost = req.get('host') ?? '';
+    const derivedHttpsOrigin =
+      configuredAppUrl ?? (req.protocol === 'https' && reqHost ? `https://${reqHost}` : null);
+    const enrichedManifest = await buildManifestWithSignedAssets({
+      runId: run.id,
+      manifest: run.assets.manifest2d,
+      voiceJobId: run.assets.voiceJobId ?? null,
+      appUrl: derivedHttpsOrigin,
+      signedToken: signedToken || null,
+    });
+    res.json(enrichedManifest);
+  }));
+
+  app.get('/api/pipeline/runs/:id/voice/:segmentId', asyncHandler(async (req: Request, res: Response) => {
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    const signedToken = safeString(req.query.token, 256);
+    let authorized = false;
+    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
+      authorized = true;
+    } else {
+      const session = await resolveSessionFromRequest(req, repo);
+      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      res.status(403).json({ error: 'Forbidden: valid token or owner session required.' });
+      return;
+    }
+    if (!run.assets.voiceJobId) {
+      res.status(404).json({ error: 'No voice job linked to this production run.' });
+      return;
+    }
+    const segmentId = safeString(req.params.segmentId, 160);
+    if (!segmentId || !/^[A-Za-z0-9._:-]+$/.test(segmentId)) {
+      res.status(400).json({ error: 'Invalid voice segment identifier.' });
+      return;
+    }
+    const voiceJob = await defaultVoiceStore.getJobById(run.assets.voiceJobId);
+    const segment = voiceJob?.segments.find(
+      (s) => s.segmentId === segmentId && s.status === 'completed' && s.wavPath,
+    );
+    if (!segment || !segment.wavPath) {
+      res.status(404).json({ error: 'Completed voice segment not found.' });
+      return;
+    }
+    const resolvedWav = path.resolve(segment.wavPath);
+    const allowedRoot = path.resolve(ARTIFACTS_DIR) + path.sep;
+    if (!resolvedWav.startsWith(allowedRoot) || !fs.existsSync(resolvedWav)) {
+      res.status(404).json({ error: 'Voice audio file is not available.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(resolvedWav);
+  }));
+
+  app.get('/api/pipeline/runs/:id/logo', asyncHandler(async (req: Request, res: Response) => {
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    const signedToken = safeString(req.query.token, 256);
+    let authorized = false;
+    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
+      authorized = true;
+    } else {
+      const session = await resolveSessionFromRequest(req, repo);
+      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      res.status(403).json({ error: 'Forbidden: valid token or owner session required.' });
+      return;
+    }
+    const logoPath = defaultMediaSettingsStore.getLogoFilePath();
+    if (!logoPath) {
+      res.status(404).json({ error: 'Channel logo not configured.' });
+      return;
+    }
+    const resolvedLogo = path.resolve(logoPath);
+    const allowedBrandingRoot = path.resolve(defaultMediaSettingsStore.brandingDir) + path.sep;
+    if (!resolvedLogo.startsWith(allowedBrandingRoot) || !fs.existsSync(resolvedLogo)) {
+      res.status(404).json({ error: 'Channel logo file not available.' });
+      return;
+    }
+    const settings = defaultMediaSettingsStore.load();
+    res.setHeader('Content-Type', settings.logo.logo?.mimeType ?? 'image/png');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(resolvedLogo);
   }));
 
   app.get('/api/pipeline/runs/:id/progress', requireAuth, asyncHandler(async (req: Request, res: Response) => {
@@ -3618,6 +3859,35 @@ export function createApp(options: CreateAppOptions = {}) {
       'stage_update',
     );
     res.json({ ok: true, progress: updated?.assets.episodeProgress ?? sanitizedProgress });
+  }));
+
+  app.get('/api/pipeline/runs/:id/subtitles.srt', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const user = req.authSession!.user;
+    const run = await activePipelineEngine.getRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: 'Production run not found.' });
+      return;
+    }
+    if (user.role !== 'admin' && run.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this production run.' });
+      return;
+    }
+    const safeId = run.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const candidatePath = path.resolve(ARTIFACTS_DIR, `${safeId}.srt`);
+    let srtText: string | null = null;
+    if (candidatePath.startsWith(ARTIFACTS_DIR + path.sep) && fs.existsSync(candidatePath)) {
+      srtText = fs.readFileSync(candidatePath, 'utf-8');
+    } else if (run.assets.subtitles?.srtContent) {
+      srtText = run.assets.subtitles.srtContent;
+    }
+    if (!srtText) {
+      res.status(404).json({ error: 'No sidecar SRT subtitles are available for this run yet.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeId}.srt"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(srtText);
   }));
 
   app.get('/api/pipeline/runs/:id/video', requireAuth, asyncHandler(async (req: Request, res: Response) => {
@@ -3951,6 +4221,10 @@ export function createApp(options: CreateAppOptions = {}) {
     });
 
     res.json({ ...summary, cloudinaryTracked });
+  }));
+
+  app.get('/api/quota/fallback-chains', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ chains: describeActiveFreeTierChains() });
   }));
 
   app.patch(

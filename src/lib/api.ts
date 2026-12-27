@@ -627,6 +627,78 @@ export const api = {
       `/api/voice/jobs/${encodeURIComponent(voiceJobId)}/resume`,
       { method: 'POST' },
     ),
+  getLatestVoiceQualityTest: () =>
+    requestJson<{
+      report: {
+        generatedAt: string;
+        workerReachable: boolean;
+        workerNote: string;
+        emotionControlHonestyNote: string;
+        totalExpected: number;
+        succeededCount: number;
+        failedCount: number;
+        samples: Array<{
+          id: string;
+          language: 'bn-BD' | 'en-US';
+          emotion: 'normal' | 'angry' | 'sad';
+          voice: string;
+          modelId: string;
+          text: string;
+          filename: string;
+          ok: boolean;
+          durationSeconds: number | null;
+          elapsedMs: number | null;
+          error: string | null;
+        }>;
+      } | null;
+    }>('/api/voice/quality-test/latest'),
+  runVoiceQualityTest: () =>
+    requestJson<{
+      report: {
+        generatedAt: string;
+        workerReachable: boolean;
+        workerNote: string;
+        emotionControlHonestyNote: string;
+        totalExpected: number;
+        succeededCount: number;
+        failedCount: number;
+        samples: Array<{
+          id: string;
+          language: 'bn-BD' | 'en-US';
+          emotion: 'normal' | 'angry' | 'sad';
+          voice: string;
+          modelId: string;
+          text: string;
+          filename: string;
+          ok: boolean;
+          durationSeconds: number | null;
+          elapsedMs: number | null;
+          error: string | null;
+        }>;
+      };
+    }>('/api/voice/quality-test', { method: 'POST' }),
+  getMediaSettings: () =>
+    requestJson<import('../types').ChannelMediaSettings>('/api/settings/media'),
+  updateMediaSettings: (patch: {
+    subtitles?: Partial<import('../types').ChannelMediaSettings['subtitles']>;
+    logo?: Partial<Omit<import('../types').ChannelMediaSettings['logo'], 'logo'>>;
+    policy?: Partial<import('../types').ChannelMediaSettings['policy']>;
+  }) =>
+    requestJson<import('../types').ChannelMediaSettings>('/api/settings/media', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  uploadChannelLogo: (input: { dataUrl: string; originalName: string }) =>
+    requestJson<import('../types').ChannelMediaSettings>('/api/settings/media/logo', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteChannelLogo: () =>
+    requestJson<import('../types').ChannelMediaSettings>('/api/settings/media/logo', {
+      method: 'DELETE',
+    }),
+  getSubtitleDownloadUrl: (runId: string) =>
+    `/api/pipeline/runs/${encodeURIComponent(runId)}/subtitles.srt`,
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

@@ -7,6 +7,14 @@ import { generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
 import { synthesizeDialogueLine } from '../engines/cartoon2d/audioEngine.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, VoiceId } from '../engines/cartoon2d/types.ts';
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
+import {
+  buildSubtitleBundle,
+  resolveSubtitleLanguageForMode,
+  writeSubtitleSidecars,
+} from '../engines/media/subtitleEngine.ts';
+import { applyFinalSubtitlesAndLogo } from '../engines/media/finalPostProcessor.ts';
+import { defaultMediaSettingsStore } from '../settings/mediaSettings.ts';
+import { evaluateMonetizationPolicy } from '../engines/policy/monetizationPolicyChecker.ts';
 import { planCinematicProject } from '../engines/cinematic/orchestrator.ts';
 import { getCinematicProvider } from '../engines/cinematic/providers.ts';
 import type { CinematicProjectManifest, CinematicProviderId } from '../engines/cinematic/types.ts';
@@ -30,6 +38,7 @@ import {
 } from '../engines/voiceLanguage.ts';
 import { runCinematicQualityChecks } from '../engines/cinematic/qualityControl.ts';
 import { FluxWorkersAiProvider, defaultFluxProvider } from '../engines/images/fluxProvider.ts';
+import { defaultQuotaGovernance } from '../engines/images/quotaLedger.ts';
 import {
   FLUX_MODEL_ID,
   FLUX_PROVIDER_ID,
@@ -2294,7 +2303,8 @@ export class PipelineEngine {
 
         const hasInjectedSynth =
           Boolean(this.deps.synthesizeTts) && this.deps.synthesizeTts !== synthesizeDialogueLine;
-        const runCacheDir = path.join(ARTIFACTS_DIR, 'voice_cache', run.id);
+        // Shared content-addressed cache lets identical line+voice+language+style reuse across runs & episodes.
+        const runCacheDir = path.join(ARTIFACTS_DIR, 'voice_cache', 'shared');
         const voiceMgr =
           this.deps.voiceManager !== defaultVoiceManager && this.deps.voiceManager
             ? this.deps.voiceManager
@@ -2411,6 +2421,42 @@ export class PipelineEngine {
             { blocked: true },
           );
         }
+
+        // Attach finished Mithi WAV durations and segment IDs onto manifest2d so downstream rendering reuses them directly.
+        await this.deps.store.mutate(
+          runId,
+          (latest) => {
+            if (!latest.assets.manifest2d) return;
+            const byLine = new Map<string, { segmentId: string; wavPath: string | null; durationSeconds: number }>();
+            for (const seg of voiceJob.segments) {
+              if (seg.status !== 'completed') continue;
+              const existing = byLine.get(seg.lineId);
+              if (!existing) {
+                byLine.set(seg.lineId, {
+                  segmentId: seg.segmentId,
+                  wavPath: seg.wavPath ?? null,
+                  durationSeconds: seg.durationSeconds ?? 0,
+                });
+              } else {
+                existing.durationSeconds += seg.durationSeconds ?? 0;
+              }
+            }
+            for (const scene of latest.assets.manifest2d.scenes) {
+              for (const line of scene.dialogue ?? []) {
+                const match = byLine.get(line.id);
+                if (!match) continue;
+                line.voiceSegmentId = match.segmentId;
+                if (match.durationSeconds > 0) {
+                  line.actualDurationSeconds = Number(match.durationSeconds.toFixed(3));
+                }
+                if (match.wavPath && fs.existsSync(match.wavPath)) {
+                  line.audioFilePath = match.wavPath;
+                }
+              }
+            }
+          },
+          'stage_update',
+        );
         return;
       }
 
@@ -2585,6 +2631,85 @@ export class PipelineEngine {
           if (!assembled.ok) {
             throw new StageExecutionError(assembled.error ?? 'FFmpeg cinematic episode assembly failed.');
           }
+
+          // Fail-safe final-assembly English subtitles + channel logo watermark (never applied per shot).
+          try {
+            const mediaSettings = defaultMediaSettingsStore.load();
+            const subLang = resolveSubtitleLanguageForMode('realistic_cinematic', run.ttsLanguage ?? manifest.language ?? 'en-US');
+            const voiceByLine = new Map((run.assets.voiceAssets ?? []).map((v) => [v.lineId, v]));
+            const rawCues: Array<{
+              startSeconds: number;
+              endSeconds: number;
+              text: string;
+              speakerName?: string;
+              timingSource: 'tts_timestamps' | 'audio_wav_duration' | 'estimated_script';
+            }> = [];
+            let cursorSec = 0;
+            for (const shot of manifest.shots) {
+              const seg = segments.find((s) => path.basename(s.clipPath).startsWith(shot.id));
+              const shotDur = seg?.durationSeconds ?? shot.durationSeconds;
+              const text = shot.dialogueText?.trim();
+              if (text) {
+                const va = voiceByLine.get(shot.id);
+                const actualDur = va && va.durationSeconds > 0.2 ? va.durationSeconds : null;
+                rawCues.push({
+                  startSeconds: cursorSec,
+                  endSeconds: cursorSec + Math.max(0.4, actualDur ?? shotDur),
+                  text,
+                  speakerName: shot.speakerId && shot.speakerId !== 'narrator' ? shot.speakerId : undefined,
+                  timingSource: actualDur ? 'audio_wav_duration' : 'estimated_script',
+                });
+              }
+              cursorSec += Math.max(0.5, shotDur);
+            }
+
+            const srtPath = path.join(ARTIFACTS_DIR, `${run.id}.srt`);
+            const assPath = path.join(workDir, `${run.id}.ass`);
+            let hasAss = false;
+            if (rawCues.length > 0) {
+              const bundle = buildSubtitleBundle({
+                rawCues,
+                language: subLang,
+                width,
+                height,
+                settings: mediaSettings.subtitles,
+              });
+              writeSubtitleSidecars({ srtPath, assPath, bundle });
+              run.assets.subtitles = {
+                language: bundle.language,
+                format: 'srt',
+                cueCount: bundle.cueCount,
+                srtContent: bundle.srtContent,
+                timingSource: bundle.timingSource,
+              };
+              run.assets.subtitleSidecarPath = srtPath;
+              hasAss = true;
+            }
+
+            const logoPath = defaultMediaSettingsStore.getLogoFilePath();
+            const pp = await applyFinalSubtitlesAndLogo({
+              inputMp4Path: outMp4,
+              outputMp4Path: outMp4,
+              width,
+              height,
+              assPath: hasAss ? assPath : null,
+              subtitleSettings: mediaSettings.subtitles,
+              logoPath,
+              logoSettings: mediaSettings.logo,
+            });
+            if (pp.warnings.length > 0) {
+              run.assets.postProcessWarnings = [
+                ...(run.assets.postProcessWarnings ?? []),
+                ...pp.warnings,
+              ];
+            }
+          } catch (ppErr) {
+            run.assets.postProcessWarnings = [
+              ...(run.assets.postProcessWarnings ?? []),
+              `Subtitle/logo pass skipped safely: ${ppErr instanceof Error ? ppErr.message : String(ppErr)}`,
+            ];
+          }
+
           const probe = await this.deps.probeMedia(outMp4);
           run.assets.localVideoPath = outMp4;
           run.assets.videoProbe = probe;
@@ -2686,6 +2811,36 @@ export class PipelineEngine {
               value: `${c.passed ? 'PASS' : 'FAIL'} · ${c.detail.slice(0, 80)}`,
             })),
           };
+          // Non-blocking advisory monetization policy report (never blocks video creation).
+          try {
+            const mediaSettings = defaultMediaSettingsStore.load();
+            const allRuns = await this.deps.store.list();
+            const currentScript = (run.storyboard?.scriptLines ?? []).map((l) => l.text).join(' ');
+            const previousEpisodes = allRuns
+              .filter((r) => r.id !== run.id && r.storyboard?.scriptLines?.length)
+              .map((r) => ({
+                id: r.id,
+                title: r.title,
+                scriptText: (r.storyboard?.scriptLines ?? []).map((l) => l.text).join(' '),
+              }));
+            run.assets.policyReport = evaluateMonetizationPolicy({
+              runId: run.id,
+              title: run.publishConfig.title || run.title,
+              synopsis: run.publishConfig.description || run.storyboard?.synopsis || run.prompt,
+              mode: run.mode,
+              language: run.ttsLanguage ?? 'en-US',
+              scriptText: currentScript || run.prompt,
+              previousEpisodes,
+              assets: [{ label: 'Cinematic shot stills', source: 'pipeline' }],
+              musicSources: [{ label: 'Ambient mix', source: 'procedural' }],
+              consentedRealPeople: mediaSettings.policy.realPeopleConsented,
+              madeForKids: mediaSettings.policy.madeForKids,
+              tags: run.publishConfig.youtubeTags?.length ? run.publishConfig.youtubeTags : run.publishConfig.hashtags,
+            });
+          } catch {
+            // Policy check must never block video creation.
+          }
+
           await this.deps.store.save(run, 'stage_update');
           return;
         }
@@ -2694,6 +2849,43 @@ export class PipelineEngine {
         if (!probe.valid) {
           throw new StageExecutionError(`FFprobe quality check failed: ${probe.error ?? 'invalid MP4'}`);
         }
+
+        // Preserve sidecar SRT path if extracted from GitHub Actions artifact.
+        const sidecarCandidate = path.join(ARTIFACTS_DIR, `${run.id}.srt`);
+        if (fs.existsSync(sidecarCandidate)) {
+          run.assets.subtitleSidecarPath = sidecarCandidate;
+        }
+
+        // Non-blocking advisory monetization policy report (never blocks video creation).
+        try {
+          const mediaSettings = defaultMediaSettingsStore.load();
+          const allRuns = await this.deps.store.list();
+          const currentScript = (run.storyboard?.scriptLines ?? []).map((l) => l.text).join(' ');
+          const previousEpisodes = allRuns
+            .filter((r) => r.id !== run.id && r.storyboard?.scriptLines?.length)
+            .map((r) => ({
+              id: r.id,
+              title: r.title,
+              scriptText: (r.storyboard?.scriptLines ?? []).map((l) => l.text).join(' '),
+            }));
+          run.assets.policyReport = evaluateMonetizationPolicy({
+            runId: run.id,
+            title: run.publishConfig.title || run.title,
+            synopsis: run.publishConfig.description || run.storyboard?.synopsis || run.prompt,
+            mode: run.mode,
+            language: run.ttsLanguage ?? (run.mode === '2d_cartoon' ? 'bn-BD' : 'en-US'),
+            scriptText: currentScript || run.prompt,
+            previousEpisodes,
+            assets: [{ label: run.mode === '2d_cartoon' ? 'Synfig 2D scenes' : 'Pipeline scenes', source: 'pipeline' }],
+            musicSources: [{ label: 'Procedural music bed', source: 'procedural' }],
+            consentedRealPeople: mediaSettings.policy.realPeopleConsented,
+            madeForKids: mediaSettings.policy.madeForKids,
+            tags: run.publishConfig.youtubeTags?.length ? run.publishConfig.youtubeTags : run.publishConfig.hashtags,
+          });
+        } catch {
+          // Policy check must never block video creation.
+        }
+
         stage.progressPercent = 100;
         stage.progressDetail = `${probe.videoCodec ?? 'video'} ${probe.width}x${probe.height} @ ${probe.fps ?? run.fps}fps (${probe.durationSeconds?.toFixed(2) ?? '?'}s)`;
         stage.activityMessage = 'Passed FFprobe video, audio, codec, and duration verification';
@@ -2745,6 +2937,20 @@ export class PipelineEngine {
           sizeBytes: up.sizeBytes,
           thumbnailUrl: run.publishConfig.thumbnailUrl,
         };
+        try {
+          await defaultQuotaGovernance.checkAndRecordUsage({
+            category: 'cloudinary_storage_bytes',
+            provider: 'cloudinary',
+            units: Math.max(0, up.sizeBytes || 0),
+            usageSource: 'provider_reported',
+            idempotencyKey: `cloudinary-video:${run.id}:${up.publicId ?? up.checksumSha256 ?? ''}`,
+            productionRunId: run.id,
+            actorUserId: run.ownerUserId,
+            enforceLimit: false,
+          });
+        } catch {
+          // Non-fatal quota telemetry failure.
+        }
         stage.progressPercent = 100;
         stage.progressDetail = `${up.sizeBytes.toLocaleString()} bytes uploaded & verified`;
         stage.activityMessage = 'Uploaded verified MP4 to Cloudinary';

@@ -878,7 +878,11 @@ export interface PipelineAssetsState {
     format: 'srt';
     cueCount: number;
     srtContent: string;
+    timingSource?: 'tts_timestamps' | 'audio_wav_duration' | 'estimated_script';
   } | null;
+  subtitleSidecarPath?: string | null;
+  postProcessWarnings?: string[];
+  policyReport?: MonetizationPolicyReport | null;
   localVideoPath?: string | null;
   localVideoAvailable?: boolean;
   localArtifactId?: string | null;
@@ -992,11 +996,17 @@ export interface QuotaCategorySummary {
   dailyRemaining: number | null;
   monthlyUsed: number;
   monthlyRemaining: number | null;
+  dailyTokensUsed?: number;
+  monthlyTokensUsed?: number;
   providerReportedMonthly: number;
   estimatedUnreportedMonthly: number;
   blockedCountMonthly: number;
   failedCountMonthly: number;
+  percentOfDaily?: number | null;
   percentOfMonthly: number | null;
+  resetsAtDaily?: string;
+  resetsAtMonthly?: string;
+  hasFreeTier?: boolean;
   status: 'ok' | 'warning' | 'critical' | 'blocked' | 'unverified' | 'paused';
 }
 
@@ -1005,6 +1015,8 @@ export interface QuotaGovernanceSummary {
   monthUtc: string;
   globalPaused: boolean;
   paidFallbackEnabled: false;
+  warnPercent?: number;
+  criticalPercent?: number;
   categories: QuotaCategorySummary[];
   warnings: string[];
   recentEvents: Array<{
@@ -1213,6 +1225,70 @@ export interface VoiceSystemStatusSnapshot {
   };
   recentJobs: VoiceJobRecord[];
 }
+
+export type SubtitleStyle = 'word_highlight' | 'full_line';
+export type SubtitleTextSize = 'small' | 'medium' | 'large';
+export type LogoPosition = 'top_right' | 'top_left' | 'bottom_right' | 'bottom_left';
+export type LogoSize = 'small' | 'medium' | 'large';
+
+export interface ChannelMediaSettings {
+  schemaVersion: 1;
+  subtitles: {
+    enabled: boolean;
+    style: SubtitleStyle;
+    textSize: SubtitleTextSize;
+  };
+  logo: {
+    enabled: boolean;
+    position: LogoPosition;
+    size: LogoSize;
+    opacity: number;
+    logo: {
+      filename: string;
+      originalName: string;
+      mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+      sizeBytes: number;
+      sha256: string;
+      uploadedAt: string;
+    } | null;
+  };
+  policy: {
+    madeForKids: boolean;
+    realPeopleConsented: string[];
+  };
+  updatedAt: string;
+  logoExists?: boolean;
+  logoUrl?: string | null;
+}
+
+export type PolicyCheckStatus = 'pass' | 'warning' | 'problem';
+
+export interface MonetizationPolicyReport {
+  schemaVersion: 1;
+  checkedAt: string;
+  overallStatus: PolicyCheckStatus;
+  aiDisclosureNeeded: boolean;
+  madeForKids: boolean;
+  maxSimilarityScore: number;
+  similarRunId: string | null;
+  checks: Array<{
+    id: string;
+    label: string;
+    status: PolicyCheckStatus;
+    reason: string;
+  }>;
+  metadata: {
+    title: string;
+    description: string;
+    tags: string[];
+    aiDisclosureNeeded: boolean;
+    madeForKids: boolean;
+    youtubeNotes: string;
+    facebookNotes: string;
+  };
+  disclaimer: string;
+}
+
 
 
 

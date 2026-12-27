@@ -11,6 +11,13 @@ import {
   type ImageUsageStatus,
   type ImageUsageSummary,
 } from './types.ts';
+import {
+  FREE_TIER_CRITICAL_PERCENT,
+  FREE_TIER_LIMITS,
+  FREE_TIER_WARN_PERCENT,
+  getNextDailyResetUtcIso,
+  getNextMonthlyResetUtcIso,
+} from '../../config/freeTierLimits.ts';
 
 function isPostgresEnabled(): boolean {
   return (
@@ -694,6 +701,7 @@ export interface GovernanceUsageRecord {
   productionRunId: string | null;
   actorUserId: string | null;
   units: number;
+  tokens?: number;
   unit: QuotaCategoryConfig['unit'];
   usageSource: 'provider_reported' | 'estimated_unreported';
   status: 'reserved' | 'succeeded' | 'failed' | 'quota_blocked' | 'deduplicated';
@@ -707,11 +715,17 @@ export interface QuotaCategorySummary {
   dailyRemaining: number | null;
   monthlyUsed: number;
   monthlyRemaining: number | null;
+  dailyTokensUsed: number;
+  monthlyTokensUsed: number;
   providerReportedMonthly: number;
   estimatedUnreportedMonthly: number;
   blockedCountMonthly: number;
   failedCountMonthly: number;
+  percentOfDaily: number | null;
   percentOfMonthly: number | null;
+  resetsAtDaily: string;
+  resetsAtMonthly: string;
+  hasFreeTier: boolean;
   status: 'ok' | 'warning' | 'critical' | 'blocked' | 'unverified' | 'paused';
 }
 
@@ -720,6 +734,8 @@ export interface QuotaGovernanceSummary {
   monthUtc: string;
   globalPaused: boolean;
   paidFallbackEnabled: false;
+  warnPercent: number;
+  criticalPercent: number;
   categories: QuotaCategorySummary[];
   warnings: string[];
   recentEvents: GovernanceUsageRecord[];
@@ -731,34 +747,35 @@ export function getDefaultGovernanceConfigs(): Record<QuotaCategory, QuotaCatego
     category: QuotaCategory,
     label: string,
     provider: string,
-    unit: QuotaCategoryConfig['unit'],
-    note: string,
-  ): QuotaCategoryConfig => ({
-    category,
-    label,
-    provider,
-    unit,
-    dailyLimit: 0,
-    monthlyLimit: 0,
-    warningThresholdPercent: 80,
-    paused: false,
-    verified: false,
-    note,
-    updatedAt: now,
-    updatedBy: null,
-  });
+  ): QuotaCategoryConfig => {
+    const def = FREE_TIER_LIMITS[category];
+    return {
+      category,
+      label,
+      provider,
+      unit: def.unit,
+      dailyLimit: def.dailyLimit,
+      monthlyLimit: def.monthlyLimit,
+      warningThresholdPercent: FREE_TIER_WARN_PERCENT,
+      paused: false,
+      verified: false,
+      note: def.sourceNote,
+      updatedAt: now,
+      updatedBy: null,
+    };
+  };
 
   return {
-    flux_scene: base('flux_scene', 'FLUX Scene Images', 'Cloudflare Workers AI', 'requests', 'Shares the verified FLUX image budget in Settings.'),
-    flux_character_ref: base('flux_character_ref', 'FLUX Character References', 'Cloudflare Workers AI', 'requests', 'Shares the verified FLUX image budget in Settings.'),
-    flux_thumbnail: base('flux_thumbnail', 'FLUX Thumbnails', 'Cloudflare Workers AI', 'requests', 'Shares the verified FLUX image budget in Settings.'),
-    gemini_planning: base('gemini_planning', 'Gemini Story / Planning', 'Google Gemini API', 'requests', 'Verify free-tier RPD/RPM in your AI Studio / Cloud Console before raising limits.'),
-    gemini_tts: base('gemini_tts', 'Gemini Bangla TTS', 'Google Gemini API (v1beta)', 'requests', 'Track every uncached TTS synthesis request; cached WAV hits consume 0 requests.'),
-    github_actions_minutes: base('github_actions_minutes', 'GitHub Actions Render Minutes', 'GitHub Actions', 'minutes', 'Private repos: verify plan allowance (e.g., 2,000 free Linux min/mo on personal Free). Public repos follow fair-use TOS.'),
-    github_actions_artifacts: base('github_actions_artifacts', 'GitHub Actions Artifact Storage', 'GitHub Actions', 'bytes', 'Artifacts expire per workflow retention-days (currently 7 days). Track zip bytes against your plan cap.'),
-    cloudinary_storage_bytes: base('cloudinary_storage_bytes', 'Cloudinary Storage', 'Cloudinary', 'bytes', 'Cloudinary Free shares ~25 monthly credits across storage, bandwidth, and transformations.'),
-    cloudinary_bandwidth_bytes: base('cloudinary_bandwidth_bytes', 'Cloudinary Bandwidth', 'Cloudinary', 'bytes', 'Provider API may not expose live egress; clearly labeled as estimated unless synced.'),
-    cloudinary_transformations: base('cloudinary_transformations', 'Cloudinary Transformations', 'Cloudinary', 'transformations', 'Encode video once in FFmpeg to keep Cloudinary transformation usage near zero.'),
+    flux_scene: base('flux_scene', 'FLUX Scene Images', 'Cloudflare Workers AI'),
+    flux_character_ref: base('flux_character_ref', 'FLUX Character References', 'Cloudflare Workers AI'),
+    flux_thumbnail: base('flux_thumbnail', 'FLUX Thumbnails', 'Cloudflare Workers AI'),
+    gemini_planning: base('gemini_planning', 'Gemini Story / Planning', 'Google Gemini API'),
+    gemini_tts: base('gemini_tts', 'Gemini Bangla TTS', 'Google Gemini API (v1beta)'),
+    github_actions_minutes: base('github_actions_minutes', 'GitHub Actions Render Minutes', 'GitHub Actions'),
+    github_actions_artifacts: base('github_actions_artifacts', 'GitHub Actions Artifact Storage', 'GitHub Actions'),
+    cloudinary_storage_bytes: base('cloudinary_storage_bytes', 'Cloudinary Storage', 'Cloudinary'),
+    cloudinary_bandwidth_bytes: base('cloudinary_bandwidth_bytes', 'Cloudinary Bandwidth', 'Cloudinary'),
+    cloudinary_transformations: base('cloudinary_transformations', 'Cloudinary Transformations', 'Cloudinary'),
   };
 }
 
@@ -778,6 +795,7 @@ export class UnifiedQuotaGovernance {
   private readonly filePath: string;
   private readonly usePostgresOverride?: boolean;
   private mutexChain: Promise<unknown> = Promise.resolve();
+  private pgHydratedMonth: string | null = null;
 
   constructor(options: { imageLedger?: ImageQuotaLedger; filePath?: string; usePostgres?: boolean } = {}) {
     this.imageLedger = options.imageLedger ?? defaultImageQuotaLedger;
@@ -793,6 +811,37 @@ export class UnifiedQuotaGovernance {
 
   private isPg(): boolean {
     return this.usePostgresOverride ?? isPostgresEnabled();
+  }
+
+  private async hydrateFromPostgresIfNeeded(state: GovernanceState, monthUtc: string): Promise<GovernanceState> {
+    if (!this.isPg() || this.pgHydratedMonth === monthUtc) return state;
+    try {
+      const pool = getPool();
+      const monthStart = `${monthUtc}-01T00:00:00.000Z`;
+      const res = await pool.query<{ metadata_json: unknown }>(
+        `SELECT metadata_json FROM usage_ledger
+         WHERE operation LIKE 'governance:%' AND created_at >= $1::timestamptz
+         ORDER BY created_at ASC LIMIT 5000`,
+        [monthStart],
+      );
+      const seen = new Set(state.events.map((e) => e.id));
+      let added = false;
+      for (const row of res.rows) {
+        const meta = row.metadata_json as Partial<GovernanceUsageRecord> | null;
+        if (!meta || typeof meta.id !== 'string' || seen.has(meta.id)) continue;
+        if (typeof meta.category !== 'string' || typeof meta.createdAt !== 'string') continue;
+        seen.add(meta.id);
+        state.events.push(meta as GovernanceUsageRecord);
+        added = true;
+      }
+      this.pgHydratedMonth = monthUtc;
+      if (added) {
+        this.saveState(state);
+      }
+    } catch {
+      // Fail safe: fall back to local governance JSON if Postgres read is unavailable.
+    }
+    return state;
   }
 
   private loadState(): GovernanceState {
@@ -904,6 +953,7 @@ export class UnifiedQuotaGovernance {
     category: QuotaCategory;
     provider: string;
     units: number;
+    tokens?: number;
     usageSource: 'provider_reported' | 'estimated_unreported';
     idempotencyKey?: string | null;
     productionRunId?: string | null;
@@ -913,15 +963,20 @@ export class UnifiedQuotaGovernance {
     allowed: boolean;
     reason: 'ok' | 'global_paused' | 'category_paused' | 'unverified_limit' | 'daily_limit_reached' | 'monthly_limit_reached' | 'duplicate';
     message: string;
+    resetsAt?: string | null;
     event: GovernanceUsageRecord;
   }> {
     return this.withMutex(async () => {
-      const now = new Date().toISOString();
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
       const day = utcDayKey(now);
       const month = utcMonthKey(now);
       const units = Math.max(0, Number(input.units) || 0);
-      const state = this.loadState();
+      const tokens = Math.max(0, Math.round(Number(input.tokens) || 0));
+      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), month);
       const cfg = state.categories[input.category];
+      const resetsAtDaily = getNextDailyResetUtcIso(nowDate);
+      const resetsAtMonthly = getNextMonthlyResetUtcIso(nowDate);
 
       const makeEvent = (status: GovernanceUsageRecord['status'], errorMessage: string | null): GovernanceUsageRecord => ({
         id: `gov_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
@@ -931,6 +986,7 @@ export class UnifiedQuotaGovernance {
         productionRunId: input.productionRunId ?? null,
         actorUserId: input.actorUserId ?? null,
         units,
+        tokens,
         unit: cfg.unit,
         usageSource: input.usageSource,
         status,
@@ -987,20 +1043,32 @@ export class UnifiedQuotaGovernance {
         if (cfg.dailyLimit > 0 && dailyUsed + units > cfg.dailyLimit) {
           const ev = makeEvent(
             'quota_blocked',
-            `${cfg.label} daily cap reached (${dailyUsed}/${cfg.dailyLimit} ${cfg.unit}). Paid fallbacks remain disabled.`,
+            `${cfg.label} daily free limit reached (${dailyUsed}/${cfg.dailyLimit} ${cfg.unit}). Resets at ${resetsAtDaily}. Paid fallbacks remain disabled.`,
           );
           state.events.push(ev);
           this.saveState(state);
-          return { allowed: false, reason: 'daily_limit_reached', message: ev.errorMessage!, event: ev };
+          return {
+            allowed: false,
+            reason: 'daily_limit_reached',
+            message: ev.errorMessage!,
+            resetsAt: resetsAtDaily,
+            event: ev,
+          };
         }
         if (cfg.monthlyLimit > 0 && monthlyUsed + units > cfg.monthlyLimit) {
           const ev = makeEvent(
             'quota_blocked',
-            `${cfg.label} monthly cap reached (${monthlyUsed}/${cfg.monthlyLimit} ${cfg.unit}). Paid fallbacks remain disabled.`,
+            `${cfg.label} monthly free limit reached (${monthlyUsed}/${cfg.monthlyLimit} ${cfg.unit}). Resets at ${resetsAtMonthly}. Paid fallbacks remain disabled.`,
           );
           state.events.push(ev);
           this.saveState(state);
-          return { allowed: false, reason: 'monthly_limit_reached', message: ev.errorMessage!, event: ev };
+          return {
+            allowed: false,
+            reason: 'monthly_limit_reached',
+            message: ev.errorMessage!,
+            resetsAt: resetsAtMonthly,
+            event: ev,
+          };
         }
       }
 
@@ -1037,10 +1105,13 @@ export class UnifiedQuotaGovernance {
   }
 
   public async getSummary(recentLimit = 40): Promise<QuotaGovernanceSummary> {
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
     const dayUtc = utcDayKey(now);
     const monthUtc = utcMonthKey(now);
-    const state = this.loadState();
+    const resetsAtDaily = getNextDailyResetUtcIso(nowDate);
+    const resetsAtMonthly = getNextMonthlyResetUtcIso(nowDate);
+    const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), monthUtc);
     const imgSummary = await this.imageLedger.getSummary(50);
 
     const warnings: string[] = [];
@@ -1056,6 +1127,8 @@ export class UnifiedQuotaGovernance {
       let config = baseCfg;
       let dailyUsed = 0;
       let monthlyUsed = 0;
+      let dailyTokensUsed = 0;
+      let monthlyTokensUsed = 0;
       let providerReportedMonthly = 0;
       let estimatedUnreportedMonthly = 0;
       let blockedCountMonthly = 0;
@@ -1070,7 +1143,6 @@ export class UnifiedQuotaGovernance {
               : 'thumbnail';
         dailyUsed = imgSummary.byPurposeDaily[purpose] ?? 0;
         monthlyUsed = imgSummary.byPurposeMonthly[purpose] ?? 0;
-        // Reflect unified verified FLUX image cap from ImageQuotaLedger.
         config = {
           ...baseCfg,
           dailyLimit: imgSummary.settings.dailyRequestLimit,
@@ -1095,7 +1167,11 @@ export class UnifiedQuotaGovernance {
           else if (e.status === 'failed') failedCountMonthly += 1;
           if (e.status === 'succeeded' || e.status === 'reserved' || e.status === 'failed') {
             monthlyUsed += e.units;
-            if (utcDayKey(e.createdAt) === dayUtc) dailyUsed += e.units;
+            monthlyTokensUsed += e.tokens ?? 0;
+            if (utcDayKey(e.createdAt) === dayUtc) {
+              dailyUsed += e.units;
+              dailyTokensUsed += e.tokens ?? 0;
+            }
             if (e.usageSource === 'provider_reported') providerReportedMonthly += e.units;
             else estimatedUnreportedMonthly += e.units;
           }
@@ -1106,20 +1182,32 @@ export class UnifiedQuotaGovernance {
         config.verified && config.dailyLimit > 0 ? Math.max(0, config.dailyLimit - dailyUsed) : null;
       const monthlyRemaining =
         config.verified && config.monthlyLimit > 0 ? Math.max(0, config.monthlyLimit - monthlyUsed) : null;
+      const percentOfDaily =
+        config.verified && config.dailyLimit > 0
+          ? Number(((dailyUsed / config.dailyLimit) * 100).toFixed(1))
+          : null;
       const percentOfMonthly =
         config.verified && config.monthlyLimit > 0
           ? Number(((monthlyUsed / config.monthlyLimit) * 100).toFixed(1))
           : null;
+      const peakPct = Math.max(percentOfDaily ?? 0, percentOfMonthly ?? 0);
 
       let status: QuotaCategorySummary['status'] = 'ok';
       if (state.globalPaused || config.paused) status = 'paused';
       else if (!config.verified) status = 'unverified';
-      else if ((config.dailyLimit > 0 && dailyUsed >= config.dailyLimit) || (config.monthlyLimit > 0 && monthlyUsed >= config.monthlyLimit)) status = 'blocked';
-      else if (percentOfMonthly !== null && percentOfMonthly >= 95) status = 'critical';
-      else if (percentOfMonthly !== null && percentOfMonthly >= config.warningThresholdPercent) status = 'warning';
+      else if (
+        (config.dailyLimit > 0 && dailyUsed >= config.dailyLimit) ||
+        (config.monthlyLimit > 0 && monthlyUsed >= config.monthlyLimit)
+      ) status = 'blocked';
+      else if (config.verified && peakPct >= FREE_TIER_CRITICAL_PERCENT) status = 'critical';
+      else if (config.verified && peakPct >= FREE_TIER_WARN_PERCENT) status = 'warning';
 
       if (status === 'warning' || status === 'critical' || status === 'blocked') {
-        warnings.push(`${config.label}: ${status.toUpperCase()} (${monthlyUsed}/${config.monthlyLimit} ${config.unit} this month).`);
+        const hitDaily = percentOfDaily !== null && percentOfDaily >= peakPct;
+        const resetHint = hitDaily ? `resets ${resetsAtDaily}` : `resets ${resetsAtMonthly}`;
+        warnings.push(
+          `${config.label}: ${status === 'critical' ? '90%+ CRITICAL' : status === 'warning' ? '70%+ WARNING' : 'BLOCKED'} (${monthlyUsed}/${config.monthlyLimit} ${config.unit} monthly, ${dailyUsed}/${config.dailyLimit} daily — ${resetHint}).`,
+        );
       }
 
       return {
@@ -1128,11 +1216,17 @@ export class UnifiedQuotaGovernance {
         dailyRemaining,
         monthlyUsed,
         monthlyRemaining,
+        dailyTokensUsed,
+        monthlyTokensUsed,
         providerReportedMonthly,
         estimatedUnreportedMonthly,
         blockedCountMonthly,
         failedCountMonthly,
+        percentOfDaily,
         percentOfMonthly,
+        resetsAtDaily,
+        resetsAtMonthly,
+        hasFreeTier: FREE_TIER_LIMITS[category].hasFreeTier,
         status,
       };
     });
@@ -1146,6 +1240,8 @@ export class UnifiedQuotaGovernance {
       monthUtc,
       globalPaused: state.globalPaused,
       paidFallbackEnabled: false,
+      warnPercent: FREE_TIER_WARN_PERCENT,
+      criticalPercent: FREE_TIER_CRITICAL_PERCENT,
       categories,
       warnings,
       recentEvents,

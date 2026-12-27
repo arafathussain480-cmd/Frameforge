@@ -64,6 +64,10 @@ export interface DialogueLine {
   estimatedDurationSeconds: number;
   actualDurationSeconds?: number;
   audioFilePath?: string;
+  /** Optional signed HTTPS or Cloudinary URL for pre-rendered Mithi WAV audio. */
+  audioUrl?: string;
+  /** Optional voice segment id used to map back to run checkpoints. */
+  voiceSegmentId?: string;
 }
 
 export interface LipSyncCue {
@@ -135,6 +139,23 @@ export interface EpisodeManifest {
     name: 'OpenToonz';
     adopted: false;
     rationale: string;
+  };
+  /** Optional channel subtitle/logo preferences synced to remote GitHub Actions renders. */
+  mediaSettings?: {
+    subtitles: {
+      enabled: boolean;
+      style: 'word_highlight' | 'full_line';
+      textSize: 'small' | 'medium' | 'large';
+    };
+    logo: {
+      enabled: boolean;
+      position: 'top_right' | 'top_left' | 'bottom_right' | 'bottom_left';
+      size: 'small' | 'medium' | 'large';
+      opacity: number;
+      logoUrl?: string | null;
+      filename?: string | null;
+      mimeType?: 'image/png' | 'image/jpeg' | 'image/webp' | null;
+    };
   };
   createdAt: string;
 }

@@ -12,7 +12,11 @@ on:
         required: false
         default: ""
       require_tts:
-        description: "Legacy flag (default false). Production voice generation uses Mithi-only workers (mithi-v2-flash / mithi-tiny); Gemini TTS is disabled."
+        description: "Legacy flag (default false). Production voice generation runs via Mithi on the app server before dispatch."
+        required: false
+        default: "false"
+      allow_gemini_tts_fallback:
+        description: "Explicit opt-in emergency backup only (default false). When false, the render runner makes ZERO Gemini TTS calls."
         required: false
         default: "false"
       progress_url:
@@ -48,10 +52,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install Synfig CLI, FFmpeg & Xvfb
+      - name: Install Synfig CLI, FFmpeg, Xvfb & Noto Bangla Fonts
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb
+          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb fonts-noto-core
 
       - name: Prepare episode manifest
         id: manifest
@@ -171,10 +175,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out/audio-cache
-          key: frameforge-audio-${{ hashFiles('manifests/**') }}-${{ inputs.job_id }}
+          key: frameforge-audio-${{ steps.manifest.outputs.episode_id }}-${{ steps.manifest.outputs.manifest_hash }}
           restore-keys: |
-            frameforge-audio-${{ hashFiles('manifests/**') }}-
-            frameforge-audio-
+            frameforge-audio-${{ steps.manifest.outputs.episode_id }}-
 
       - name: Restore episode scene cache & progress notebook
         uses: actions/cache/restore@v4
@@ -189,7 +192,8 @@ jobs:
 
       - name: Render episode via Synfig CLI, Audio Engine & FFmpeg
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ALLOW_GEMINI_TTS_FALLBACK: ${{ inputs.allow_gemini_tts_fallback }}
+          GEMINI_API_KEY: ${{ inputs.allow_gemini_tts_fallback == 'true' && secrets.GEMINI_API_KEY || '' }}
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
@@ -219,6 +223,7 @@ jobs:
           retention-days: 7
           path: |
             out/episode.mp4
+            out/episode.srt
             out/episode-report.json
             out/audio-plan.json
             out/progress.json

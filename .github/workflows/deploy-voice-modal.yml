@@ -2,16 +2,39 @@ name: Deploy voice to Modal
 on:
   workflow_dispatch:
   push:
-    paths: ["modal_voice.py","Dockerfile.voice","scripts/voice/**"]
+    paths:
+      - "modal_voice.py"
+      - "Dockerfile.voice"
+      - "scripts/voice/mithi_worker.py"
+      - "scripts/voice/requirements-mithi-cpu.txt"
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: "3.12"}
-      - run: pip install modal
-      - run: modal deploy modal_voice.py
+        with:
+          python-version: "3.12"
+      - name: Verify required Modal secrets are configured (values never printed)
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          VOICE_WORKER_TOKEN: ${{ secrets.VOICE_WORKER_TOKEN }}
+        run: |
+          missing=""
+          [ -z "$MODAL_TOKEN_ID" ] && missing="$missing MODAL_TOKEN_ID"
+          [ -z "$MODAL_TOKEN_SECRET" ] && missing="$missing MODAL_TOKEN_SECRET"
+          [ -z "$VOICE_WORKER_TOKEN" ] && missing="$missing VOICE_WORKER_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "ERROR: Missing GitHub repository secrets:$missing"
+            echo "Add them under GitHub -> Settings -> Secrets and variables -> Actions, then re-run this workflow."
+            exit 1
+          fi
+          echo "All required secret names are present."
+      - name: Install Modal CLI
+        run: pip install --no-cache-dir modal
+      - name: Deploy Mithi dual-model voice worker to Modal
+        run: modal deploy modal_voice.py
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}

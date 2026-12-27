@@ -3,6 +3,7 @@ import type { MovementIntensity, ShotMovementPlan } from '../engines/cinematic/m
 import type { CinematicQualityReport } from '../engines/cinematic/qualityControl.ts';
 import type { EpisodeManifest } from '../engines/cartoon2d/types.ts';
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
+import type { MonetizationPolicyReport } from '../engines/policy/monetizationPolicyChecker.ts';
 import type { PublishDestinationResult, PublishPlatform } from '../publishing/service.ts';
 import type { ProductionMode } from '../types.ts';
 
@@ -206,7 +207,11 @@ export interface PipelineAssetsState {
     format: 'srt';
     cueCount: number;
     srtContent: string;
+    timingSource?: 'tts_timestamps' | 'audio_wav_duration' | 'estimated_script';
   } | null;
+  subtitleSidecarPath?: string | null;
+  postProcessWarnings?: string[];
+  policyReport?: MonetizationPolicyReport | null;
   localVideoPath?: string | null;
   localVideoAvailable?: boolean;
   localArtifactId?: string | null;

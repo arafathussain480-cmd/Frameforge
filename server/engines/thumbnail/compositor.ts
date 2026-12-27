@@ -72,12 +72,17 @@ export function composeThumbnailSvg(input: {
   const safeHref = isSafeImageHref(input.backgroundHref);
   const style: ThumbnailStyle = input.style === '2d_cartoon' ? '2d_cartoon' : 'realistic_cinematic';
   const brand = (input.brandLabel ?? 'FRAMEFORGE').trim().toUpperCase().slice(0, 28) || 'FRAMEFORGE';
-  const lines = wrapHeadlineLines(input.headline.toUpperCase(), 16, 3);
+  const hasBangla = /[\u0980-\u09FF]/.test(input.headline);
+  const displayHeadline = hasBangla ? input.headline.trim() : input.headline.toUpperCase();
+  const lines = wrapHeadlineLines(displayHeadline, hasBangla ? 20 : 16, 3);
+  const fontFamily = hasBangla
+    ? "'Noto Sans Bengali', Inter, Arial, Helvetica, sans-serif"
+    : "Inter, 'Noto Sans Bengali', Arial, Helvetica, sans-serif";
 
   const accentColor = style === '2d_cartoon' ? '#F59E0B' : '#38BDF8';
   const scrimStart = style === '2d_cartoon' ? '#0F172A' : '#020617';
   const fontSize = Math.round(width * (lines.length >= 3 ? 0.064 : 0.074));
-  const lineHeight = Math.round(fontSize * 1.12);
+  const lineHeight = Math.round(fontSize * (hasBangla ? 1.24 : 1.12));
   const startY = Math.round(height * 0.44 - ((lines.length - 1) * lineHeight) / 2);
 
   const backgroundNode = safeHref
@@ -88,8 +93,8 @@ export function composeThumbnailSvg(input: {
     .map((line, index) => {
       const y = startY + index * lineHeight;
       return [
-        `<text x="${Math.round(width * 0.06)}" y="${y}" font-family="Inter, Arial, Helvetica, sans-serif" font-size="${fontSize}" font-weight="900" letter-spacing="-1.5" fill="#000000" fill-opacity="0.72" transform="translate(3 4)">${escapeXml(line)}</text>`,
-        `<text x="${Math.round(width * 0.06)}" y="${y}" font-family="Inter, Arial, Helvetica, sans-serif" font-size="${fontSize}" font-weight="900" letter-spacing="-1.5" fill="${index === lines.length - 1 ? accentColor : '#FFFFFF'}">${escapeXml(line)}</text>`,
+        `<text x="${Math.round(width * 0.06)}" y="${y}" font-family="${fontFamily}" font-size="${fontSize}" font-weight="900" letter-spacing="${hasBangla ? '0' : '-1.5'}" fill="#000000" fill-opacity="0.72" transform="translate(3 4)">${escapeXml(line)}</text>`,
+        `<text x="${Math.round(width * 0.06)}" y="${y}" font-family="${fontFamily}" font-size="${fontSize}" font-weight="900" letter-spacing="${hasBangla ? '0' : '-1.5'}" fill="${index === lines.length - 1 ? accentColor : '#FFFFFF'}">${escapeXml(line)}</text>`,
       ].join('\n');
     })
     .join('\n');

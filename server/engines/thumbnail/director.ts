@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { resolveGeminiFallbackModel, runFreeTierChain } from '../fallback/freeTierChain.ts';
 import type { ThumbnailConcept, ThumbnailStyle } from './types.ts';
 
 function normalizeGeminiKey(raw?: string): string {
@@ -90,31 +91,73 @@ export async function planThumbnailConcept(params: {
       ? 'You are a professional YouTube animation director specializing in vibrant, expressive 2D cartoon thumbnails with bold silhouettes, crisp cel shading, and clear visual storytelling.'
       : 'You are a professional YouTube and film creative director specializing in high-clickthrough photorealistic cinematic thumbnails with strong focal subject separation and high-contrast cinematic lighting.';
 
-  const interaction = await getAiClient().interactions.create({
-    model: 'gemini-helium',
-    system_instruction: [
-      styleInstruction,
-      'Analyze the episode title and story prompt to design a 16:9 thumbnail concept with clear focal subject separation, negative space on one side for a headline overlay, expressive emotional direction, a punchy short headline, and SEO metadata.',
-      'CRITICAL: The imagePrompt must describe ONLY the clean visual background artwork and subjects. It MUST contain NO text, NO letters, NO words, NO typography, NO logos, and NO watermarks because headline text and branding are composited separately by FrameForge.',
-      'Return valid JSON matching the requested schema.',
-    ].join(' '),
-    input: [
-      `Style Mode: ${style}`,
-      `Production Title: ${params.title}`,
-      `Prompt / Concept: ${params.prompt}`,
-      params.synopsis ? `Synopsis: ${params.synopsis}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n'),
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: THUMBNAIL_CONCEPT_SCHEMA,
-    },
-    store: false,
+  const primaryModel = 'gemini-helium';
+  const secondaryModel = resolveGeminiFallbackModel();
+  const sysInstr = [
+    styleInstruction,
+    'Analyze the episode title and story prompt to design a 16:9 thumbnail concept with clear focal subject separation, negative space on one side for a headline overlay, expressive emotional direction, a punchy short headline, and SEO metadata.',
+    'CRITICAL: The imagePrompt must describe ONLY the clean visual background artwork and subjects. It MUST contain NO text, NO letters, NO words, NO typography, NO logos, and NO watermarks because headline text and branding are composited separately by FrameForge.',
+    'Return valid JSON matching the requested schema.',
+  ].join(' ');
+  const userInput = [
+    `Style Mode: ${style}`,
+    `Production Title: ${params.title}`,
+    `Prompt / Concept: ${params.prompt}`,
+    params.synopsis ? `Synopsis: ${params.synopsis}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const chainRes = await runFreeTierChain({
+    job: 'thumbnail_direction',
+    candidates: [
+      {
+        id: 'gemini-primary',
+        label: `Primary Gemini (${primaryModel})`,
+        provider: 'google-gemini-api',
+        model: primaryModel,
+        requiresPaidCredits: false,
+        quotaCategory: 'gemini_planning',
+        available: true,
+        execute: () =>
+          getAiClient().interactions.create({
+            model: primaryModel,
+            system_instruction: sysInstr,
+            input: userInput,
+            response_format: { type: 'text', mime_type: 'application/json', schema: THUMBNAIL_CONCEPT_SCHEMA },
+            store: false,
+          }),
+      },
+      ...(secondaryModel
+        ? [
+            {
+              id: 'gemini-secondary',
+              label: `Secondary Gemini (${secondaryModel})`,
+              provider: 'google-gemini-api',
+              model: secondaryModel,
+              requiresPaidCredits: false,
+              quotaCategory: 'gemini_planning' as const,
+              available: true,
+              execute: () =>
+                getAiClient().interactions.create({
+                  model: secondaryModel,
+                  system_instruction: sysInstr,
+                  input: userInput,
+                  response_format: { type: 'text', mime_type: 'application/json', schema: THUMBNAIL_CONCEPT_SCHEMA },
+                  store: false,
+                }),
+            },
+          ]
+        : []),
+    ],
+    enforceQuota: true,
   });
 
-  const text = interaction.output_text?.trim();
+  if (!chainRes.ok || !chainRes.value) {
+    throw new Error(chainRes.error ?? 'Gemini Thumbnail Director failed across all free models.');
+  }
+
+  const text = chainRes.value.output_text?.trim();
   if (!text) {
     throw new Error('Gemini Thumbnail Director returned an empty response.');
   }

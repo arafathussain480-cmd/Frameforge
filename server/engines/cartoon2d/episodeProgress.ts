@@ -77,8 +77,15 @@ function sha256Short(payload: unknown): string {
   return crypto.createHash('sha256').update(stableStringify(payload), 'utf-8').digest('hex').slice(0, 16);
 }
 
+function stripVolatileSceneFields(scene: SceneSpec): unknown {
+  return {
+    ...scene,
+    dialogue: (scene.dialogue ?? []).map(({ audioFilePath: _afp, audioUrl: _au, voiceSegmentId: _vsi, ...stable }) => stable),
+  };
+}
+
 /**
- * Computes a stable hash of the episode manifest content (excluding timestamps).
+ * Computes a stable hash of the episode manifest content (excluding timestamps and transient signed URLs).
  */
 export function computeManifestHash(manifest: EpisodeManifest): string {
   return sha256Short({
@@ -88,7 +95,7 @@ export function computeManifestHash(manifest: EpisodeManifest): string {
     fps: manifest.fps ?? 24,
     language: manifest.language ?? 'en-US',
     characters: manifest.characters ?? [],
-    scenes: manifest.scenes ?? [],
+    scenes: (manifest.scenes ?? []).map(stripVolatileSceneFields),
   });
 }
 
@@ -110,7 +117,7 @@ export function computeSceneContentHash(manifest: EpisodeManifest, scene: SceneS
     width: manifest.width ?? 1280,
     height: manifest.height ?? 720,
     fps: manifest.fps ?? 24,
-    scene,
+    scene: stripVolatileSceneFields(scene),
     characters: relevantChars,
   });
 }

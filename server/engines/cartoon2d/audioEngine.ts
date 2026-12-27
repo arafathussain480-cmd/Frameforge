@@ -10,6 +10,7 @@ import {
   normalizeGeminiVoice,
   normalizeVoiceLanguage,
 } from '../voiceLanguage.ts';
+import { defaultQuotaGovernance } from '../images/quotaLedger.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, MusicCue, VoiceId } from './types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -64,7 +65,7 @@ function getAudioAiClient(): GoogleGenAI {
   return audioAi;
 }
 
-export type TtsModelId = 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+export type TtsModelId = 'pre-rendered-mithi' | 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
 
 export interface SynthesizedLineResult {
   lineId: string;
@@ -599,14 +600,20 @@ export async function prepareEpisodeAudioAssets(
     expressive?: boolean;
     language?: string;
     requireTts?: boolean;
+    /** Explicit opt-in required to allow Gemini TTS synthesis when a line has no pre-rendered Mithi WAV. Defaults to false. */
+    allowGeminiFallback?: boolean;
     synthesizer?: typeof synthesizeDialogueLine;
   },
 ): Promise<EpisodeAudioPlan> {
   const charById = new Map(manifest.characters.map((c) => [c.id, c]));
   const totalDialogueLines = manifest.scenes.reduce((sum, s) => sum + (s.dialogue?.length ?? 0), 0);
   const preservedLipSyncCueCount = manifest.scenes.reduce((sum, s) => sum + (s.lipSyncCues?.length ?? 0), 0);
-  const ttsModel: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
-  const hasKeyOrMock = Boolean(options.synthesizer) || isTtsConfigured();
+  const allowGeminiFallback = options.allowGeminiFallback === true;
+  const fallbackGeminiModel: TtsModelId = options.expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+  let ttsModel: TtsModelId = allowGeminiFallback ? fallbackGeminiModel : 'pre-rendered-mithi';
+  let usedGeminiSynthesis = false;
+  let preRenderedCount = 0;
+  const hasKeyOrMock = Boolean(options.synthesizer) || (allowGeminiFallback && isTtsConfigured());
 
   let synthesizedCount = 0;
   let cacheHitCount = 0;
@@ -636,10 +643,39 @@ export async function prepareEpisodeAudioAssets(
     for (const line of scene.dialogue ?? []) {
       const character = charById.get(line.speakerId);
       const hasLocalOverride = Boolean(line.audioFilePath && fs.existsSync(line.audioFilePath));
-      if (!hasKeyOrMock && !hasLocalOverride) {
+      if (!hasLocalOverride && !hasKeyOrMock) {
         blockedMissingCreds = true;
         failedLineCount += 1;
+        const msg = allowGeminiFallback
+          ? `Line ${scene.id}/${line.id} has no pre-rendered Mithi WAV and GEMINI_API_KEY is not configured.`
+          : `Line ${scene.id}/${line.id} has no pre-rendered Mithi WAV (Gemini TTS fallback is disabled by default).`;
+        errors.push(msg);
         continue;
+      }
+
+      if (!hasLocalOverride && !options.synthesizer && allowGeminiFallback) {
+        // Explicit opt-in Gemini backup path: enforce free-tier quota guard before calling upstream.
+        const quota = await defaultQuotaGovernance.checkAndRecordUsage({
+          category: 'gemini_tts',
+          provider: 'google-gemini-tts',
+          units: 1,
+          usageSource: 'estimated_unreported',
+          idempotencyKey: `gemini-tts:${manifest.id}:${scene.id}:${line.id}`,
+          productionRunId: manifest.id,
+          enforceLimit: true,
+        });
+        if (!quota.allowed && quota.reason !== 'duplicate') {
+          failedLineCount += 1;
+          errors.push(`${scene.id}/${line.id}: ${quota.message}`);
+          if (options.requireTts) {
+            throw new Error(`Gemini TTS backup blocked by free-tier quota at ${scene.id}/${line.id}: ${quota.message}`);
+          }
+          continue;
+        }
+        usedGeminiSynthesis = true;
+        console.log(
+          `[FREE-CHAIN] voice: ${scene.id}/${line.id} missing pre-rendered Mithi WAV -> explicit opt-in backup ${fallbackGeminiModel} invoked.`,
+        );
       }
 
       try {
@@ -674,8 +710,13 @@ export async function prepareEpisodeAudioAssets(
           deliveryStyle: direction?.style,
           synthesizer: options.synthesizer,
         });
-        if (res.cacheHit) cacheHitCount += 1;
-        else synthesizedCount += 1;
+        if (res.cacheHit) {
+          cacheHitCount += 1;
+          if (hasLocalOverride) preRenderedCount += 1;
+        } else {
+          synthesizedCount += 1;
+          if (!hasLocalOverride && !options.synthesizer) usedGeminiSynthesis = true;
+        }
 
         const drift = Number(Math.abs(res.durationSeconds - line.estimatedDurationSeconds).toFixed(3));
         if (drift > maxSyncDriftSeconds) maxSyncDriftSeconds = drift;
@@ -713,17 +754,25 @@ export async function prepareEpisodeAudioAssets(
     });
   }
 
+  if (!usedGeminiSynthesis && preRenderedCount > 0) {
+    ttsModel = 'pre-rendered-mithi';
+  } else if (usedGeminiSynthesis) {
+    ttsModel = fallbackGeminiModel;
+  }
+
   let ttsStatus: EpisodeAudioPlan['ttsStatus'] = 'ready';
   let blockerReason: string | null = null;
   if (totalDialogueLines === 0) {
     ttsStatus = 'no_dialogue';
   } else if (blockedMissingCreds && synthesizedCount === 0 && cacheHitCount === 0) {
     ttsStatus = 'blocked_missing_credentials';
-    blockerReason = 'GEMINI_API_KEY is not configured. Procedural music and SFX are ready, but dialogue TTS WAV generation is blocked until credentials are provided.';
-    errors.push(blockerReason);
+    blockerReason = allowGeminiFallback
+      ? 'No pre-rendered Mithi WAV files provided and GEMINI_API_KEY is not configured.'
+      : 'No pre-rendered Mithi WAV files provided. Generate voices via Mithi on the app server first (Gemini TTS fallback is disabled by default).';
+    if (!errors.includes(blockerReason)) errors.push(blockerReason);
   } else if (failedLineCount > 0) {
     ttsStatus = 'partial';
-    blockerReason = `${failedLineCount} of ${totalDialogueLines} dialogue line(s) could not be synthesized.`;
+    blockerReason = `${failedLineCount} of ${totalDialogueLines} dialogue line(s) could not be prepared.`;
   }
 
   return {

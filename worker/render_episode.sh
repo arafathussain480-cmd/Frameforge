@@ -330,16 +330,95 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
   const record = initOrLoadEpisodeProgress({ manifest, progressPath, sceneCacheDir });
   const tracker = new EpisodeProgressTracker(record, progressPath, progressUrl);
 
-  // Assembly Step 1: Audio
+  const allowGeminiFallback = process.env.ALLOW_GEMINI_TTS_FALLBACK === 'true';
+
+  function isSafeHttpsDownloadUrl(raw) {
+    if (!raw || typeof raw !== 'string') return false;
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'https:') return false;
+      const host = u.hostname.toLowerCase();
+      if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+      if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return false;
+      if (host === '[::1]' || host.startsWith('[fc') || host.startsWith('[fd') || host.startsWith('[fe80:')) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function downloadBoundedBytes(url, maxBytes) {
+    if (!isSafeHttpsDownloadUrl(url)) {
+      throw new Error('Blocked non-HTTPS or disallowed download host.');
+    }
+    const resp = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30000) });
+    if (!resp.ok) {
+      throw new Error('HTTP ' + resp.status);
+    }
+    const contentLen = Number(resp.headers.get('content-length') || '0');
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      throw new Error('Download exceeds max allowed size (' + maxBytes + ' bytes).');
+    }
+    const ab = await resp.arrayBuffer();
+    const buf = Buffer.from(ab);
+    if (buf.length === 0 || buf.length > maxBytes) {
+      throw new Error('Download empty or exceeds max allowed size (' + maxBytes + ' bytes).');
+    }
+    return buf;
+  }
+
+  // Assembly Step 1: Audio (Design 1: download & reuse app-generated Mithi WAVs; zero Gemini calls by default)
   await tracker.markAssemblyWorking('audio');
   let audioPlan;
   let maxPeakAmplitude = 0;
   let totalClippedSamples = 0;
   const segments = [];
   try {
+    const suppliedDir = path.join(cacheDir, 'supplied');
+    fs.mkdirSync(suppliedDir, { recursive: true });
+    let downloadedCount = 0;
+    let reusedSuppliedCount = 0;
+    for (const scene of manifest.scenes || []) {
+      for (const line of scene.dialogue || []) {
+        if (line.audioFilePath && fs.existsSync(line.audioFilePath)) {
+          reusedSuppliedCount++;
+          continue;
+        }
+        const safeLine = sanitizeIdSegment(line.id, 'line');
+        const destWav = path.join(suppliedDir, safeLine + '.wav');
+        if (fs.existsSync(destWav) && fs.statSync(destWav).size > 44) {
+          const head = fs.readFileSync(destWav).subarray(0, 12);
+          if (head.subarray(0, 4).toString('ascii') === 'RIFF' && head.subarray(8, 12).toString('ascii') === 'WAVE') {
+            line.audioFilePath = destWav;
+            reusedSuppliedCount++;
+            continue;
+          }
+        }
+        if (line.audioUrl) {
+          try {
+            const wavBuf = await downloadBoundedBytes(line.audioUrl, 10 * 1024 * 1024);
+            if (wavBuf.length < 44 || wavBuf.subarray(0, 4).toString('ascii') !== 'RIFF' || wavBuf.subarray(8, 12).toString('ascii') !== 'WAVE') {
+              throw new Error('Invalid WAV/RIFF header');
+            }
+            const tmpWav = destWav + '.tmp';
+            fs.writeFileSync(tmpWav, wavBuf);
+            fs.renameSync(tmpWav, destWav);
+            line.audioFilePath = destWav;
+            downloadedCount++;
+          } catch (dlErr) {
+            console.log('WARN: Failed to download pre-rendered Mithi WAV for line ' + line.id + ':', dlErr instanceof Error ? dlErr.message : String(dlErr));
+          }
+        }
+      }
+    }
+    if (downloadedCount > 0 || reusedSuppliedCount > 0) {
+      console.log('Mithi pre-rendered WAVs ready: downloaded=' + downloadedCount + ', reused=' + reusedSuppliedCount);
+    }
+
     audioPlan = await prepareEpisodeAudioAssets(manifest, {
       cacheDir,
       requireTts,
+      allowGeminiFallback,
     });
     fs.writeFileSync(path.join(outDir, 'audio-plan.json'), JSON.stringify(audioPlan, null, 2));
 
@@ -398,6 +477,129 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     throw err;
   }
 
+  // Assembly Step 2b (fail-safe): Burn Bangla subtitles + optional channel logo ONLY in final assembly (never cached scenes).
+  let subtitleTimingSource = 'estimated_script';
+  let subtitleSrtPath = null;
+  let subtitlesBurned = false;
+  let logoApplied = false;
+  const postProcessWarnings = [];
+  try {
+    const { buildSubtitleBundle, resolveSubtitleLanguageForMode, writeSubtitleSidecars } = await import('./server/engines/media/subtitleEngine.ts');
+    const { applyFinalSubtitlesAndLogo } = await import('./server/engines/media/finalPostProcessor.ts');
+    const { defaultMediaSettingsStore, detectImageFormatFromBytes } = await import('./server/settings/mediaSettings.ts');
+
+    const localSettings = defaultMediaSettingsStore.load();
+    const mSettings = manifest.mediaSettings || null;
+    const mediaSettings = {
+      subtitles: mSettings?.subtitles
+        ? {
+            enabled: Boolean(mSettings.subtitles.enabled),
+            style: mSettings.subtitles.style === 'full_line' ? 'full_line' : 'word_highlight',
+            textSize: mSettings.subtitles.textSize === 'small' || mSettings.subtitles.textSize === 'large' ? mSettings.subtitles.textSize : 'medium',
+          }
+        : localSettings.subtitles,
+      logo: mSettings?.logo
+        ? {
+            enabled: Boolean(mSettings.logo.enabled),
+            position: ['top_right', 'top_left', 'bottom_right', 'bottom_left'].includes(mSettings.logo.position) ? mSettings.logo.position : localSettings.logo.position,
+            size: ['small', 'medium', 'large'].includes(mSettings.logo.size) ? mSettings.logo.size : localSettings.logo.size,
+            opacity: Number.isFinite(Number(mSettings.logo.opacity)) ? Math.max(0.15, Math.min(1.0, Number(mSettings.logo.opacity))) : localSettings.logo.opacity,
+            logo: localSettings.logo.logo,
+          }
+        : localSettings.logo,
+    };
+
+    const outWidth = sceneList[0]?.width || manifest.width || 1280;
+    const outHeight = sceneList[0]?.height || manifest.height || 720;
+    const subLang = resolveSubtitleLanguageForMode('2d_cartoon', manifest.language || 'bn-BD');
+
+    const rawCues = [];
+    let sceneCursor = 0;
+    for (const scene of manifest.scenes || []) {
+      const planScene = audioPlan.scenes.find((p) => p.sceneId === scene.id);
+      const clipByLineId = new Map((planScene?.dialogueClips || []).map((c) => [c.lineId, c]));
+      for (const line of scene.dialogue || []) {
+        const clip = clipByLineId.get(line.id);
+        const startSec = sceneCursor + Math.max(0, clip?.startOffsetSeconds ?? line.startOffsetSeconds ?? 0);
+        const durSec = Math.max(
+          0.4,
+          clip?.actualDurationSeconds ?? line.actualDurationSeconds ?? line.estimatedDurationSeconds ?? 2.0,
+        );
+        const timingSource = clip?.actualDurationSeconds
+          ? 'tts_timestamps'
+          : line.actualDurationSeconds
+            ? 'audio_wav_duration'
+            : 'estimated_script';
+        rawCues.push({
+          startSeconds: startSec,
+          endSeconds: startSec + durSec,
+          text: String(line.text || ''),
+          speakerName: line.speakerId === 'narrator' ? undefined : line.speakerId,
+          timingSource,
+        });
+      }
+      sceneCursor += Math.max(0.5, scene.durationSeconds || 0);
+    }
+
+    const assPath = path.join(outDir, 'episode.ass');
+    const srtPath = path.join(outDir, 'episode.srt');
+    let hasAss = false;
+    if (rawCues.length > 0) {
+      const bundle = buildSubtitleBundle({
+        rawCues,
+        language: subLang,
+        width: outWidth,
+        height: outHeight,
+        settings: mediaSettings.subtitles,
+      });
+      subtitleTimingSource = bundle.timingSource;
+      writeSubtitleSidecars({ srtPath, assPath, bundle });
+      subtitleSrtPath = srtPath;
+      hasAss = true;
+    }
+
+    let logoPath = defaultMediaSettingsStore.getLogoFilePath();
+    if (mediaSettings.logo.enabled && mSettings?.logo?.logoUrl) {
+      try {
+        const logoBuf = await downloadBoundedBytes(mSettings.logo.logoUrl, 2 * 1024 * 1024);
+        const fmt = detectImageFormatFromBytes(logoBuf);
+        if (!fmt) {
+          throw new Error('Logo download is not a valid PNG/JPEG/WebP image');
+        }
+        const brandDir = path.join(outDir, 'branding');
+        fs.mkdirSync(brandDir, { recursive: true });
+        const destLogo = path.join(brandDir, 'channel-logo.' + fmt.ext);
+        fs.writeFileSync(destLogo, logoBuf);
+        logoPath = destLogo;
+      } catch (logoErr) {
+        const msg = 'Remote channel logo download skipped safely: ' + (logoErr instanceof Error ? logoErr.message : String(logoErr));
+        postProcessWarnings.push(msg);
+        console.log('WARN:', msg);
+      }
+    }
+
+    const pp = await applyFinalSubtitlesAndLogo({
+      inputMp4Path: finalPath,
+      outputMp4Path: finalPath,
+      width: outWidth,
+      height: outHeight,
+      assPath: hasAss ? assPath : null,
+      subtitleSettings: mediaSettings.subtitles,
+      logoPath,
+      logoSettings: mediaSettings.logo,
+    });
+    subtitlesBurned = pp.subtitlesBurned;
+    logoApplied = pp.logoApplied;
+    postProcessWarnings.push(...pp.warnings);
+    if (pp.warnings.length > 0) {
+      console.log('WARN: Final subtitle/logo post-processing:', pp.warnings.join(' | '));
+    }
+  } catch (ppErr) {
+    const msg = 'Subtitle/logo post-processing skipped safely: ' + (ppErr instanceof Error ? ppErr.message : String(ppErr));
+    postProcessWarnings.push(msg);
+    console.log('WARN:', msg);
+  }
+
   // Assembly Step 3: Final Video QA + optional Cloudinary upload (never uploads temp files)
   await tracker.markAssemblyWorking('final_video');
   let qa;
@@ -453,6 +655,11 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     error: null,
     cloudinaryUrl,
     previewUrl,
+    subtitlesBurned,
+    subtitleTimingSource,
+    subtitleSrtPath,
+    logoApplied,
+    postProcessWarnings,
     qualityReport: qa,
     audioSummary: {
       ttsStatus: audioPlan.ttsStatus,
@@ -480,7 +687,9 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     'tts=' + audioPlan.ttsStatus,
     'sfx=' + audioPlan.sfxCueCount,
     'lipSync=' + audioPlan.preservedLipSyncCueCount,
-    'clipped=' + totalClippedSamples
+    'clipped=' + totalClippedSamples,
+    'subs=' + subtitlesBurned + '(' + subtitleTimingSource + ')',
+    'logo=' + logoApplied
   );
 })().catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));

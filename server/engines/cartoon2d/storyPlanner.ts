@@ -7,6 +7,7 @@ import {
   normalizeVoiceLanguage,
   type SupportedVoiceLanguage,
 } from '../voiceLanguage.ts';
+import { resolveGeminiFallbackModel, runFreeTierChain } from '../fallback/freeTierChain.ts';
 import type {
   BackgroundPreset,
   CameraMoveType,
@@ -417,19 +418,68 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
     'Ensure character IDs in scenes exactly match character IDs defined in the characters array.',
   ].join('\n');
 
-  const interaction = await getAiClient().interactions.create({
-    model: 'gemini-helium',
-    system_instruction: systemInstruction,
-    input: userPrompt,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: EPISODE_PLAN_SCHEMA,
+  const primaryModel = 'gemini-helium';
+  const secondaryModel = resolveGeminiFallbackModel();
+  const candidates = [
+    {
+      id: 'gemini-primary',
+      label: `Primary Gemini (${primaryModel})`,
+      provider: 'google-gemini-api',
+      model: primaryModel,
+      requiresPaidCredits: false,
+      quotaCategory: 'gemini_planning' as const,
+      available: true,
+      execute: async () =>
+        getAiClient().interactions.create({
+          model: primaryModel,
+          system_instruction: systemInstruction,
+          input: userPrompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: EPISODE_PLAN_SCHEMA,
+          },
+          store: false,
+        }),
     },
-    store: false,
+    ...(secondaryModel
+      ? [
+          {
+            id: 'gemini-secondary',
+            label: `Secondary Gemini (${secondaryModel})`,
+            provider: 'google-gemini-api',
+            model: secondaryModel,
+            requiresPaidCredits: false,
+            quotaCategory: 'gemini_planning' as const,
+            available: true,
+            execute: async () =>
+              getAiClient().interactions.create({
+                model: secondaryModel,
+                system_instruction: systemInstruction,
+                input: userPrompt,
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: EPISODE_PLAN_SCHEMA,
+                },
+                store: false,
+              }),
+          },
+        ]
+      : []),
+  ];
+
+  const chainRes = await runFreeTierChain({
+    job: 'story_script',
+    candidates,
+    enforceQuota: true,
   });
 
-  const text = interaction.output_text?.trim();
+  if (!chainRes.ok || !chainRes.value) {
+    throw new Error(chainRes.error ?? 'AI planner failed across all free models.');
+  }
+
+  const text = chainRes.value.output_text?.trim();
   if (!text) {
     throw new Error('AI planner returned an empty response.');
   }

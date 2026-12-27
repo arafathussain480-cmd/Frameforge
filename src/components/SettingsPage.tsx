@@ -8,6 +8,7 @@ import type {
   SystemStatus,
   VoiceSystemStatusSnapshot,
 } from '../types';
+import { ChannelMediaSettingsCard } from './ChannelMediaSettingsCard';
 import { GitHubSetupGuide } from './GitHubSetupGuide';
 import { QuotaGovernanceCard } from './QuotaGovernanceCard';
 import { StatusText } from './StatusText';
@@ -38,12 +39,17 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
   const [voiceStatus, setVoiceStatus] = useState<VoiceSystemStatusSnapshot | null>(null);
   const [savingVoice, setSavingVoice] = useState(false);
   const [checkingVoiceWorkers, setCheckingVoiceWorkers] = useState(false);
+  const [runningVoiceQuality, setRunningVoiceQuality] = useState(false);
+  const [voiceQualityReport, setVoiceQualityReport] = useState<
+    Awaited<ReturnType<typeof api.getLatestVoiceQualityTest>>['report']
+  >(null);
   const [resumingVoiceJobId, setResumingVoiceJobId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; message: string } | null>(null);
 
   useEffect(() => {
     api.getSetupBundle().then(setSetup).catch(() => {});
     api.getVoiceStatus().then(setVoiceStatus).catch(() => {});
+    api.getLatestVoiceQualityTest().then((res) => setVoiceQualityReport(res.report)).catch(() => {});
     api.getImageStatus().then((res) => {
       setFluxConfig(res.config);
       setFluxQuota(res.quota);
@@ -387,6 +393,9 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
         )}
       </section>
 
+      {/* Automatic Subtitles, Channel Logo Watermark & Policy Defaults */}
+      <ChannelMediaSettingsCard isAdmin={isAdmin} />
+
       {/* Unified 10-Category Free-Tier Quota Governance & Capacity */}
       <QuotaGovernanceCard isAdmin={isAdmin} />
 
@@ -430,8 +439,71 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
             >
               {checkingVoiceWorkers ? 'Checking...' : 'Check CPU/GPU Workers'}
             </button>
+            <button
+              type="button"
+              disabled={runningVoiceQuality || !currentUser || currentUser.role === 'viewer'}
+              onClick={async () => {
+                setRunningVoiceQuality(true);
+                try {
+                  const res = await api.runVoiceQualityTest();
+                  setVoiceQualityReport(res.report);
+                  setFeedback({
+                    tone: res.report.succeededCount > 0 ? 'success' : 'error',
+                    message: res.report.workerNote,
+                  });
+                } catch (err) {
+                  setFeedback({
+                    tone: 'error',
+                    message: err instanceof Error ? err.message : 'Failed to run voice quality test.',
+                  });
+                } finally {
+                  setRunningVoiceQuality(false);
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg border border-[#2A3342] bg-[#0B0F1A] hover:border-[#3B82F6] text-xs text-[#E2E8F0] disabled:opacity-50 cursor-pointer"
+            >
+              {runningVoiceQuality ? 'Generating 12 WAVs...' : 'Run 6-Line Voice Quality Test'}
+            </button>
           </div>
         </div>
+
+        {voiceQualityReport && (
+          <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B] space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-[#E2E8F0]">
+                Voice Quality Samples ({voiceQualityReport.succeededCount}/{voiceQualityReport.totalExpected} playable)
+              </span>
+              <span className="text-[#64748B]">{new Date(voiceQualityReport.generatedAt).toLocaleString()}</span>
+            </div>
+            <p className="text-[#94A3B8]">{voiceQualityReport.workerNote}</p>
+            <p className="text-[#F59E0B]">{voiceQualityReport.emotionControlHonestyNote}</p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+              {voiceQualityReport.samples.map((sample) => (
+                <div key={`${sample.id}_${sample.modelId}`} className="p-2 rounded border border-[#202630] bg-[#12161B] space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[#E2E8F0]">
+                      {sample.id} · {sample.modelId}
+                    </span>
+                    <span className="text-[#64748B]">
+                      {sample.language} · {sample.emotion}
+                    </span>
+                  </div>
+                  <div className="text-[#94A3B8] line-clamp-2">{sample.text}</div>
+                  {sample.ok ? (
+                    <audio
+                      controls
+                      preload="none"
+                      className="w-full h-8"
+                      src={`/api/voice/quality-test/audio/${encodeURIComponent(sample.filename)}`}
+                    />
+                  ) : (
+                    <div className="text-[#FCA5A5]">{sample.error ?? 'Not generated yet'}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {voiceStatus && (
           <>
