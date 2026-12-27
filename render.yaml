@@ -1,0 +1,13 @@
+services:
+    - type: web
+    name: frameforge-voice
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.voice
+    envVars:
+            - key: VOICE_WORKER_TOKEN
+        generateValue: true
+            - key: OMP_NUM_THREADS
+        value: "1"
+            - key: MKL_NUM_THREADS
+        value: "1"
