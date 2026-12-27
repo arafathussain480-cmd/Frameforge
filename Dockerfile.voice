@@ -4,7 +4,7 @@ WORKDIR /app
 COPY scripts/voice/requirements-mithi-cpu.txt .
 RUN pip install --no-cache-dir -r requirements-mithi-cpu.txt && pip install --no-cache-dir https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 COPY scripts/voice/mithi_worker.py ./mithi_worker.py
-RUN mkdir -p mithi-tiny-weights && python mithi_worker.py --download-model --model mithi-v2-flash --model-dir /app/mithi-v2-flash
+RUN python mithi_worker.py --download-model --model mithi-v2-flash --model-dir /app/mithi-v2-flash && python mithi_worker.py --download-model --model mithi-tiny --model-dir /app/mithi-tiny-weights
 EXPOSE 8099
 HEALTHCHECK --interval=30s --timeout=10s --retries=5 CMD curl -f -H "Authorization: Bearer $VOICE_WORKER_TOKEN" http://127.0.0.1:8099/health || exit 1
 CMD python mithi_worker.py --serve --host 0.0.0.0 --port ${PORT:-8099} --device cpu --flash-model-dir /app/mithi-v2-flash --tiny-model-dir /app/mithi-tiny-weights
