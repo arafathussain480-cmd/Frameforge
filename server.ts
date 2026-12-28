@@ -2278,11 +2278,18 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
 
+    const position = body.position;
+    const size = body.size;
+    const opacity = body.opacity;
+
     const buf = Buffer.from(b64, 'base64');
     const saved = defaultMediaSettingsStore.saveLogoBuffer({
       data: buf,
       declaredMimeType: declaredMime,
       originalName,
+      position,
+      size,
+      opacity,
     });
     if (!saved.ok) {
       res.status(400).json({ error: saved.error });

@@ -89,6 +89,9 @@ export function ChannelMediaSettingsCard({ isAdmin }: ChannelMediaSettingsCardPr
       const updated = await api.uploadChannelLogo({
         dataUrl: pendingLogoDataUrl,
         originalName: pendingLogoName,
+        position: settings.logo.position,
+        size: settings.logo.size,
+        opacity: settings.logo.opacity,
       });
       setSettings(updated);
       setPendingLogoDataUrl(null);

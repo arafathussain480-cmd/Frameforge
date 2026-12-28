@@ -243,6 +243,9 @@ export class ChannelMediaSettingsStore {
     data: Buffer;
     declaredMimeType?: string;
     originalName?: string;
+    position?: unknown;
+    size?: unknown;
+    opacity?: unknown;
   }): { ok: true; settings: ChannelMediaSettings; filePath: string } | { ok: false; error: string } {
     if (!input.data || input.data.length === 0) {
       return { ok: false, error: 'Uploaded file is empty. Please choose a PNG, JPEG, or WebP logo image.' };
@@ -307,6 +310,10 @@ export class ChannelMediaSettingsStore {
       ...cur,
       logo: {
         ...cur.logo,
+        enabled: true,
+        position: input.position !== undefined ? normalizeLogoPosition(input.position, cur.logo.position) : cur.logo.position,
+        size: input.size !== undefined ? normalizeLogoSize(input.size, cur.logo.size) : cur.logo.size,
+        opacity: input.opacity !== undefined ? clampOpacity(input.opacity, cur.logo.opacity) : cur.logo.opacity,
         logo: {
           filename,
           originalName: sanitizeLogoOriginalName(input.originalName),

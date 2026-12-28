@@ -690,7 +690,13 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  uploadChannelLogo: (input: { dataUrl: string; originalName: string }) =>
+  uploadChannelLogo: (input: {
+    dataUrl: string;
+    originalName: string;
+    position?: import('../types').LogoPosition;
+    size?: import('../types').LogoSize;
+    opacity?: number;
+  }) =>
     requestJson<import('../types').ChannelMediaSettings>('/api/settings/media/logo', {
       method: 'POST',
       body: JSON.stringify(input),
