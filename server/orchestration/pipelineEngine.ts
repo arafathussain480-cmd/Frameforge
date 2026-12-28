@@ -2813,6 +2813,35 @@ export class PipelineEngine {
         stage.activityMessage = 'Dispatching Synfig episode workflow to remote Linux worker';
         await this.deps.store.save(run, 'stage_update');
 
+        // VOICE-FILES-GUARD: Render disk is ephemeral; a redeploy wipes voice WAVs
+        // while the run record survives in DB. Re-run voice generation if files are gone,
+        // instead of dispatching a render that will fail with missing Mithi WAVs.
+        {
+          const dialogueLines = (run.assets.manifest2d?.scenes ?? []).flatMap((sc) => sc.dialogue ?? []);
+          if (dialogueLines.length > 0) {
+            let voiceReady = false;
+            try {
+              const vm = this.deps.voiceManager ?? defaultVoiceManager;
+              const job = run.assets.voiceJobId ? await vm.store.getJobById(run.assets.voiceJobId) : null;
+              if (job) {
+                const okLines = new Set(
+                  job.segments
+                    .filter((seg) => seg.status === 'completed' && seg.wavPath && fs.existsSync(seg.wavPath))
+                    .map((seg) => seg.lineId),
+                );
+                voiceReady = dialogueLines.every((l) => okLines.has(l.id));
+              }
+            } catch {
+              voiceReady = false;
+            }
+            if (!voiceReady) {
+              stage.activityMessage = 'Voice WAV files missing on server disk (redeploy wiped cache). Regenerating voices before render...';
+              await this.deps.store.save(run, 'stage_update');
+              await this.executeSingleStage(runId, 'voice_generation');
+            }
+          }
+        }
+
         const outcome = await this.deps.render2dEpisode(run, {
           shouldAbort: () => this.abortFlags.has(runId),
           onProgress: async (msg, extRunId, extRunUrl) => {
