@@ -1102,6 +1102,58 @@ export interface QuotaGovernanceSummary {
   };
 }
 
+export type PlanningBlockReason =
+  | 'global_paused'
+  | 'category_paused'
+  | 'unverified_limit'
+  | 'daily_limit_reached'
+  | 'monthly_limit_reached'
+  | 'missing_api_key'
+  | null;
+
+export interface QuotaPlanningCategoryDiagnostic {
+  category: 'gemini_planning' | 'openrouter_planning';
+  label: string;
+  provider: string;
+  resetTimezone: 'America/Los_Angeles' | 'UTC';
+  verified: boolean;
+  dailyLimit: number;
+  monthlyLimit: number;
+  dailyUsed: number;
+  monthlyUsed: number;
+  paused: boolean;
+  verifiedAt: string | null;
+  verifiedBy: string | null;
+  updatedAt: string;
+  updatedBy: string | null;
+  apiKeyConfigured: boolean;
+  persistedSource: 'postgres' | 'file' | 'default';
+  persistedVerified: boolean;
+  persistedDailyLimit: number;
+  persistedMonthlyLimit: number;
+  runtimeMatchesPersisted: boolean;
+  exactBlockReason: PlanningBlockReason;
+  exactBlockMessage: string | null;
+}
+
+export interface QuotaDiagnosticsReport {
+  checkedAt: string;
+  runtimeEnvironment: 'production' | 'development' | 'test';
+  persistenceBackend: 'postgres' | 'file';
+  databaseConfigured: boolean;
+  databaseConnected: boolean | null;
+  lastPgReadAt: string | null;
+  lastPgReadError: string | null;
+  lastPgWriteAt: string | null;
+  lastPgWriteError: string | null;
+  pgConfigRowCount: number | null;
+  configCacheTtlMs: number;
+  localConfigFilePath: string;
+  localConfigFileExists: boolean;
+  globalPaused: boolean;
+  planningCategories: QuotaPlanningCategoryDiagnostic[];
+}
+
 export interface CinematicCapacityReport {
   generatedAt: string;
   mode: 'realistic_cinematic_still_motion';

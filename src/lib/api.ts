@@ -606,6 +606,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  getQuotaDiagnostics: () =>
+    requestJson<import('../types').QuotaDiagnosticsReport>('/api/quota/diagnostics'),
   getCinematicCapacity: () =>
     requestJson<import('../types').CinematicCapacityReport>('/api/capacity/cinematic'),
   getFallbackChains: () =>

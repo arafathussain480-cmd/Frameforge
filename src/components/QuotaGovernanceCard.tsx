@@ -1,6 +1,11 @@
 import { Fragment, useEffect, useState } from 'react';
 import { api, formatBytes } from '../lib/api';
-import type { CinematicCapacityReport, QuotaCategorySummary, QuotaGovernanceSummary } from '../types';
+import type {
+  CinematicCapacityReport,
+  QuotaCategorySummary,
+  QuotaDiagnosticsReport,
+  QuotaGovernanceSummary,
+} from '../types';
 import { StatusText } from './StatusText';
 
 interface QuotaGovernanceCardProps {
@@ -42,6 +47,9 @@ function isFluxCategory(category: string): boolean {
 export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
   const [governance, setGovernance] = useState<QuotaGovernanceSummary | null>(null);
   const [capacity, setCapacity] = useState<CinematicCapacityReport | null>(null);
+  const [diagnostics, setDiagnostics] = useState<QuotaDiagnosticsReport | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [storySteps, setStorySteps] = useState<FallbackChainStep[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyCategory, setBusyCategory] = useState<string | null>(null);
@@ -53,6 +61,20 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
   const [editMonthly, setEditMonthly] = useState<string>('0');
   const [editNote, setEditNote] = useState<string>('');
   const [editConfirmed, setEditConfirmed] = useState<boolean>(false);
+
+  const loadDiagnostics = async () => {
+    if (!isAdmin) return;
+    setDiagLoading(true);
+    setDiagError(null);
+    try {
+      const report = await api.getQuotaDiagnostics();
+      setDiagnostics(report);
+    } catch (err) {
+      setDiagError(err instanceof Error ? err.message : 'Unable to load diagnostics.');
+    } finally {
+      setDiagLoading(false);
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -66,6 +88,9 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
       setCapacity(capRes);
       const storyChain = chainRes.chains.find((c) => c.job === 'story_script');
       setStorySteps(storyChain?.steps ?? []);
+      if (isAdmin) {
+        void loadDiagnostics();
+      }
     } catch {
       // Keep UI clean if request fails
     } finally {
@@ -75,7 +100,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [isAdmin]);
 
   const openEditor = (item: QuotaCategorySummary) => {
     setEditingCategory(item.config.category);
@@ -112,14 +137,15 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
     setBusyCategory(category);
     setMessage(null);
     try {
-      const next = await api.updateQuotaGovernance({
+      await api.updateQuotaGovernance({
         category,
         dailyLimit,
         monthlyLimit,
         verified,
         note: editNote.trim(),
       });
-      setGovernance(next);
+      // Re-fetch persisted summary (preserving cloudinaryTracked) and fresh diagnostics.
+      await load();
       setEditingCategory(null);
       setEditConfirmed(false);
       setMessage({
@@ -130,6 +156,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
       });
     } catch (err) {
       setMessage({ tone: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
+      void loadDiagnostics();
     } finally {
       setBusyCategory(null);
     }
@@ -141,7 +168,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
     setMessage(null);
     try {
       const next = await api.updateQuotaGovernance({ globalPaused: !governance.globalPaused });
-      setGovernance(next);
+      await load();
       setMessage({
         tone: 'success',
         text: next.globalPaused
@@ -150,6 +177,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
       });
     } catch (err) {
       setMessage({ tone: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
+      void loadDiagnostics();
     } finally {
       setBusyCategory(null);
     }
@@ -160,11 +188,12 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
     setBusyCategory(category);
     setMessage(null);
     try {
-      const next = await api.updateQuotaGovernance({ category, paused: !currentPaused });
-      setGovernance(next);
+      await api.updateQuotaGovernance({ category, paused: !currentPaused });
+      await load();
       setMessage({ tone: 'success', text: `Updated pause state for ${category}.` });
     } catch (err) {
       setMessage({ tone: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
+      void loadDiagnostics();
     } finally {
       setBusyCategory(null);
     }
@@ -512,7 +541,127 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
         </>
       ) : null}
 
-      {capacity && (
+          {isAdmin && (
+            <div className="p-3.5 rounded-lg bg-[#0D1014] border border-[#202630] space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-[#F8FAFC]">Admin Quota Diagnostics</h4>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Live backend persistence &amp; planning block diagnostics (no secrets, keys, or tokens shown).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={diagLoading}
+                  onClick={() => void loadDiagnostics()}
+                  className="px-2.5 py-1 rounded bg-[#1E2530] hover:bg-[#273140] text-[#E2E8F0] text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  {diagLoading ? 'Refreshing...' : 'Refresh Diagnostics'}
+                </button>
+              </div>
+
+              {diagError && (
+                <p className="text-[11px] text-[#FCA5A5]">{diagError}</p>
+              )}
+
+              {diagnostics && (
+                <>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[11px]">
+                    <div>
+                      <div className="text-[#64748B]">Runtime Environment</div>
+                      <div className="text-[#E2E8F0] font-medium uppercase">
+                        {diagnostics.runtimeEnvironment}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#64748B]">Active Persistence</div>
+                      <div className="text-[#E2E8F0] font-medium uppercase">
+                        {diagnostics.persistenceBackend}
+                        {diagnostics.persistenceBackend === 'postgres'
+                          ? ` (${diagnostics.databaseConnected === true ? 'connected' : diagnostics.databaseConnected === false ? 'error' : 'unchecked'})`
+                          : ' (local JSON)'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#64748B]">Config Source</div>
+                      <div className="text-[#E2E8F0] font-medium">
+                        {diagnostics.databaseConfigured ? 'DATABASE_URL set' : 'No DATABASE_URL'}
+                        {diagnostics.pgConfigRowCount !== null ? ` · ${diagnostics.pgConfigRowCount} PG rows` : ''}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#64748B]">Checked At</div>
+                      <div className="text-[#CBD5E1] tabular-nums">
+                        {diagnostics.checkedAt.replace('T', ' ').slice(0, 19)} UTC
+                      </div>
+                    </div>
+                  </div>
+
+                  {(diagnostics.lastPgReadError || diagnostics.lastPgWriteError) && (
+                    <div className="p-2.5 rounded bg-[#EF4444]/10 border border-[#EF4444]/30 text-[11px] text-[#FCA5A5] space-y-1">
+                      {diagnostics.lastPgReadError && (
+                        <div>Last PostgreSQL read error: {diagnostics.lastPgReadError}</div>
+                      )}
+                      {diagnostics.lastPgWriteError && (
+                        <div>Last PostgreSQL write error: {diagnostics.lastPgWriteError}</div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {diagnostics.planningCategories.map((cat) => (
+                      <div
+                        key={cat.category}
+                        className="p-3 rounded border border-[#202630] bg-[#12161B] space-y-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-[#F8FAFC]">{cat.label}</span>
+                          <StatusText
+                            label={cat.verified ? 'VERIFIED' : 'UNVERIFIED'}
+                            tone={cat.verified ? 'success' : 'warning'}
+                          />
+                        </div>
+                        <div className="text-[#CBD5E1] tabular-nums">
+                          Runtime caps: {cat.dailyLimit}/day, {cat.monthlyLimit}/mo (used {cat.dailyUsed}/{cat.monthlyUsed})
+                        </div>
+                        <div className="text-[#94A3B8] tabular-nums">
+                          Persisted ({cat.persistedSource}): {cat.persistedVerified ? 'verified' : 'unverified'},{' '}
+                          {cat.persistedDailyLimit}/day, {cat.persistedMonthlyLimit}/mo
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[#94A3B8]">
+                          <span>
+                            Runtime matches persisted:{' '}
+                            <span className={cat.runtimeMatchesPersisted ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'}>
+                              {cat.runtimeMatchesPersisted ? 'Yes' : 'NO (mismatch)'}
+                            </span>
+                          </span>
+                          <span>
+                            API key:{' '}
+                            <span className={cat.apiKeyConfigured ? 'text-[#6EE7B7]' : 'text-[#FCD34D]'}>
+                              {cat.apiKeyConfigured ? 'configured' : 'missing'}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="text-[#64748B]">
+                          Last verified:{' '}
+                          {cat.verifiedAt
+                            ? `${cat.verifiedAt.slice(0, 19).replace('T', ' ')} UTC${cat.verifiedBy ? ` by ${cat.verifiedBy}` : ''}`
+                            : 'Never'}
+                        </div>
+                        <div className={cat.exactBlockReason ? 'text-[#FCD34D]' : 'text-[#6EE7B7]'}>
+                          {cat.exactBlockReason
+                            ? `Block reason (${cat.exactBlockReason}): ${cat.exactBlockMessage}`
+                            : 'Ready: verified quota & API key configured.'}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {capacity && (
         <div className="pt-3 border-t border-[#202630] space-y-3">
           <div>
             <h4 className="text-sm font-semibold text-[#F8FAFC]">

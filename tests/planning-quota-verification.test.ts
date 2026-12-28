@@ -9,6 +9,7 @@ import { hashPassword } from '../server/auth.ts';
 import { getRepository } from '../server/db/index.ts';
 import {
   ImageQuotaLedger,
+  QuotaPersistenceError,
   UnifiedQuotaGovernance,
   defaultQuotaGovernance,
   getDefaultGovernanceConfigs,
@@ -483,9 +484,160 @@ async function run() {
         assert.equal(orCat?.config.verified, true);
         assert.equal(orCat?.config.dailyLimit, 50);
         assert.equal(gemCat?.config.verified, false, 'Verifying OpenRouter must NOT verify Gemini');
+
+        // Diagnostics endpoint enforces RBAC (401 unauth, 403 viewer, 200 admin) and leaks zero secrets
+        const unauthDiag = await fetch(`${base}/api/quota/diagnostics`);
+        assert.equal(unauthDiag.status, 401);
+        const viewerDiag = await fetch(`${base}/api/quota/diagnostics`, {
+          headers: { Cookie: viewerAuth.cookie },
+        });
+        assert.equal(viewerDiag.status, 403);
+
+        process.env.OPENROUTER_API_KEY = 'sk-or-super-secret-value-must-never-leak';
+        delete process.env.GEMINI_API_KEY;
+        const adminDiagRes = await fetch(`${base}/api/quota/diagnostics`, {
+          headers: { Cookie: adminAuth.cookie },
+        });
+        assert.equal(adminDiagRes.status, 200);
+        const diagRaw = await adminDiagRes.text();
+        assert.equal(diagRaw.includes('sk-or-super-secret-value-must-never-leak'), false, 'Diagnostics MUST NOT leak API keys');
+        assert.equal(diagRaw.includes('DATABASE_URL='), false);
+        const diag = JSON.parse(diagRaw) as {
+          runtimeEnvironment: string;
+          persistenceBackend: string;
+          planningCategories: Array<{
+            category: string;
+            verified: boolean;
+            persistedSource: string;
+            runtimeMatchesPersisted: boolean;
+            apiKeyConfigured: boolean;
+            exactBlockReason: string | null;
+          }>;
+        };
+        assert.equal(diag.persistenceBackend, 'file');
+        const dOr = diag.planningCategories.find((c) => c.category === 'openrouter_planning')!;
+        const dGem = diag.planningCategories.find((c) => c.category === 'gemini_planning')!;
+        assert.equal(dOr.verified, true);
+        assert.equal(dOr.persistedSource, 'file');
+        assert.equal(dOr.runtimeMatchesPersisted, true);
+        assert.equal(dOr.apiKeyConfigured, true);
+        assert.equal(dOr.exactBlockReason, null);
+        assert.equal(dGem.verified, false);
+        assert.equal(dGem.apiKeyConfigured, false);
+        assert.equal(dGem.exactBlockReason, 'unverified_limit');
       } finally {
         server.close();
       }
+    });
+
+    await test('Postgres staleness TTL refresh, fail-loud write errors, and sanitized read error diagnostics', async () => {
+      const { pool } = makeInMemoryPgPool();
+      const workerAFile = path.join(tmp, 'pg-worker-a.json');
+      const workerBFile = path.join(tmp, 'pg-worker-b.json');
+
+      const workerA = new UnifiedQuotaGovernance({
+        imageLedger: new ImageQuotaLedger({ filePath: path.join(tmp, 'pg-w-img-a.json'), usePostgres: false }),
+        filePath: workerAFile,
+        usePostgres: true,
+        poolOverride: pool,
+        configCacheTtlMs: 25,
+      });
+      const workerB = new UnifiedQuotaGovernance({
+        imageLedger: new ImageQuotaLedger({ filePath: path.join(tmp, 'pg-w-img-b.json'), usePostgres: false }),
+        filePath: workerBFile,
+        usePostgres: true,
+        poolOverride: pool,
+        configCacheTtlMs: 25,
+      });
+
+      // Worker B initially sees unverified (hydrated & cached)
+      const initialCheck = await workerB.checkAndRecordUsage({
+        category: 'openrouter_planning',
+        provider: 'openrouter-free',
+        units: 1,
+        usageSource: 'estimated_unreported',
+      });
+      assert.equal(initialCheck.allowed, false);
+      assert.equal(initialCheck.reason, 'unverified_limit');
+
+      // Worker A verifies OpenRouter in shared Postgres (separate local JSON file)
+      await workerA.updateCategoryConfig(
+        'openrouter_planning',
+        { dailyLimit: 30, monthlyLimit: 600, verified: true, note: 'Verified by worker A' },
+        'admin-worker-a',
+      );
+
+      // After TTL expires, Worker B MUST pick up the new PG config automatically without restarting
+      await new Promise((r) => setTimeout(r, 40));
+      const afterRefresh = await workerB.checkAndRecordUsage({
+        category: 'openrouter_planning',
+        provider: 'openrouter-free',
+        units: 1,
+        usageSource: 'estimated_unreported',
+      });
+      assert.equal(afterRefresh.allowed, true, 'Worker B must re-hydrate verified config from Postgres after TTL');
+      const bDiag = await workerB.getDiagnostics({ forceRefresh: true });
+      const bOr = bDiag.planningCategories.find((c) => c.category === 'openrouter_planning')!;
+      assert.equal(bOr.persistedSource, 'postgres');
+      assert.equal(bOr.runtimeMatchesPersisted, true);
+      assert.equal(bOr.persistedVerified, true);
+      assert.equal(bOr.persistedDailyLimit, 30);
+
+      // Simulated PG write failure MUST throw QuotaPersistenceError and NOT falsely write verified=true locally
+      const failWriteFile = path.join(tmp, 'pg-write-fail.json');
+      const failingWritePool = {
+        query: async (sql: string) => {
+          if (/INSERT INTO usage_ledger/i.test(sql)) {
+            const e = Object.assign(
+              new Error('password auth failed for postgres://secret:pass@neon.tech/db'),
+              { code: '57P01' },
+            );
+            throw e;
+          }
+          return { rows: [] };
+        },
+      } as unknown as Pool;
+      const failWriteGov = new UnifiedQuotaGovernance({
+        imageLedger: new ImageQuotaLedger({ filePath: path.join(tmp, 'pg-wf-img.json'), usePostgres: false }),
+        filePath: failWriteFile,
+        usePostgres: true,
+        poolOverride: failingWritePool,
+      });
+      await assert.rejects(
+        () =>
+          failWriteGov.updateCategoryConfig(
+            'gemini_planning',
+            { dailyLimit: 20, monthlyLimit: 400, verified: true },
+            'admin-fail',
+          ),
+        (err: unknown) => err instanceof QuotaPersistenceError && err.statusCode === 503,
+      );
+      const wfDiag = await failWriteGov.getDiagnostics({ forceRefresh: true });
+      assert.equal(wfDiag.databaseConnected, false);
+      assert.ok(wfDiag.lastPgWriteError, 'Diagnostics must record sanitized PG write error');
+      assert.equal(wfDiag.lastPgWriteError?.includes('secret:pass'), false, 'DB credentials must be redacted');
+      assert.equal(wfDiag.planningCategories[0].verified, false, 'Failed PG write must NOT leave verified=true in runtime');
+      assert.equal(fs.existsSync(failWriteFile), false, 'Failed PG write must NOT persist verified=true to local disk');
+
+      // Simulated PG read failure records sanitized lastPgReadError and keeps fail-closed behavior
+      const failingReadPool = {
+        query: async () => {
+          throw Object.assign(new Error('connection refused postgres://admin:topsecret@db.internal/app'), {
+            code: 'ECONNREFUSED',
+          });
+        },
+      } as unknown as Pool;
+      const failReadGov = new UnifiedQuotaGovernance({
+        imageLedger: new ImageQuotaLedger({ filePath: path.join(tmp, 'pg-rf-img.json'), usePostgres: false }),
+        filePath: path.join(tmp, 'pg-read-fail.json'),
+        usePostgres: true,
+        poolOverride: failingReadPool,
+      });
+      const rfDiag = await failReadGov.getDiagnostics({ forceRefresh: true });
+      assert.equal(rfDiag.databaseConnected, false);
+      assert.ok(rfDiag.lastPgReadError);
+      assert.equal(rfDiag.lastPgReadError?.includes('topsecret'), false);
+      assert.equal(rfDiag.planningCategories.find((c) => c.category === 'gemini_planning')?.exactBlockReason, 'unverified_limit');
     });
 
     console.log(`\nplanning-quota-verification.test.ts: ${passed}/${passed} checks passed (REAL Express RBAC + REAL file persistence + mocked PG pool & OpenRouter completions).`);

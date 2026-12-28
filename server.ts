@@ -72,6 +72,7 @@ import { FluxWorkersAiProvider, defaultFluxProvider } from './server/engines/ima
 import {
   ImageQuotaLedger,
   QUOTA_CATEGORIES,
+  QuotaPersistenceError,
   UnifiedQuotaGovernance,
   defaultImageQuotaLedger,
   defaultQuotaGovernance,
@@ -4244,6 +4245,16 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ chains: describeActiveFreeTierChains() });
   }));
 
+  app.get(
+    '/api/quota/diagnostics',
+    requireAuth,
+    requireRole('admin'),
+    asyncHandler(async (_req: Request, res: Response) => {
+      const report = await defaultQuotaGovernance.getDiagnostics({ forceRefresh: true });
+      res.json(report);
+    }),
+  );
+
   app.patch(
     '/api/quota/governance',
     requireAuth,
@@ -4253,55 +4264,66 @@ export function createApp(options: CreateAppOptions = {}) {
       const actorId = req.authSession!.user.id;
       const governance: UnifiedQuotaGovernance = defaultQuotaGovernance;
 
-      if (typeof body.globalPaused === 'boolean') {
-        await governance.setGlobalPaused(body.globalPaused, actorId);
-      }
-
-      if (typeof body.category === 'string') {
-        const cat = body.category.trim() as QuotaCategory;
-        if (!(QUOTA_CATEGORIES as readonly string[]).includes(cat)) {
-          res.status(400).json({ error: `Invalid quota category: ${cat}` });
-          return;
+      try {
+        if (typeof body.globalPaused === 'boolean') {
+          await governance.setGlobalPaused(body.globalPaused, actorId);
         }
-        const dailyLimit =
-          typeof body.dailyLimit === 'number' && Number.isFinite(body.dailyLimit) ? body.dailyLimit : undefined;
-        const monthlyLimit =
-          typeof body.monthlyLimit === 'number' && Number.isFinite(body.monthlyLimit) ? body.monthlyLimit : undefined;
-        const warningThresholdPercent =
-          typeof body.warningThresholdPercent === 'number' && Number.isFinite(body.warningThresholdPercent)
-            ? body.warningThresholdPercent
-            : undefined;
-        const verified = typeof body.verified === 'boolean' ? body.verified : undefined;
 
-        if (verified === true) {
-          const currentSummary = await governance.getSummary(1);
-          const currentCfg = currentSummary.categories.find((c) => c.config.category === cat)?.config;
-          const effDaily = dailyLimit !== undefined ? Math.max(0, Math.floor(dailyLimit)) : (currentCfg?.dailyLimit ?? 0);
-          const effMonthly =
-            monthlyLimit !== undefined ? Math.max(0, Math.floor(monthlyLimit)) : (currentCfg?.monthlyLimit ?? 0);
-          if (effDaily <= 0 && effMonthly <= 0) {
-            res.status(400).json({
-              error: `Cannot verify ${cat} with both daily and monthly limits set to 0. Set a documented positive free-tier cap first.`,
-            });
+        if (typeof body.category === 'string') {
+          const cat = body.category.trim() as QuotaCategory;
+          if (!(QUOTA_CATEGORIES as readonly string[]).includes(cat)) {
+            res.status(400).json({ error: `Invalid quota category: ${cat}` });
             return;
           }
-        }
+          const dailyLimit =
+            typeof body.dailyLimit === 'number' && Number.isFinite(body.dailyLimit) ? body.dailyLimit : undefined;
+          const monthlyLimit =
+            typeof body.monthlyLimit === 'number' && Number.isFinite(body.monthlyLimit) ? body.monthlyLimit : undefined;
+          const warningThresholdPercent =
+            typeof body.warningThresholdPercent === 'number' && Number.isFinite(body.warningThresholdPercent)
+              ? body.warningThresholdPercent
+              : undefined;
+          const verified = typeof body.verified === 'boolean' ? body.verified : undefined;
 
-        await governance.updateCategoryConfig(
-          cat,
-          {
-            dailyLimit,
-            monthlyLimit,
-            warningThresholdPercent,
-            paused: typeof body.paused === 'boolean' ? body.paused : undefined,
-            verified,
-            note: typeof body.note === 'string' ? safeString(body.note, 400) : undefined,
-          },
-          actorId,
-        );
+          if (verified === true) {
+            const currentSummary = await governance.getSummary(1, { forceRefresh: true });
+            const currentCfg = currentSummary.categories.find((c) => c.config.category === cat)?.config;
+            const effDaily = dailyLimit !== undefined ? Math.max(0, Math.floor(dailyLimit)) : (currentCfg?.dailyLimit ?? 0);
+            const effMonthly =
+              monthlyLimit !== undefined ? Math.max(0, Math.floor(monthlyLimit)) : (currentCfg?.monthlyLimit ?? 0);
+            if (effDaily <= 0 && effMonthly <= 0) {
+              res.status(400).json({
+                error: `Cannot verify ${cat} with both daily and monthly limits set to 0. Set a documented positive free-tier cap first.`,
+              });
+              return;
+            }
+          }
+
+          await governance.updateCategoryConfig(
+            cat,
+            {
+              dailyLimit,
+              monthlyLimit,
+              warningThresholdPercent,
+              paused: typeof body.paused === 'boolean' ? body.paused : undefined,
+              verified,
+              note: typeof body.note === 'string' ? safeString(body.note, 400) : undefined,
+            },
+            actorId,
+          );
+        }
+      } catch (err) {
+        if (err instanceof QuotaPersistenceError) {
+          res.status(503).json({
+            error: `Quota governance save failed because PostgreSQL persistence failed: ${err.message}`,
+            code: err.code,
+          });
+          return;
+        }
+        throw err;
       }
 
-      const summary = await governance.getSummary(40);
+      const summary = await governance.getSummary(40, { forceRefresh: true });
       await safeAudit(req, 'quota.governance.update', {
         targetType: 'quota_governance',
         targetId: typeof body.category === 'string' ? safeString(body.category, 64) : 'global',

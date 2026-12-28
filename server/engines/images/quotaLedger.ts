@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool } from 'pg';
-import { getPool } from '../../db/client.ts';
+import { getPool, sanitizeDbError } from '../../db/client.ts';
 import {
   FLUX_MODEL_ID,
   FLUX_PROVIDER_ID,
@@ -747,6 +747,68 @@ export interface QuotaGovernanceSummary {
   recentEvents: GovernanceUsageRecord[];
 }
 
+export class QuotaPersistenceError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'QUOTA_PERSISTENCE_FAILED';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuotaPersistenceError';
+  }
+}
+
+export type PlanningBlockReason =
+  | 'global_paused'
+  | 'category_paused'
+  | 'unverified_limit'
+  | 'daily_limit_reached'
+  | 'monthly_limit_reached'
+  | 'missing_api_key'
+  | null;
+
+export interface QuotaPlanningCategoryDiagnostic {
+  category: 'gemini_planning' | 'openrouter_planning';
+  label: string;
+  provider: string;
+  resetTimezone: 'America/Los_Angeles' | 'UTC';
+  verified: boolean;
+  dailyLimit: number;
+  monthlyLimit: number;
+  dailyUsed: number;
+  monthlyUsed: number;
+  paused: boolean;
+  verifiedAt: string | null;
+  verifiedBy: string | null;
+  updatedAt: string;
+  updatedBy: string | null;
+  apiKeyConfigured: boolean;
+  persistedSource: 'postgres' | 'file' | 'default';
+  persistedVerified: boolean;
+  persistedDailyLimit: number;
+  persistedMonthlyLimit: number;
+  runtimeMatchesPersisted: boolean;
+  exactBlockReason: PlanningBlockReason;
+  exactBlockMessage: string | null;
+}
+
+export interface QuotaDiagnosticsReport {
+  checkedAt: string;
+  runtimeEnvironment: 'production' | 'development' | 'test';
+  persistenceBackend: 'postgres' | 'file';
+  databaseConfigured: boolean;
+  databaseConnected: boolean | null;
+  lastPgReadAt: string | null;
+  lastPgReadError: string | null;
+  lastPgWriteAt: string | null;
+  lastPgWriteError: string | null;
+  pgConfigRowCount: number | null;
+  configCacheTtlMs: number;
+  localConfigFilePath: string;
+  localConfigFileExists: boolean;
+  globalPaused: boolean;
+  planningCategories: QuotaPlanningCategoryDiagnostic[];
+}
+
 export function getDefaultGovernanceConfigs(): Record<QuotaCategory, QuotaCategoryConfig> {
   const now = new Date().toISOString();
   const base = (
@@ -799,20 +861,45 @@ function getGovernanceFilePath(baseLedgerPath?: string): string {
   return path.resolve(process.cwd(), 'data', 'quota-governance.json');
 }
 
+const DEFAULT_PG_CONFIG_CACHE_TTL_MS = 5_000;
+
 export class UnifiedQuotaGovernance {
   private readonly imageLedger: ImageQuotaLedger;
   private readonly filePath: string;
   private readonly usePostgresOverride?: boolean;
   private readonly poolOverride?: Pool;
+  private readonly configCacheTtlMs: number;
   private mutexChain: Promise<unknown> = Promise.resolve();
   private pgHydratedMonth: string | null = null;
-  private pgConfigsHydrated = false;
+  private pgConfigsHydratedAt: number | null = null;
+  private pgEventsHydratedAt: number | null = null;
+  private lastPgReadAt: string | null = null;
+  private lastPgReadError: string | null = null;
+  private lastPgWriteAt: string | null = null;
+  private lastPgWriteError: string | null = null;
+  private pgConfigRowCount: number | null = null;
+  private databaseConnected: boolean | null = null;
+  private lastPersistedConfigSnapshot: Partial<
+    Record<QuotaCategory, { verified: boolean; dailyLimit: number; monthlyLimit: number; source: 'postgres' | 'file' }>
+  > = {};
 
-  constructor(options: { imageLedger?: ImageQuotaLedger; filePath?: string; usePostgres?: boolean; poolOverride?: Pool } = {}) {
+  constructor(
+    options: {
+      imageLedger?: ImageQuotaLedger;
+      filePath?: string;
+      usePostgres?: boolean;
+      poolOverride?: Pool;
+      configCacheTtlMs?: number;
+    } = {},
+  ) {
     this.imageLedger = options.imageLedger ?? defaultImageQuotaLedger;
     this.filePath = options.filePath ?? getGovernanceFilePath();
     this.usePostgresOverride = options.usePostgres;
     this.poolOverride = options.poolOverride;
+    this.configCacheTtlMs =
+      typeof options.configCacheTtlMs === 'number' && Number.isFinite(options.configCacheTtlMs) && options.configCacheTtlMs >= 0
+        ? options.configCacheTtlMs
+        : DEFAULT_PG_CONFIG_CACHE_TTL_MS;
   }
 
   private getActivePool(): Pool {
@@ -852,28 +939,48 @@ export class UnifiedQuotaGovernance {
           createdAt,
         ],
       );
-    } catch {
-      // Non-fatal mirror failure; local state remains persisted.
+      this.lastPgWriteAt = new Date().toISOString();
+      this.lastPgWriteError = null;
+      this.databaseConnected = this.lastPgReadError === null;
+    } catch (err) {
+      const safeMsg = sanitizeDbError(err, 'Failed to persist quota governance configuration to PostgreSQL.');
+      this.lastPgWriteError = safeMsg;
+      this.databaseConnected = false;
+      throw new QuotaPersistenceError(safeMsg);
     }
   }
 
-  private async hydrateFromPostgresIfNeeded(state: GovernanceState, monthUtc: string): Promise<GovernanceState> {
+  private async hydrateFromPostgresIfNeeded(
+    state: GovernanceState,
+    monthUtc: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<GovernanceState> {
     if (!this.isPg()) return state;
-    const needConfigs = !this.pgConfigsHydrated;
-    const needEvents = this.pgHydratedMonth !== monthUtc;
-    if (!needConfigs && !needEvents) return state;
+    const nowMs = Date.now();
+    const force = Boolean(options?.forceRefresh);
+    const configStale =
+      force || this.pgConfigsHydratedAt === null || nowMs - this.pgConfigsHydratedAt >= this.configCacheTtlMs;
+    const eventsStale =
+      force ||
+      this.pgHydratedMonth !== monthUtc ||
+      this.pgEventsHydratedAt === null ||
+      nowMs - this.pgEventsHydratedAt >= this.configCacheTtlMs;
+    if (!configStale && !eventsStale) return state;
 
     try {
       const pool = this.getActivePool();
       let changed = false;
 
-      if (needConfigs) {
+      if (configStale) {
         const cfgRes = await pool.query<{ operation: string; metadata_json: unknown }>(
           `SELECT operation, metadata_json FROM usage_ledger
            WHERE operation LIKE 'governance_config:%'
            ORDER BY created_at ASC, id ASC`,
         );
         const defaults = getDefaultGovernanceConfigs();
+        const nextSnapshot: Partial<
+          Record<QuotaCategory, { verified: boolean; dailyLimit: number; monthlyLimit: number; source: 'postgres' | 'file' }>
+        > = {};
         for (const row of cfgRes.rows) {
           const key = String(row.operation ?? '').slice('governance_config:'.length);
           const meta = row.metadata_json as Record<string, unknown> | null;
@@ -893,6 +1000,7 @@ export class UnifiedQuotaGovernance {
                 ? Math.max(0, Math.floor(meta.monthlyLimit))
                 : prev.monthlyLimit;
             const verifiedRaw = typeof meta.verified === 'boolean' ? meta.verified : prev.verified;
+            const verified = verifiedRaw && (dailyLimit > 0 || monthlyLimit > 0);
             state.categories[cat] = {
               ...defaults[cat],
               ...prev,
@@ -900,15 +1008,18 @@ export class UnifiedQuotaGovernance {
               category: cat,
               dailyLimit,
               monthlyLimit,
-              verified: verifiedRaw && (dailyLimit > 0 || monthlyLimit > 0),
+              verified,
             };
+            nextSnapshot[cat] = { verified, dailyLimit, monthlyLimit, source: 'postgres' };
             changed = true;
           }
         }
-        this.pgConfigsHydrated = true;
+        this.lastPersistedConfigSnapshot = nextSnapshot;
+        this.pgConfigRowCount = cfgRes.rows.length;
+        this.pgConfigsHydratedAt = nowMs;
       }
 
-      if (needEvents) {
+      if (eventsStale) {
         const monthStart = `${monthUtc}-01T00:00:00.000Z`;
         const res = await pool.query<{ metadata_json: unknown }>(
           `SELECT metadata_json FROM usage_ledger
@@ -926,13 +1037,20 @@ export class UnifiedQuotaGovernance {
           changed = true;
         }
         this.pgHydratedMonth = monthUtc;
+        this.pgEventsHydratedAt = nowMs;
       }
+
+      this.lastPgReadAt = new Date().toISOString();
+      this.lastPgReadError = null;
+      this.databaseConnected = this.lastPgWriteError === null;
 
       if (changed) {
         this.saveState(state);
       }
-    } catch {
-      // Fail safe: fall back to local governance JSON if Postgres read is unavailable.
+    } catch (err) {
+      // Fail safe: keep local state / fail-closed defaults, but NEVER silently swallow the error.
+      this.lastPgReadError = sanitizeDbError(err, 'Failed to read quota governance configuration from PostgreSQL.');
+      this.databaseConnected = false;
     }
     return state;
   }
@@ -962,6 +1080,16 @@ export class UnifiedQuotaGovernance {
     }
   }
 
+  private readRawFileCategories(): Partial<Record<QuotaCategory, Partial<QuotaCategoryConfig>>> | null {
+    if (!fs.existsSync(this.filePath)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as Partial<GovernanceState>;
+      return parsed.categories ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   private saveState(state: GovernanceState): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     if (state.events.length > 5000) {
@@ -975,11 +1103,16 @@ export class UnifiedQuotaGovernance {
   public async setGlobalPaused(paused: boolean, actorUserId: string): Promise<boolean> {
     return this.withMutex(async () => {
       const now = new Date().toISOString();
-      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), utcMonthKey(now));
-      state.globalPaused = Boolean(paused);
-      if (!paused) {
-        // Keep individual category pause flags untouched.
-      }
+      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), utcMonthKey(now), { forceRefresh: true });
+      const nextPaused = Boolean(paused);
+      // Persist durably to Postgres FIRST so a failed DB write never leaves local cache lying.
+      await this.persistConfigToPostgres(
+        'global_paused',
+        { globalPaused: nextPaused, updatedAt: now, updatedBy: actorUserId },
+        actorUserId,
+        now,
+      );
+      state.globalPaused = nextPaused;
       state.events.push({
         id: `gov_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
         category: 'gemini_planning',
@@ -991,16 +1124,11 @@ export class UnifiedQuotaGovernance {
         unit: 'requests',
         usageSource: 'provider_reported',
         status: 'succeeded',
-        errorMessage: paused ? 'Global generation paused by admin.' : 'Global generation resumed by admin.',
+        errorMessage: nextPaused ? 'Global generation paused by admin.' : 'Global generation resumed by admin.',
         createdAt: now,
       });
       this.saveState(state);
-      await this.persistConfigToPostgres(
-        'global_paused',
-        { globalPaused: state.globalPaused, updatedAt: now, updatedBy: actorUserId },
-        actorUserId,
-        now,
-      );
+      this.pgConfigsHydratedAt = Date.now();
       return state.globalPaused;
     });
   }
@@ -1019,7 +1147,7 @@ export class UnifiedQuotaGovernance {
   ): Promise<QuotaCategoryConfig> {
     return this.withMutex(async () => {
       const now = new Date().toISOString();
-      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), utcMonthKey(now));
+      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), utcMonthKey(now), { forceRefresh: true });
       const cur = state.categories[category];
       const dailyLimit =
         patch.dailyLimit !== undefined ? Math.max(0, Math.floor(patch.dailyLimit)) : cur.dailyLimit;
@@ -1047,9 +1175,19 @@ export class UnifiedQuotaGovernance {
         updatedAt: now,
         updatedBy: actorUserId,
       };
+      // Persist durably to Postgres FIRST so a failed DB write throws 503 instead of returning fake 200 OK.
+      await this.persistConfigToPostgres(category, updated as unknown as Record<string, unknown>, actorUserId, now);
       state.categories[category] = updated;
       this.saveState(state);
-      await this.persistConfigToPostgres(category, updated as unknown as Record<string, unknown>, actorUserId, now);
+      if (this.isPg()) {
+        this.lastPersistedConfigSnapshot[category] = {
+          verified: updated.verified,
+          dailyLimit: updated.dailyLimit,
+          monthlyLimit: updated.monthlyLimit,
+          source: 'postgres',
+        };
+        this.pgConfigsHydratedAt = Date.now();
+      }
       return updated;
     });
   }
@@ -1090,8 +1228,10 @@ export class UnifiedQuotaGovernance {
               updatedEvent.createdAt,
             ],
           );
-        } catch {
-          // Non-fatal mirror failure; local state remains persisted.
+        } catch (err) {
+          // Non-fatal mirror failure for usage event; record sanitized diagnostic error.
+          this.lastPgWriteError = sanitizeDbError(err, 'Failed to mirror usage event to PostgreSQL.');
+          this.databaseConnected = false;
         }
       }
       return true;
@@ -1248,8 +1388,10 @@ export class UnifiedQuotaGovernance {
               ev.createdAt,
             ],
           );
-        } catch {
-          // Non-fatal mirror failure; local state persisted.
+        } catch (err) {
+          // Non-fatal mirror failure for usage event; record sanitized diagnostic error.
+          this.lastPgWriteError = sanitizeDbError(err, 'Failed to mirror usage event to PostgreSQL.');
+          this.databaseConnected = false;
         }
       }
 
@@ -1264,14 +1406,156 @@ export class UnifiedQuotaGovernance {
     });
   }
 
-  public async getSummary(recentLimit = 40): Promise<QuotaGovernanceSummary> {
+  public async getDiagnostics(options?: { forceRefresh?: boolean }): Promise<QuotaDiagnosticsReport> {
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const dayUtc = utcDayKey(now);
+    const monthUtc = utcMonthKey(now);
+    const forceRefresh = options?.forceRefresh !== false;
+    const isPg = this.isPg();
+
+    const localStateBeforeHydrate = this.loadState();
+    const rawFileCategories = this.readRawFileCategories();
+    const state = await this.hydrateFromPostgresIfNeeded(localStateBeforeHydrate, monthUtc, { forceRefresh });
+
+    const envRaw = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+    const runtimeEnvironment: QuotaDiagnosticsReport['runtimeEnvironment'] =
+      envRaw === 'production' ? 'production' : envRaw === 'test' ? 'test' : 'development';
+    const relativeLocalPath = path.relative(process.cwd(), this.filePath) || 'data/quota-governance.json';
+
+    const planningKeys: Array<'gemini_planning' | 'openrouter_planning'> = [
+      'gemini_planning',
+      'openrouter_planning',
+    ];
+    const defaults = getDefaultGovernanceConfigs();
+
+    const planningCategories: QuotaPlanningCategoryDiagnostic[] = planningKeys.map((category) => {
+      const cfg = state.categories[category];
+      const monthEvents = state.events.filter(
+        (e) =>
+          e.category === category &&
+          utcMonthKey(e.createdAt) === monthUtc &&
+          (e.status === 'succeeded' || e.status === 'reserved' || e.status === 'failed'),
+      );
+      const dailyUsed = monthEvents
+        .filter((e) => utcDayKey(e.createdAt) === dayUtc)
+        .reduce((acc, e) => acc + e.units, 0);
+      const monthlyUsed = monthEvents.reduce((acc, e) => acc + e.units, 0);
+
+      const apiKeyConfigured =
+        category === 'gemini_planning'
+          ? Boolean((process.env.GEMINI_API_KEY ?? '').trim())
+          : Boolean((process.env.OPENROUTER_API_KEY ?? '').trim());
+
+      const pgSnap = this.lastPersistedConfigSnapshot[category];
+      const fileEntry = rawFileCategories?.[category];
+      let persistedSource: 'postgres' | 'file' | 'default' = 'default';
+      let persistedVerified = defaults[category].verified;
+      let persistedDailyLimit = defaults[category].dailyLimit;
+      let persistedMonthlyLimit = defaults[category].monthlyLimit;
+
+      if (isPg && pgSnap && !this.lastPgReadError) {
+        persistedSource = 'postgres';
+        persistedVerified = pgSnap.verified;
+        persistedDailyLimit = pgSnap.dailyLimit;
+        persistedMonthlyLimit = pgSnap.monthlyLimit;
+      } else if (fileEntry && typeof fileEntry === 'object') {
+        persistedSource = 'file';
+        persistedDailyLimit =
+          typeof fileEntry.dailyLimit === 'number' && Number.isFinite(fileEntry.dailyLimit)
+            ? Math.max(0, Math.floor(fileEntry.dailyLimit))
+            : defaults[category].dailyLimit;
+        persistedMonthlyLimit =
+          typeof fileEntry.monthlyLimit === 'number' && Number.isFinite(fileEntry.monthlyLimit)
+            ? Math.max(0, Math.floor(fileEntry.monthlyLimit))
+            : defaults[category].monthlyLimit;
+        persistedVerified =
+          Boolean(fileEntry.verified) && (persistedDailyLimit > 0 || persistedMonthlyLimit > 0);
+      }
+
+      const runtimeMatchesPersisted =
+        cfg.verified === persistedVerified &&
+        cfg.dailyLimit === persistedDailyLimit &&
+        cfg.monthlyLimit === persistedMonthlyLimit;
+
+      let exactBlockReason: PlanningBlockReason = null;
+      let exactBlockMessage: string | null = null;
+      if (state.globalPaused) {
+        exactBlockReason = 'global_paused';
+        exactBlockMessage = 'Global free-tier safety pause is active.';
+      } else if (cfg.paused) {
+        exactBlockReason = 'category_paused';
+        exactBlockMessage = `${cfg.label} is paused by administrator.`;
+      } else if (!cfg.verified || (cfg.dailyLimit <= 0 && cfg.monthlyLimit <= 0)) {
+        exactBlockReason = 'unverified_limit';
+        exactBlockMessage = `${cfg.label} fails closed until free-tier cap is verified in Settings.`;
+      } else if (cfg.dailyLimit > 0 && dailyUsed >= cfg.dailyLimit) {
+        exactBlockReason = 'daily_limit_reached';
+        exactBlockMessage = `${cfg.label} daily free limit reached (${dailyUsed}/${cfg.dailyLimit} ${cfg.unit}).`;
+      } else if (cfg.monthlyLimit > 0 && monthlyUsed >= cfg.monthlyLimit) {
+        exactBlockReason = 'monthly_limit_reached';
+        exactBlockMessage = `${cfg.label} monthly free limit reached (${monthlyUsed}/${cfg.monthlyLimit} ${cfg.unit}).`;
+      } else if (!apiKeyConfigured) {
+        exactBlockReason = 'missing_api_key';
+        exactBlockMessage =
+          category === 'gemini_planning'
+            ? 'GEMINI_API_KEY is not configured in server environment.'
+            : 'OPENROUTER_API_KEY is not configured in server environment.';
+      }
+
+      return {
+        category,
+        label: cfg.label,
+        provider: cfg.provider,
+        resetTimezone: category === 'gemini_planning' ? 'America/Los_Angeles' : 'UTC',
+        verified: cfg.verified,
+        dailyLimit: cfg.dailyLimit,
+        monthlyLimit: cfg.monthlyLimit,
+        dailyUsed,
+        monthlyUsed,
+        paused: cfg.paused,
+        verifiedAt: cfg.verifiedAt ?? null,
+        verifiedBy: cfg.verifiedBy ?? null,
+        updatedAt: cfg.updatedAt,
+        updatedBy: cfg.updatedBy ?? null,
+        apiKeyConfigured,
+        persistedSource,
+        persistedVerified,
+        persistedDailyLimit,
+        persistedMonthlyLimit,
+        runtimeMatchesPersisted,
+        exactBlockReason,
+        exactBlockMessage,
+      };
+    });
+
+    return {
+      checkedAt: now,
+      runtimeEnvironment,
+      persistenceBackend: isPg ? 'postgres' : 'file',
+      databaseConfigured: Boolean((process.env.DATABASE_URL ?? '').trim()),
+      databaseConnected: isPg ? this.databaseConnected : null,
+      lastPgReadAt: this.lastPgReadAt,
+      lastPgReadError: this.lastPgReadError,
+      lastPgWriteAt: this.lastPgWriteAt,
+      lastPgWriteError: this.lastPgWriteError,
+      pgConfigRowCount: this.pgConfigRowCount,
+      configCacheTtlMs: this.configCacheTtlMs,
+      localConfigFilePath: relativeLocalPath,
+      localConfigFileExists: fs.existsSync(this.filePath),
+      globalPaused: state.globalPaused,
+      planningCategories,
+    };
+  }
+
+  public async getSummary(recentLimit = 40, options?: { forceRefresh?: boolean }): Promise<QuotaGovernanceSummary> {
     const nowDate = new Date();
     const now = nowDate.toISOString();
     const dayUtc = utcDayKey(now);
     const monthUtc = utcMonthKey(now);
     const resetsAtDaily = getNextDailyResetUtcIso(nowDate);
     const resetsAtMonthly = getNextMonthlyResetUtcIso(nowDate);
-    const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), monthUtc);
+    const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), monthUtc, options);
     const imgSummary = await this.imageLedger.getSummary(50);
 
     const warnings: string[] = [];
