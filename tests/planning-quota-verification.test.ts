@@ -213,9 +213,25 @@ async function run() {
       assert.equal(gPg.config.verified, true, 'Gemini verified flag must survive ephemeral container wipe via Postgres');
       assert.equal(gPg.config.dailyLimit, 25);
       assert.equal(gPg.config.verifiedBy, 'admin_pg');
+      assert.equal(gPg.config.note, 'Verified PG Gemini');
+      assert.ok(gPg.config.verifiedAt, 'verifiedAt must survive restart via Postgres');
       assert.equal(oPg.config.verified, true, 'OpenRouter verified flag must survive ephemeral container wipe via Postgres');
       assert.equal(oPg.config.dailyLimit, 40);
+      assert.equal(oPg.config.note, 'Verified PG OpenRouter');
       assert.equal(oPg.dailyUsed, 1, 'Finalized OpenRouter usage must survive ephemeral container wipe via Postgres');
+
+      const diagAfterRestart = await pgInstanceAfterRestart.getDiagnostics({ forceRefresh: true });
+      const dGemRestart = diagAfterRestart.planningCategories.find((c) => c.category === 'gemini_planning')!;
+      const dOrRestart = diagAfterRestart.planningCategories.find((c) => c.category === 'openrouter_planning')!;
+      assert.equal(dGemRestart.persistedSource, 'postgres');
+      assert.equal(dGemRestart.verified, true);
+      assert.equal(dGemRestart.note, 'Verified PG Gemini');
+      assert.ok(dGemRestart.verifiedAt);
+      assert.equal(dGemRestart.runtimeMatchesPersisted, true);
+      assert.equal(dOrRestart.persistedSource, 'postgres');
+      assert.equal(dOrRestart.verified, true);
+      assert.equal(dOrRestart.note, 'Verified PG OpenRouter');
+      assert.equal(dOrRestart.runtimeMatchesPersisted, true);
     });
 
     await test('story_script enforces unverified block, verified pass, Gemini->OpenRouter fallback, OpenRouter exhaustion pause, and paid model block', async () => {
@@ -511,6 +527,7 @@ async function run() {
             persistedSource: string;
             runtimeMatchesPersisted: boolean;
             apiKeyConfigured: boolean;
+            note: string;
             exactBlockReason: string | null;
           }>;
         };
@@ -518,6 +535,7 @@ async function run() {
         const dOr = diag.planningCategories.find((c) => c.category === 'openrouter_planning')!;
         const dGem = diag.planningCategories.find((c) => c.category === 'gemini_planning')!;
         assert.equal(dOr.verified, true);
+        assert.equal(dOr.note, 'Verified via admin API test');
         assert.equal(dOr.persistedSource, 'file');
         assert.equal(dOr.runtimeMatchesPersisted, true);
         assert.equal(dOr.apiKeyConfigured, true);

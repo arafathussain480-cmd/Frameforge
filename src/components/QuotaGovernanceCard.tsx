@@ -50,6 +50,19 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
   const [diagnostics, setDiagnostics] = useState<QuotaDiagnosticsReport | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
+  const [diagBusyCategory, setDiagBusyCategory] = useState<string | null>(null);
+  const [diagCategoryMessage, setDiagCategoryMessage] = useState<
+    Record<string, { tone: 'success' | 'error'; text: string } | null>
+  >({});
+  const [diagForms, setDiagForms] = useState<
+    Record<
+      'gemini_planning' | 'openrouter_planning',
+      { dailyLimit: string; monthlyLimit: string; note: string; confirmed: boolean }
+    >
+  >({
+    gemini_planning: { dailyLimit: '50', monthlyLimit: '1000', note: '', confirmed: false },
+    openrouter_planning: { dailyLimit: '50', monthlyLimit: '1000', note: '', confirmed: false },
+  });
   const [storySteps, setStorySteps] = useState<FallbackChainStep[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyCategory, setBusyCategory] = useState<string | null>(null);
@@ -62,17 +75,109 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
   const [editNote, setEditNote] = useState<string>('');
   const [editConfirmed, setEditConfirmed] = useState<boolean>(false);
 
-  const loadDiagnostics = async () => {
+  const syncDiagForms = (report: QuotaDiagnosticsReport, resetCategory?: 'gemini_planning' | 'openrouter_planning') => {
+    setDiagForms((prev) => {
+      const next = { ...prev };
+      for (const cat of report.planningCategories) {
+        if (!resetCategory || resetCategory === cat.category) {
+          next[cat.category] = {
+            dailyLimit: String(cat.dailyLimit),
+            monthlyLimit: String(cat.monthlyLimit),
+            note: cat.note ?? '',
+            confirmed: Boolean(cat.verified),
+          };
+        }
+      }
+      return next;
+    });
+  };
+
+  const loadDiagnostics = async (resetCategory?: 'gemini_planning' | 'openrouter_planning') => {
     if (!isAdmin) return;
     setDiagLoading(true);
     setDiagError(null);
     try {
       const report = await api.getQuotaDiagnostics();
       setDiagnostics(report);
+      syncDiagForms(report, resetCategory);
     } catch (err) {
       setDiagError(err instanceof Error ? err.message : 'Unable to load diagnostics.');
     } finally {
       setDiagLoading(false);
+    }
+  };
+
+  const saveDiagnosticVerification = async (
+    category: 'gemini_planning' | 'openrouter_planning',
+    label: string,
+    overrideVerified?: boolean,
+  ) => {
+    if (!isAdmin) return;
+    const form = diagForms[category];
+    const dailyLimit = Math.max(0, Math.floor(Number(form.dailyLimit) || 0));
+    const monthlyLimit = Math.max(0, Math.floor(Number(form.monthlyLimit) || 0));
+    const verified = overrideVerified !== undefined ? overrideVerified : true;
+
+    if (verified) {
+      if (!form.confirmed) {
+        setDiagCategoryMessage((prev) => ({
+          ...prev,
+          [category]: {
+            tone: 'error',
+            text: `Check the confirmation box before verifying ${label}.`,
+          },
+        }));
+        return;
+      }
+      if (dailyLimit <= 0 && monthlyLimit <= 0) {
+        setDiagCategoryMessage((prev) => ({
+          ...prev,
+          [category]: {
+            tone: 'error',
+            text: `Enter a positive daily or monthly free-tier cap before verifying ${label}.`,
+          },
+        }));
+        return;
+      }
+    }
+
+    setDiagBusyCategory(category);
+    setDiagCategoryMessage((prev) => ({ ...prev, [category]: null }));
+    try {
+      await api.updateQuotaGovernance({
+        category,
+        dailyLimit,
+        monthlyLimit,
+        verified,
+        note: form.note.trim(),
+      });
+      const [govRes, diagRes] = await Promise.all([
+        api.getQuotaGovernance(),
+        api.getQuotaDiagnostics(),
+      ]);
+      setGovernance(govRes);
+      setDiagnostics(diagRes);
+      syncDiagForms(diagRes, category);
+      setDiagCategoryMessage((prev) => ({
+        ...prev,
+        [category]: {
+          tone: 'success',
+          text: verified
+            ? `Saved & verified ${label} (${dailyLimit.toLocaleString()}/day, ${monthlyLimit.toLocaleString()}/mo).`
+            : `Marked ${label} unverified (fail-closed).`,
+        },
+      }));
+    } catch (err) {
+      setDiagCategoryMessage((prev) => ({
+        ...prev,
+        [category]: {
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Failed to save verification.',
+        },
+      }));
+      void loadDiagnostics();
+    } finally {
+      setDiagBusyCategory(null);
     }
   };
 
@@ -609,52 +714,168 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
                   )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {diagnostics.planningCategories.map((cat) => (
-                      <div
-                        key={cat.category}
-                        className="p-3 rounded border border-[#202630] bg-[#12161B] space-y-1.5 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-[#F8FAFC]">{cat.label}</span>
-                          <StatusText
-                            label={cat.verified ? 'VERIFIED' : 'UNVERIFIED'}
-                            tone={cat.verified ? 'success' : 'warning'}
-                          />
-                        </div>
-                        <div className="text-[#CBD5E1] tabular-nums">
-                          Runtime caps: {cat.dailyLimit}/day, {cat.monthlyLimit}/mo (used {cat.dailyUsed}/{cat.monthlyUsed})
-                        </div>
-                        <div className="text-[#94A3B8] tabular-nums">
-                          Persisted ({cat.persistedSource}): {cat.persistedVerified ? 'verified' : 'unverified'},{' '}
-                          {cat.persistedDailyLimit}/day, {cat.persistedMonthlyLimit}/mo
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[#94A3B8]">
-                          <span>
-                            Runtime matches persisted:{' '}
-                            <span className={cat.runtimeMatchesPersisted ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'}>
-                              {cat.runtimeMatchesPersisted ? 'Yes' : 'NO (mismatch)'}
+                    {diagnostics.planningCategories.map((cat) => {
+                      const form = diagForms[cat.category];
+                      const catMsg = diagCategoryMessage[cat.category];
+                      const isBusy = diagBusyCategory === cat.category;
+                      const tzLabel = cat.resetTimezone === 'America/Los_Angeles' ? 'PT' : 'UTC';
+                      return (
+                        <div
+                          key={cat.category}
+                          className="p-3 rounded border border-[#202630] bg-[#12161B] space-y-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[#F8FAFC]">{cat.label}</span>
+                            <StatusText
+                              label={cat.verified ? 'VERIFIED' : 'UNVERIFIED'}
+                              tone={cat.verified ? 'success' : 'warning'}
+                            />
+                          </div>
+                          <div className="text-[#CBD5E1] tabular-nums">
+                            Runtime caps: {cat.dailyLimit}/day, {cat.monthlyLimit}/mo (used {cat.dailyUsed}/{cat.monthlyUsed})
+                          </div>
+                          <div className="text-[#94A3B8] tabular-nums">
+                            Persisted ({cat.persistedSource}): {cat.persistedVerified ? 'verified' : 'unverified'},{' '}
+                            {cat.persistedDailyLimit}/day, {cat.persistedMonthlyLimit}/mo
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[#94A3B8]">
+                            <span>
+                              Runtime matches persisted:{' '}
+                              <span className={cat.runtimeMatchesPersisted ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'}>
+                                {cat.runtimeMatchesPersisted ? 'Yes' : 'NO (mismatch)'}
+                              </span>
                             </span>
-                          </span>
-                          <span>
-                            API key:{' '}
-                            <span className={cat.apiKeyConfigured ? 'text-[#6EE7B7]' : 'text-[#FCD34D]'}>
-                              {cat.apiKeyConfigured ? 'configured' : 'missing'}
+                            <span>
+                              API key:{' '}
+                              <span className={cat.apiKeyConfigured ? 'text-[#6EE7B7]' : 'text-[#FCD34D]'}>
+                                {cat.apiKeyConfigured ? 'configured' : 'missing'}
+                              </span>
                             </span>
-                          </span>
+                          </div>
+                          <div className="text-[#64748B]">
+                            Last verified:{' '}
+                            {cat.verifiedAt
+                              ? `${cat.verifiedAt.slice(0, 19).replace('T', ' ')} UTC${cat.verifiedBy ? ` by ${cat.verifiedBy}` : ''}`
+                              : 'Never'}
+                          </div>
+                          <div className={cat.exactBlockReason ? 'text-[#FCD34D]' : 'text-[#6EE7B7]'}>
+                            {cat.exactBlockReason
+                              ? `Block reason (${cat.exactBlockReason}): ${cat.exactBlockMessage}`
+                              : 'Ready: verified quota & API key configured.'}
+                          </div>
+
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void saveDiagnosticVerification(cat.category, cat.label, true);
+                            }}
+                            className="pt-2 mt-1 border-t border-[#202630] space-y-2"
+                          >
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="space-y-0.5">
+                                <span className="block text-[10px] text-[#94A3B8]">
+                                  Daily cap (req, {tzLabel} reset)
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  aria-label={`${cat.label} daily cap`}
+                                  value={form.dailyLimit}
+                                  onChange={(e) =>
+                                    setDiagForms((prev) => ({
+                                      ...prev,
+                                      [cat.category]: { ...prev[cat.category], dailyLimit: e.target.value },
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1 rounded bg-[#0D1014] border border-[#2D3748] text-[11px] text-[#F8FAFC] tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <span className="block text-[10px] text-[#94A3B8]">
+                                  Monthly cap (req, UTC)
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  aria-label={`${cat.label} monthly cap`}
+                                  value={form.monthlyLimit}
+                                  onChange={(e) =>
+                                    setDiagForms((prev) => ({
+                                      ...prev,
+                                      [cat.category]: { ...prev[cat.category], monthlyLimit: e.target.value },
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1 rounded bg-[#0D1014] border border-[#2D3748] text-[11px] text-[#F8FAFC] tabular-nums"
+                                />
+                              </label>
+                            </div>
+                            <label className="block space-y-0.5">
+                              <span className="block text-[10px] text-[#94A3B8]">Source note</span>
+                              <input
+                                type="text"
+                                maxLength={400}
+                                aria-label={`${cat.label} source note`}
+                                value={form.note}
+                                onChange={(e) =>
+                                  setDiagForms((prev) => ({
+                                    ...prev,
+                                    [cat.category]: { ...prev[cat.category], note: e.target.value },
+                                  }))
+                                }
+                                placeholder={`e.g. Checked live ${cat.provider} dashboard`}
+                                className="w-full px-2 py-1 rounded bg-[#0D1014] border border-[#2D3748] text-[11px] text-[#F8FAFC]"
+                              />
+                            </label>
+                            <label className="flex items-start gap-1.5 text-[10px] text-[#CBD5E1] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={form.confirmed}
+                                onChange={(e) =>
+                                  setDiagForms((prev) => ({
+                                    ...prev,
+                                    [cat.category]: { ...prev[cat.category], confirmed: e.target.checked },
+                                  }))
+                                }
+                                className="mt-0.5 accent-[#10B981]"
+                              />
+                              <span>
+                                I confirmed these free-tier caps in the live {cat.provider} dashboard/docs.
+                              </span>
+                            </label>
+                            {catMsg && (
+                              <p
+                                className={`text-[10px] ${
+                                  catMsg.tone === 'success' ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'
+                                }`}
+                              >
+                                {catMsg.text}
+                              </p>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="submit"
+                                disabled={isBusy}
+                                className="px-2.5 py-1 rounded bg-[#10B981] hover:bg-[#059669] text-[#052E16] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                {isBusy ? 'Saving...' : 'Save & Verify'}
+                              </button>
+                              {cat.verified && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void saveDiagnosticVerification(cat.category, cat.label, false)}
+                                  className="px-2.5 py-1 rounded bg-[#1E2530] hover:bg-[#273140] text-[#FCD34D] text-[11px] cursor-pointer disabled:opacity-50"
+                                >
+                                  Mark Unverified
+                                </button>
+                              )}
+                            </div>
+                          </form>
                         </div>
-                        <div className="text-[#64748B]">
-                          Last verified:{' '}
-                          {cat.verifiedAt
-                            ? `${cat.verifiedAt.slice(0, 19).replace('T', ' ')} UTC${cat.verifiedBy ? ` by ${cat.verifiedBy}` : ''}`
-                            : 'Never'}
-                        </div>
-                        <div className={cat.exactBlockReason ? 'text-[#FCD34D]' : 'text-[#6EE7B7]'}>
-                          {cat.exactBlockReason
-                            ? `Block reason (${cat.exactBlockReason}): ${cat.exactBlockMessage}`
-                            : 'Ready: verified quota & API key configured.'}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </>
               )}

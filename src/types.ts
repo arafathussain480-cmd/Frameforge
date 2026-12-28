@@ -1126,6 +1126,7 @@ export interface QuotaPlanningCategoryDiagnostic {
   verifiedBy: string | null;
   updatedAt: string;
   updatedBy: string | null;
+  note: string;
   apiKeyConfigured: boolean;
   persistedSource: 'postgres' | 'file' | 'default';
   persistedVerified: boolean;
