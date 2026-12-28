@@ -5,6 +5,19 @@ import {
   solveCharacterMotion,
   type CharacterFramePose,
 } from './motionSolver.ts';
+import {
+  resolveCharacterPartAsset,
+  resolveCharacterVisemeAsset,
+} from './rigs/rig-v2/characterRigSchema.ts';
+import {
+  isIndoorEnvironmentType,
+  resolveEnvironmentLayerAsset,
+  resolveEnvironmentTypeFromScene,
+  resolveLightingPreset,
+  resolveParallaxDepths,
+} from './environments/environmentSchema.ts';
+import { resolveCharacterPropInteraction } from './environments/propLibrary.ts';
+import { buildWeatherEffectsXml } from './environments/environmentArtwork.ts';
 import type {
   BackgroundPreset,
   CharacterDesign,
@@ -138,13 +151,16 @@ function backgroundPaletteV1(preset: BackgroundPreset): {
 function browAngleForExpressionV1(expression: CharacterExpression): { left: number; right: number; mouthTilt: number } {
   switch (expression) {
     case 'happy':
+    case 'excited':
       return { left: -8, right: 8, mouthTilt: 0 };
     case 'sad':
+    case 'afraid':
       return { left: 16, right: -16, mouthTilt: 0 };
     case 'angry':
       return { left: -20, right: 20, mouthTilt: 4 };
     case 'surprised':
       return { left: -12, right: 12, mouthTilt: 0 };
+    case 'confused':
     case 'thinking':
       return { left: 10, right: -6, mouthTilt: -6 };
     case 'neutral':
@@ -580,71 +596,28 @@ interface TimeOfDayGrade {
   windowLightHex: string;
 }
 
-function resolveTimeOfDayGrade(timeOfDay: SceneSpec['timeOfDay'], overrideTint?: string): TimeOfDayGrade {
-  const base: TimeOfDayGrade = (() => {
-    switch (timeOfDay) {
-      case 'morning':
-        return {
-          skyTop: '#2563EB',
-          skyBottom: '#FDE68A',
-          celestialHex: '#FEF08A',
-          celestialY: 0.95,
-          overlayHex: '#FDBA74',
-          overlayAlpha: 0.08,
-          showStars: false,
-          showClouds: true,
-          windowLightHex: '#FEF3C7',
-        };
-      case 'dusk':
-        return {
-          skyTop: '#312E81',
-          skyBottom: '#F97316',
-          celestialHex: '#FB923C',
-          celestialY: 0.52,
-          overlayHex: '#7C2D12',
-          overlayAlpha: 0.14,
-          showStars: true,
-          showClouds: true,
-          windowLightHex: '#FDBA74',
-        };
-      case 'night':
-        return {
-          skyTop: '#020617',
-          skyBottom: '#1E293B',
-          celestialHex: '#E2E8F0',
-          celestialY: 1.48,
-          overlayHex: '#0F172A',
-          overlayAlpha: 0.24,
-          showStars: true,
-          showClouds: false,
-          windowLightHex: '#FDE047',
-        };
-      case 'day':
-      default:
-        return {
-          skyTop: '#2563EB',
-          skyBottom: '#BAE6FD',
-          celestialHex: '#FACC15',
-          celestialY: 1.42,
-          overlayHex: '#FFFFFF',
-          overlayAlpha: 0.0,
-          showStars: false,
-          showClouds: true,
-          windowLightHex: '#E0F2FE',
-        };
-    }
-  })();
-
-  if (overrideTint && /^#[0-9a-fA-F]{6}$/.test(overrideTint.trim())) {
-    return { ...base, overlayHex: overrideTint.trim(), overlayAlpha: Math.max(base.overlayAlpha, 0.12) };
-  }
-  return base;
+function resolveTimeOfDayGrade(
+  timeOfDay: SceneSpec['timeOfDay'],
+  overrideTint?: string,
+  ambientIntensity?: number,
+): TimeOfDayGrade {
+  const preset = resolveLightingPreset(timeOfDay, overrideTint, ambientIntensity);
+  return {
+    skyTop: preset.skyTop,
+    skyBottom: preset.skyBottom,
+    celestialHex: preset.celestialHex,
+    celestialY: preset.celestialY,
+    overlayHex: preset.ambientHex,
+    overlayAlpha: preset.ambientAlpha,
+    showStars: preset.showStars,
+    showClouds: preset.showClouds,
+    windowLightHex: preset.windowLightHex,
+  };
 }
 
 function isIndoorScene(scene: SceneSpec): boolean {
-  if (scene.environmentSpec?.kind === 'indoor') return true;
-  if (scene.environmentSpec?.kind === 'outdoor') return false;
-  return scene.backgroundPreset === 'cozy_room' || scene.backgroundPreset === 'classroom';
+  const envType = resolveEnvironmentTypeFromScene(scene);
+  return isIndoorEnvironmentType(envType, scene.environmentSpec);
 }
 
 interface CameraSample {
@@ -747,12 +720,18 @@ function expressionRigParams(expr: CharacterExpression): {
   switch (expr) {
     case 'happy':
       return { browLeftDeg: -10, browRightDeg: 10, browOffsetY: 0.025, eyelidTopY: 0.055, mouthTiltDeg: 0, eyeScaleY: 0.92 };
+    case 'excited':
+      return { browLeftDeg: -14, browRightDeg: 14, browOffsetY: 0.048, eyelidTopY: 0.072, mouthTiltDeg: 2, eyeScaleY: 1.12 };
     case 'sad':
       return { browLeftDeg: 18, browRightDeg: -18, browOffsetY: 0.015, eyelidTopY: 0.032, mouthTiltDeg: -6, eyeScaleY: 0.85 };
+    case 'afraid':
+      return { browLeftDeg: 22, browRightDeg: -22, browOffsetY: 0.046, eyelidTopY: 0.078, mouthTiltDeg: -5, eyeScaleY: 1.18 };
     case 'angry':
       return { browLeftDeg: -22, browRightDeg: 22, browOffsetY: -0.022, eyelidTopY: 0.024, mouthTiltDeg: 5, eyeScaleY: 0.78 };
     case 'surprised':
       return { browLeftDeg: -14, browRightDeg: 14, browOffsetY: 0.055, eyelidTopY: 0.075, mouthTiltDeg: 0, eyeScaleY: 1.15 };
+    case 'confused':
+      return { browLeftDeg: 14, browRightDeg: -12, browOffsetY: 0.018, eyelidTopY: 0.042, mouthTiltDeg: -7, eyeScaleY: 0.94 };
     case 'thinking':
       return { browLeftDeg: 11, browRightDeg: -8, browOffsetY: 0.012, eyelidTopY: 0.038, mouthTiltDeg: -5, eyeScaleY: 0.90 };
     case 'neutral':
@@ -762,12 +741,13 @@ function expressionRigParams(expr: CharacterExpression): {
 }
 
 function buildEightVisemeSwitchXml(
-  charId: string,
+  design: CharacterDesign,
   endFrame: number,
   cues: LipSyncCue[],
   lipHex = '#7F1D1D',
   mouthTiltDeg = 0,
 ): string {
+  const charId = design.id;
   const charCues = cues
     .filter((c) => c.speakerId === charId && c.startFrame <= endFrame)
     .sort((a, b) => a.startFrame - b.startFrame);
@@ -786,7 +766,6 @@ function buildEightVisemeSwitchXml(
   }
   waypoints.push({ frame: endFrame, layerName: 'viseme_closed' });
 
-  // Deduplicate waypoints with identical frame index (last cue wins).
   const byFrame = new Map<number, string>();
   for (const wp of waypoints) byFrame.set(wp.frame, wp.layerName);
   const sortedWp = Array.from(byFrame.entries())
@@ -797,24 +776,25 @@ function buildEightVisemeSwitchXml(
     )
     .join('');
 
-  const visemeLayers = [
-    // 1. closed — soft resting mouth line
-    `<layer type="group" active="true" version="0.1" desc="viseme_closed"><param name="canvas"><canvas>${rectLayer('ClosedLip', lipHex, -0.075, 0.008, 0.075, -0.008)}</canvas></param></layer>`,
-    // 2. mbp — pressed bilabial lips
-    `<layer type="group" active="true" version="0.1" desc="viseme_mbp"><param name="canvas"><canvas>${rectLayer('PressedLip', '#4C0519', -0.088, 0.011, 0.088, -0.011)}</canvas></param></layer>`,
-    // 3. fv — upper teeth resting on lower lip
-    `<layer type="group" active="true" version="0.1" desc="viseme_fv"><param name="canvas"><canvas>${rectLayer('FvCavity', lipHex, -0.072, 0.018, 0.072, -0.022)}${rectLayer('FvTeeth', '#FFFFFF', -0.060, 0.016, 0.060, -0.004)}</canvas></param></layer>`,
-    // 4. oo — tight rounded small O
-    `<layer type="group" active="true" version="0.1" desc="viseme_oo"><param name="canvas"><canvas>${circleLayer('OoOuter', lipHex, 0, 0, 0.044)}${circleLayer('OoInner', '#450A0A', 0, -0.003, 0.026)}</canvas></param></layer>`,
-    // 5. oh — taller open O with subtle tongue hint
-    `<layer type="group" active="true" version="0.1" desc="viseme_oh"><param name="canvas"><canvas>${circleLayer('OhOuter', lipHex, 0, 0, 0.064)}${circleLayer('OhInner', '#450A0A', 0, -0.004, 0.044)}${circleLayer('OhTongue', '#FB7185', 0, -0.028, 0.022)}</canvas></param></layer>`,
-    // 6. ee — wide horizontal mouth showing teeth strip
-    `<layer type="group" active="true" version="0.1" desc="viseme_ee"><param name="canvas"><canvas>${rectLayer('EeOuter', lipHex, -0.105, 0.028, 0.105, -0.028)}${rectLayer('EeTeethTop', '#FFFFFF', -0.090, 0.022, 0.090, 0.004)}${rectLayer('EeTeethBot', '#F1F5F9', -0.088, -0.004, 0.088, -0.020)}</canvas></param></layer>`,
-    // 7. wide — broad open grin with teeth and tongue
-    `<layer type="group" active="true" version="0.1" desc="viseme_wide"><param name="canvas"><canvas>${rectLayer('WideOuter', '#450A0A', -0.112, 0.042, 0.112, -0.048)}${rectLayer('WideTeeth', '#FFFFFF', -0.096, 0.038, 0.096, 0.012)}${circleLayer('WideTongue', '#FB7185', 0, -0.028, 0.038)}</canvas></param></layer>`,
-    // 8. ah — tall open jaw cavity with upper teeth and tongue
-    `<layer type="group" active="true" version="0.1" desc="viseme_ah"><param name="canvas"><canvas>${rectLayer('AhOuter', '#450A0A', -0.088, 0.056, 0.088, -0.068)}${rectLayer('AhTeeth', '#FFFFFF', -0.074, 0.050, 0.074, 0.022)}${circleLayer('AhTongue', '#FB7185', 0, -0.036, 0.044)}</canvas></param></layer>`,
-  ];
+  const fallbackVisemeArtwork: Record<MouthViseme, string> = {
+    closed: rectLayer('ClosedLip', lipHex, -0.075, 0.008, 0.075, -0.008),
+    mbp: rectLayer('PressedLip', '#4C0519', -0.088, 0.011, 0.088, -0.011),
+    fv: `${rectLayer('FvCavity', lipHex, -0.072, 0.018, 0.072, -0.022)}${rectLayer('FvTeeth', '#FFFFFF', -0.060, 0.016, 0.060, -0.004)}`,
+    oo: `${circleLayer('OoOuter', lipHex, 0, 0, 0.044)}${circleLayer('OoInner', '#450A0A', 0, -0.003, 0.026)}`,
+    oh: `${circleLayer('OhOuter', lipHex, 0, 0, 0.064)}${circleLayer('OhInner', '#450A0A', 0, -0.004, 0.044)}${circleLayer('OhTongue', '#FB7185', 0, -0.028, 0.022)}`,
+    ee: `${rectLayer('EeOuter', lipHex, -0.105, 0.028, 0.105, -0.028)}${rectLayer('EeTeethTop', '#FFFFFF', -0.090, 0.022, 0.090, 0.004)}${rectLayer('EeTeethBot', '#F1F5F9', -0.088, -0.004, 0.088, -0.020)}`,
+    wide: `${rectLayer('WideOuter', '#450A0A', -0.112, 0.042, 0.112, -0.048)}${rectLayer('WideTeeth', '#FFFFFF', -0.096, 0.038, 0.096, 0.012)}${circleLayer('WideTongue', '#FB7185', 0, -0.028, 0.038)}`,
+    ah: `${rectLayer('AhOuter', '#450A0A', -0.088, 0.056, 0.088, -0.068)}${rectLayer('AhTeeth', '#FFFFFF', -0.074, 0.050, 0.074, 0.022)}${circleLayer('AhTongue', '#FB7185', 0, -0.036, 0.044)}`,
+  };
+
+  // Prefer illustrated SVG mouth artwork from rigAssetPack.visemes when available; fall back safely.
+  const visemeLayers = ALL_VISEMES.map((v) => {
+    const resolved = resolveCharacterVisemeAsset(design.rigAssetPack, v);
+    const content = resolved.url
+      ? importImageLayer(`Viseme_${v}_Art`, resolved.url, 0.24, 0, 0)
+      : fallbackVisemeArtwork[v];
+    return `<layer type="group" active="true" version="0.1" desc="viseme_${v}"><param name="canvas"><canvas>${content}</canvas></param></layer>`;
+  });
 
   // Mouth rotation (mouthTiltDeg) is applied ONLY to MouthPivot, never to the Head!
   return `
@@ -844,7 +824,20 @@ function viewGeometryOffsets(view: CharacterViewAngle): {
   earLeftVisible: boolean;
   earRightX: number;
   noseX: number;
+  showFace: boolean;
 } {
+  if (view === 'back') {
+    return {
+      torsoHalfW: 0.32,
+      faceOffsetX: 0,
+      eyeLeftX: -0.1,
+      eyeRightX: 0.1,
+      earLeftVisible: true,
+      earRightX: 0.32,
+      noseX: 0,
+      showFace: false,
+    };
+  }
   if (view === 'profile') {
     return {
       torsoHalfW: 0.22,
@@ -854,6 +847,7 @@ function viewGeometryOffsets(view: CharacterViewAngle): {
       earLeftVisible: false,
       earRightX: -0.22,
       noseX: 0.29,
+      showFace: true,
     };
   }
   if (view === 'three_quarter') {
@@ -865,6 +859,7 @@ function viewGeometryOffsets(view: CharacterViewAngle): {
       earLeftVisible: false,
       earRightX: -0.30,
       noseX: 0.12,
+      showFace: true,
     };
   }
   return {
@@ -875,6 +870,7 @@ function viewGeometryOffsets(view: CharacterViewAngle): {
     earLeftVisible: true,
     earRightX: 0.32,
     noseX: 0.02,
+    showFace: true,
   };
 }
 
@@ -895,18 +891,19 @@ function compileArticulatedLimbXml(params: {
   upperPartUrl?: string;
   lowerPartUrl?: string;
   endPartUrl?: string;
+  endExtraXml?: string;
 }): string {
   const halfT = params.thickness * 0.5;
   const upperVisual = params.upperPartUrl
-    ? importImageLayer(`${params.desc}_UpperAsset`, params.upperPartUrl)
+    ? importImageLayer(`${params.desc}_UpperAsset`, params.upperPartUrl, 0.36, 0, -params.upperLen * 0.5)
     : `${rectLayer(`${params.desc}_UpperSeg`, params.upperHex, -halfT, 0.02, halfT, -params.upperLen)}${circleLayer(`${params.desc}_JointCap`, params.upperHex, 0, 0, halfT * 1.05)}`;
 
   const lowerVisual = params.lowerPartUrl
-    ? importImageLayer(`${params.desc}_LowerAsset`, params.lowerPartUrl)
+    ? importImageLayer(`${params.desc}_LowerAsset`, params.lowerPartUrl, 0.34, 0, -params.lowerLen * 0.5)
     : `${rectLayer(`${params.desc}_LowerSeg`, params.lowerHex, -halfT * 0.9, 0.02, halfT * 0.9, -params.lowerLen)}${circleLayer(`${params.desc}_MidJointCap`, params.lowerHex, 0, 0, halfT * 0.95)}`;
 
   const endVisual = params.endPartUrl
-    ? importImageLayer(`${params.desc}_EndAsset`, params.endPartUrl)
+    ? importImageLayer(`${params.desc}_EndAsset`, params.endPartUrl, 0.24, 0, -0.02)
     : params.endKind === 'hand'
       ? circleLayer(`${params.desc}_Hand`, params.endHex, 0, -0.04, 0.078)
       : rectLayer(`${params.desc}_Foot`, params.endHex, -0.06, 0.03, 0.14, -0.045);
@@ -943,6 +940,7 @@ function compileArticulatedLimbXml(params: {
             </composite></param>
             <param name="canvas"><canvas>
               ${endVisual}
+              ${params.endExtraXml ?? ''}
             </canvas></param>
           </layer>
         </canvas></param>
@@ -956,18 +954,21 @@ function compileCharacterRigLayerV2(
   design: CharacterDesign,
   motion: ReturnType<typeof solveCharacterMotion>,
   endFrame: number,
-  fps: number,
+  _fps: number,
   cues: LipSyncCue[],
+  heldPropXml?: { hand: 'left' | 'right'; xml: string },
 ): { shadowXml: string; characterXml: string } {
   const dims = DEFAULT_RIG_DIMENSIONS;
   const view: CharacterViewAngle = placement.view ?? design.preferredView ?? 'three_quarter';
   const vg = viewGeometryOffsets(view);
   const expr = expressionRigParams(placement.expression);
-  const step = Math.max(1, Math.round(fps / 12)); // Smooth 12Hz keyframe curve interpolated by Synfig
+  const step = Math.max(1, Math.round(_fps / 12)); // Smooth 12Hz keyframe curve interpolated by Synfig
   const sampled = sampleStride(motion.frames, step);
   const rawDesc = `Char_${design.id}_${design.name}`;
   const desc = xmlEscape(rawDesc);
-  const parts = design.rigAssetPack?.partUrls ?? {};
+
+  const partUrl = (part: Parameters<typeof resolveCharacterPartAsset>[2]): string | undefined =>
+    resolveCharacterPartAsset(design.rigAssetPack, view, part).url ?? undefined;
 
   // Separate ground-pinned shadow (NEVER inherits root bounce/jump Y).
   const shadowOffsets = sampled.map((p: CharacterFramePose) => ({
@@ -993,7 +994,7 @@ function compileCharacterRigLayerV2(
     </canvas></param>
   </layer>`;
 
-  // Root transform tracks world X/Y + squash/stretch + facing scale.
+  // Root transform tracks world X/Y + squash/stretch + non-zero facing flip.
   const rootOffsets = sampled.map((p) => ({
     frame: p.frame,
     x: p.rootWorld.x,
@@ -1001,7 +1002,7 @@ function compileCharacterRigLayerV2(
   }));
   const rootScales = sampled.map((p) => ({
     frame: p.frame,
-    x: p.dir * p.bScale * p.squashScaleX,
+    x: p.dir * Math.max(0.18, p.bScale * p.squashScaleX),
     y: p.hScale * p.squashScaleY,
   }));
   const rootAngles = sampled.map((p) => ({
@@ -1020,17 +1021,37 @@ function compileCharacterRigLayerV2(
     frame: p.frame,
     deg: p.garmentSwayDeg,
   }));
+  // Dynamic per-frame expression animation (blinks + emotion shifts across beats).
   const eyeScales = sampled.map((p) => ({
     frame: p.frame,
     x: 1.0,
-    y: clamp(p.eyeOpenScaleY * expr.eyeScaleY, 0.08, 1.25),
+    y: clamp(p.eyeOpenScaleY * expressionRigParams(p.expression).eyeScaleY, 0.08, 1.28),
   }));
   const gazeOffsets = sampled.map((p) => ({
     frame: p.frame,
     x: p.gazeOffset.x,
     y: p.gazeOffset.y,
   }));
+  const browLeftOffsets = sampled.map((p) => ({
+    frame: p.frame,
+    x: vg.eyeLeftX + 0.02,
+    y: 0.145 + expressionRigParams(p.expression).browOffsetY,
+  }));
+  const browLeftAngles = sampled.map((p) => ({
+    frame: p.frame,
+    deg: expressionRigParams(p.expression).browLeftDeg,
+  }));
+  const browRightOffsets = sampled.map((p) => ({
+    frame: p.frame,
+    x: vg.eyeRightX + 0.02,
+    y: 0.145 + expressionRigParams(p.expression).browOffsetY,
+  }));
+  const browRightAngles = sampled.map((p) => ({
+    frame: p.frame,
+    deg: expressionRigParams(p.expression).browRightDeg,
+  }));
 
+  const shoeHex = design.appearance?.shoeColorHex ?? '#1F2937';
   const leftLegXml = compileArticulatedLimbXml({
     desc: `${rawDesc}_LeftLeg`,
     rootX: -dims.hipOffsetX,
@@ -1040,14 +1061,14 @@ function compileCharacterRigLayerV2(
     thickness: 0.145,
     upperHex: design.palette.pantsHex,
     lowerHex: design.palette.pantsHex,
-    endHex: '#1F2937',
+    endHex: shoeHex,
     endKind: 'foot',
     upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftLegIk.upperAngleDeg })),
     lowerAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftLegIk.lowerAngleDeg })),
     endAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftFootAngleDeg })),
-    upperPartUrl: parts.left_thigh,
-    lowerPartUrl: parts.left_shin,
-    endPartUrl: parts.left_foot,
+    upperPartUrl: partUrl('left_thigh'),
+    lowerPartUrl: partUrl('left_shin'),
+    endPartUrl: partUrl('left_foot'),
   });
   const rightLegXml = compileArticulatedLimbXml({
     desc: `${rawDesc}_RightLeg`,
@@ -1058,14 +1079,14 @@ function compileCharacterRigLayerV2(
     thickness: 0.145,
     upperHex: design.palette.pantsHex,
     lowerHex: design.palette.pantsHex,
-    endHex: '#1F2937',
+    endHex: shoeHex,
     endKind: 'foot',
     upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightLegIk.upperAngleDeg })),
     lowerAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightLegIk.lowerAngleDeg })),
     endAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightFootAngleDeg })),
-    upperPartUrl: parts.right_thigh,
-    lowerPartUrl: parts.right_shin,
-    endPartUrl: parts.right_foot,
+    upperPartUrl: partUrl('right_thigh'),
+    lowerPartUrl: partUrl('right_shin'),
+    endPartUrl: partUrl('right_foot'),
   });
   const leftArmXml = compileArticulatedLimbXml({
     desc: `${rawDesc}_LeftArmPivot`,
@@ -1080,9 +1101,10 @@ function compileCharacterRigLayerV2(
     endKind: 'hand',
     upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftArmIk.upperAngleDeg })),
     lowerAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftArmIk.lowerAngleDeg })),
-    upperPartUrl: parts.left_upper_arm,
-    lowerPartUrl: parts.left_forearm,
-    endPartUrl: parts.left_hand,
+    upperPartUrl: partUrl('left_upper_arm'),
+    lowerPartUrl: partUrl('left_forearm'),
+    endPartUrl: partUrl('left_hand'),
+    endExtraXml: heldPropXml?.hand === 'left' ? heldPropXml.xml : undefined,
   });
   const rightArmXml = compileArticulatedLimbXml({
     desc: `${rawDesc}_RightArmPivot`,
@@ -1097,26 +1119,110 @@ function compileCharacterRigLayerV2(
     endKind: 'hand',
     upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightArmIk.upperAngleDeg })),
     lowerAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightArmIk.lowerAngleDeg })),
-    upperPartUrl: parts.right_upper_arm,
-    lowerPartUrl: parts.right_forearm,
-    endPartUrl: parts.right_hand,
+    upperPartUrl: partUrl('right_upper_arm'),
+    lowerPartUrl: partUrl('right_forearm'),
+    endPartUrl: partUrl('right_hand'),
+    endExtraXml: heldPropXml?.hand === 'right' ? heldPropXml.xml : undefined,
   });
 
-  const torsoVisual = parts.torso
-    ? importImageLayer(`${rawDesc}_TorsoAsset`, parts.torso)
+  const pelvisUrl = partUrl('pelvis');
+  const torsoUrl = partUrl('torso');
+  const clothingUrl = partUrl('clothing');
+  const torsoVisual = torsoUrl
+    ? `${pelvisUrl ? importImageLayer(`${rawDesc}_PelvisAsset`, pelvisUrl, 0.44, 0, -0.25) : ''}${importImageLayer(`${rawDesc}_TorsoAsset`, torsoUrl, 0.62, 0, 0.03)}${clothingUrl ? importImageLayer(`${rawDesc}_ClothingAsset`, clothingUrl, 0.62, 0, 0.03) : ''}`
     : `${rectLayer(`${rawDesc}_Pelvis`, design.palette.pantsHex, -vg.torsoHalfW * 0.92, -0.18, vg.torsoHalfW * 0.92, -0.36)}${rectLayer(`${rawDesc}_Torso`, design.palette.shirtHex, -vg.torsoHalfW, 0.32, vg.torsoHalfW, -0.22)}${rectLayer(`${rawDesc}_Collar`, design.palette.accentHex, -vg.torsoHalfW * 0.65, 0.34, vg.torsoHalfW * 0.65, 0.21)}${rectLayer(`${rawDesc}_Belt`, '#1E293B', -vg.torsoHalfW * 0.96, -0.16, vg.torsoHalfW * 0.96, -0.23)}`;
 
-  const headVisual = parts.head
-    ? importImageLayer(`${rawDesc}_HeadAsset`, parts.head)
-    : `${circleLayer('HairBack', design.palette.hairHex, -0.04, 0.08, 0.36)}${view !== 'profile' && vg.earLeftVisible ? circleLayer('EarL', design.palette.skinHex, -0.32, 0.01, 0.075) : ''}${circleLayer('EarR', design.palette.skinHex, vg.earRightX, 0.01, 0.075)}${circleLayer('Face', design.palette.skinHex, vg.faceOffsetX, 0, 0.33)}${circleLayer('CheekL', '#FDA4AF', vg.eyeLeftX - 0.02, -0.07, 0.042, 0.28)}${circleLayer('CheekR', '#FDA4AF', vg.eyeRightX + 0.02, -0.07, 0.042, 0.28)}${circleLayer('Nose', design.palette.skinHex, vg.noseX, -0.04, 0.036)}`;
+  const neckUrl = partUrl('neck');
+  const neckVisual = neckUrl
+    ? importImageLayer(`${rawDesc}_NeckAsset`, neckUrl, 0.26, 0, 0.36)
+    : rectLayer(`${rawDesc}_Neck`, design.palette.skinHex, -0.085, 0.44, 0.085, 0.28);
 
-  const mouthSwitchXml = buildEightVisemeSwitchXml(
-    design.id,
-    endFrame,
-    cues,
-    '#7F1D1D',
-    expr.mouthTiltDeg,
-  );
+  const headUrl = partUrl('head');
+  const faceUrl = partUrl('face');
+  const hairBackUrl = partUrl('hair_back');
+  const hairFrontUrl = partUrl('hair_front');
+  const eyesUrl = partUrl('eyes');
+  const noseUrl = partUrl('nose');
+  const accessoriesUrl = partUrl('accessories');
+
+  const headVisual = (faceUrl ?? headUrl)
+    ? `${hairBackUrl ? importImageLayer(`${rawDesc}_HairBackAsset`, hairBackUrl, 0.72, -0.02, 0.06) : ''}${importImageLayer(`${rawDesc}_HeadAsset`, (faceUrl ?? headUrl)!, 0.68, vg.faceOffsetX, 0)}`
+    : `${circleLayer('HairBack', design.palette.hairHex, -0.04, 0.08, 0.36)}${view !== 'profile' && vg.earLeftVisible ? circleLayer('EarL', design.palette.skinHex, -0.32, 0.01, 0.075) : ''}${circleLayer('EarR', design.palette.skinHex, vg.earRightX, 0.01, 0.075)}${circleLayer('Face', design.palette.skinHex, vg.faceOffsetX, 0, 0.33)}${vg.showFace ? `${circleLayer('CheekL', '#FDA4AF', vg.eyeLeftX - 0.02, -0.07, 0.042, 0.28)}${circleLayer('CheekR', '#FDA4AF', vg.eyeRightX + 0.02, -0.07, 0.042, 0.28)}${noseUrl ? importImageLayer('NoseAsset', noseUrl, 0.20, vg.noseX, -0.04) : circleLayer('Nose', design.palette.skinHex, vg.noseX, -0.04, 0.036)}` : ''}`;
+
+  const mouthSwitchXml = vg.showFace
+    ? buildEightVisemeSwitchXml(design, endFrame, cues, '#7F1D1D', expr.mouthTiltDeg)
+    : '';
+
+  const facialDetailsXml = vg.showFace
+    ? `
+          <!-- Expressive Eyes with Gaze Pupils & Eyelids -->
+          <layer type="group" active="true" version="0.1" desc="Eyes">
+            <param name="transformation"><composite type="transformation">
+              <offset><vector><x>0.020</x><y>0.030</y></vector></offset>
+              <angle><angle value="0.0"/></angle>
+              <skew_angle><angle value="0.0"/></skew_angle>
+              <scale><animated type="vector">${vectorWaypointsXml(eyeScales)}</animated></scale>
+            </composite></param>
+            <param name="canvas"><canvas>
+              ${eyesUrl ? importImageLayer('EyesAsset', eyesUrl, 0.42, (vg.eyeLeftX + vg.eyeRightX) * 0.5, 0) : `${circleLayer('EyeScleraL', '#FFFFFF', vg.eyeLeftX, 0, 0.072)}${circleLayer('EyeScleraR', '#FFFFFF', vg.eyeRightX, 0, 0.072)}`}
+              <layer type="group" active="true" version="0.1" desc="PupilsGaze">
+                <param name="transformation"><composite type="transformation">
+                  <offset><animated type="vector">${vectorWaypointsXml(gazeOffsets)}</animated></offset>
+                  <angle><angle value="0.0"/></angle>
+                  <skew_angle><angle value="0.0"/></skew_angle>
+                  <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
+                </composite></param>
+                <param name="canvas"><canvas>
+                  ${circleLayer('PupilL', design.appearance?.eyeColorHex ?? '#111827', vg.eyeLeftX, 0, 0.038)}
+                  ${circleLayer('HighlightL', '#FFFFFF', vg.eyeLeftX + 0.014, 0.016, 0.012)}
+                  ${circleLayer('PupilR', design.appearance?.eyeColorHex ?? '#111827', vg.eyeRightX, 0, 0.038)}
+                  ${circleLayer('HighlightR', '#FFFFFF', vg.eyeRightX + 0.014, 0.016, 0.012)}
+                </canvas></param>
+              </layer>
+              ${rectLayer('EyelidL', design.palette.skinHex, vg.eyeLeftX - 0.075, 0.088, vg.eyeLeftX + 0.075, expr.eyelidTopY)}
+              ${rectLayer('EyelidR', design.palette.skinHex, vg.eyeRightX - 0.075, 0.088, vg.eyeRightX + 0.075, expr.eyelidTopY)}
+            </canvas></param>
+          </layer>
+          <!-- Animated Expressive Brows -->
+          <layer type="group" active="true" version="0.1" desc="BrowL">
+            <param name="transformation"><composite type="transformation">
+              <offset><animated type="vector">${vectorWaypointsXml(browLeftOffsets)}</animated></offset>
+              <angle><animated type="angle">${angleWaypointsXml(browLeftAngles)}</animated></angle>
+              <skew_angle><angle value="0.0"/></skew_angle>
+              <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
+            </composite></param>
+            <param name="canvas"><canvas>
+              ${rectLayer('BrowLShape', design.palette.hairHex, -0.07, 0.022, 0.07, -0.018)}
+            </canvas></param>
+          </layer>
+          <layer type="group" active="true" version="0.1" desc="BrowR">
+            <param name="transformation"><composite type="transformation">
+              <offset><animated type="vector">${vectorWaypointsXml(browRightOffsets)}</animated></offset>
+              <angle><animated type="angle">${angleWaypointsXml(browRightAngles)}</animated></angle>
+              <skew_angle><angle value="0.0"/></skew_angle>
+              <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
+            </composite></param>
+            <param name="canvas"><canvas>
+              ${rectLayer('BrowRShape', design.palette.hairHex, -0.07, 0.022, 0.07, -0.018)}
+            </canvas></param>
+          </layer>
+          ${mouthSwitchXml}`
+    : '';
+
+  const hairFrontXml = hairFrontUrl
+    ? importImageLayer('HairFrontAsset', hairFrontUrl, 0.66, 0, 0.05)
+    : `${circleLayer('HairCrown', design.palette.hairHex, -0.01, 0.04, 0.27)}${rectLayer('HairBangL', design.palette.hairHex, -0.25, 0.04, -0.04, -0.09)}${rectLayer('HairBangR', design.palette.hairHex, 0.02, 0.03, 0.24, -0.06)}`;
+
+  const backHairOverlayXml =
+    view === 'back'
+      ? hairBackUrl
+        ? importImageLayer(`${rawDesc}_HairBackCover`, hairBackUrl, 0.72, 0, 0.06)
+        : circleLayer(`${rawDesc}_HairBackCover`, design.palette.hairHex, 0, 0.04, 0.36)
+      : '';
+
+  const accessoriesXml = accessoriesUrl
+    ? importImageLayer(`${rawDesc}_AccessoriesAsset`, accessoriesUrl, 0.68, vg.faceOffsetX, 0)
+    : '';
 
   const characterXml = `
   <layer type="group" active="true" version="0.1" desc="${desc}">
@@ -1143,7 +1249,7 @@ function compileCharacterRigLayerV2(
         </canvas></param>
       </layer>
       ${torsoVisual}
-      ${rectLayer(`${rawDesc}_Neck`, design.palette.skinHex, -0.085, 0.44, 0.085, 0.28)}
+      ${neckVisual}
       <!-- Articulated Head (ZERO mouthTilt leakage onto head angle!) -->
       <layer type="group" active="true" version="0.1" desc="${desc}_Head">
         <param name="transformation"><composite type="transformation">
@@ -1154,59 +1260,7 @@ function compileCharacterRigLayerV2(
         </composite></param>
         <param name="canvas"><canvas>
           ${headVisual}
-          <!-- Expressive Eyes with Gaze Pupils & Eyelids -->
-          <layer type="group" active="true" version="0.1" desc="Eyes">
-            <param name="transformation"><composite type="transformation">
-              <offset><vector><x>0.020</x><y>0.030</y></vector></offset>
-              <angle><angle value="0.0"/></angle>
-              <skew_angle><angle value="0.0"/></skew_angle>
-              <scale><animated type="vector">${vectorWaypointsXml(eyeScales)}</animated></scale>
-            </composite></param>
-            <param name="canvas"><canvas>
-              ${circleLayer('EyeScleraL', '#FFFFFF', vg.eyeLeftX, 0, 0.072)}
-              ${circleLayer('EyeScleraR', '#FFFFFF', vg.eyeRightX, 0, 0.072)}
-              <layer type="group" active="true" version="0.1" desc="PupilsGaze">
-                <param name="transformation"><composite type="transformation">
-                  <offset><animated type="vector">${vectorWaypointsXml(gazeOffsets)}</animated></offset>
-                  <angle><angle value="0.0"/></angle>
-                  <skew_angle><angle value="0.0"/></skew_angle>
-                  <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
-                </composite></param>
-                <param name="canvas"><canvas>
-                  ${circleLayer('PupilL', '#111827', vg.eyeLeftX, 0, 0.038)}
-                  ${circleLayer('HighlightL', '#FFFFFF', vg.eyeLeftX + 0.014, 0.016, 0.012)}
-                  ${circleLayer('PupilR', '#111827', vg.eyeRightX, 0, 0.038)}
-                  ${circleLayer('HighlightR', '#FFFFFF', vg.eyeRightX + 0.014, 0.016, 0.012)}
-                </canvas></param>
-              </layer>
-              ${rectLayer('EyelidL', design.palette.skinHex, vg.eyeLeftX - 0.075, 0.088, vg.eyeLeftX + 0.075, expr.eyelidTopY)}
-              ${rectLayer('EyelidR', design.palette.skinHex, vg.eyeRightX - 0.075, 0.088, vg.eyeRightX + 0.075, expr.eyelidTopY)}
-            </canvas></param>
-          </layer>
-          <!-- Expressive Brows -->
-          <layer type="group" active="true" version="0.1" desc="BrowL">
-            <param name="transformation"><composite type="transformation">
-              <offset><vector><x>${(vg.eyeLeftX + 0.02).toFixed(3)}</x><y>${(0.145 + expr.browOffsetY).toFixed(3)}</y></vector></offset>
-              <angle><angle value="${expr.browLeftDeg.toFixed(1)}"/></angle>
-              <skew_angle><angle value="0.0"/></skew_angle>
-              <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
-            </composite></param>
-            <param name="canvas"><canvas>
-              ${rectLayer('BrowLShape', design.palette.hairHex, -0.07, 0.022, 0.07, -0.018)}
-            </canvas></param>
-          </layer>
-          <layer type="group" active="true" version="0.1" desc="BrowR">
-            <param name="transformation"><composite type="transformation">
-              <offset><vector><x>${(vg.eyeRightX + 0.02).toFixed(3)}</x><y>${(0.145 + expr.browOffsetY).toFixed(3)}</y></vector></offset>
-              <angle><angle value="${expr.browRightDeg.toFixed(1)}"/></angle>
-              <skew_angle><angle value="0.0"/></skew_angle>
-              <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
-            </composite></param>
-            <param name="canvas"><canvas>
-              ${rectLayer('BrowRShape', design.palette.hairHex, -0.07, 0.022, 0.07, -0.018)}
-            </canvas></param>
-          </layer>
-          ${mouthSwitchXml}
+          ${facialDetailsXml}
           <!-- Secondary-motion front hair bangs -->
           <layer type="group" active="true" version="0.1" desc="HairFrontSway">
             <param name="transformation"><composite type="transformation">
@@ -1216,11 +1270,11 @@ function compileCharacterRigLayerV2(
               <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
             </composite></param>
             <param name="canvas"><canvas>
-              ${circleLayer('HairCrown', design.palette.hairHex, -0.01, 0.04, 0.27)}
-              ${rectLayer('HairBangL', design.palette.hairHex, -0.25, 0.04, -0.04, -0.09)}
-              ${rectLayer('HairBangR', design.palette.hairHex, 0.02, 0.03, 0.24, -0.06)}
+              ${hairFrontXml}
             </canvas></param>
           </layer>
+          ${backHairOverlayXml}
+          ${accessoriesXml}
         </canvas></param>
       </layer>
       ${rightArmXml}
@@ -1279,11 +1333,21 @@ function buildEnvironmentPlanesV2(
   gradeXml: string;
 } {
   const indoor = isIndoorScene(scene);
-  const tod = resolveTimeOfDayGrade(scene.timeOfDay, scene.environmentSpec?.lightingTintHex);
-  const urls = scene.environmentSpec?.layerAssetUrls ?? {};
+  const tod = resolveTimeOfDayGrade(
+    scene.timeOfDay,
+    scene.environmentSpec?.lightingTintHex,
+    scene.environmentSpec?.ambientIntensity,
+  );
+  const urls = {
+    sky: resolveEnvironmentLayerAsset(scene.environmentSpec, 'sky').url,
+    far: resolveEnvironmentLayerAsset(scene.environmentSpec, 'far').url,
+    mid: resolveEnvironmentLayerAsset(scene.environmentSpec, 'mid').url,
+    ground: resolveEnvironmentLayerAsset(scene.environmentSpec, 'ground').url,
+    foreground: resolveEnvironmentLayerAsset(scene.environmentSpec, 'foreground').url,
+  };
 
   if (indoor) {
-    const isClassroom = scene.backgroundPreset === 'classroom';
+    const isClassroom = scene.backgroundPreset === 'classroom' || scene.environmentSpec?.environmentType === 'classroom';
     const wallTop = isClassroom ? '#CBD5E1' : '#7C5A43';
     const wallBot = isClassroom ? '#E2E8F0' : '#5B4030';
     const floorHex = isClassroom ? '#92400E' : '#452E1E';
@@ -1303,7 +1367,9 @@ function buildEnvironmentPlanesV2(
         ? `${rectLayer('ChalkboardFrame', '#78350F', 0.25, 1.32, 3.05, -0.10)}${rectLayer('ChalkboardSurface', '#14532D', 0.36, 1.21, 2.94, 0.01)}${rectLayer('ChalkTray', '#78350F', 0.22, 0.01, 3.08, -0.10)}${rectLayer('TeacherDeskTop', '#92400E', 1.10, -0.58, 2.75, -0.68)}${rectLayer('TeacherDeskLegL', '#78350F', 1.18, -0.68, 1.30, groundY)}${rectLayer('TeacherDeskLegR', '#78350F', 2.55, -0.68, 2.67, groundY)}`
         : `${rectLayer('BookshelfFrame', '#3E2723', 0.85, 1.25, 2.55, groundY)}${rectLayer('Shelf1', '#5D4037', 0.94, 0.72, 2.46, 0.66)}${rectLayer('Shelf2', '#5D4037', 0.94, 0.14, 2.46, 0.08)}${rectLayer('Shelf3', '#5D4037', 0.94, -0.44, 2.46, -0.50)}${rectLayer('BookA', '#2563EB', 1.04, 1.08, 1.18, 0.72)}${rectLayer('BookB', '#DC2626', 1.22, 1.04, 1.34, 0.72)}${rectLayer('BookC', '#16A34A', 1.52, 0.48, 1.66, 0.14)}${rectLayer('SofaBack', '#B45309', -2.85, -0.22, -0.55, -0.78)}${rectLayer('SofaSeat', '#D97706', -2.92, -0.72, -0.48, -0.96)}`;
 
-    const actorGroundXml = `${rectLayer('IndoorFloor', floorHex, -6.8, groundY + 0.06, 6.8, -3.2)}${rectLayer('FloorPlankLine1', trimHex, -6.8, groundY - 0.18, 6.8, groundY - 0.21, 0.45)}${rectLayer('FloorPlankLine2', trimHex, -6.8, groundY - 0.52, 6.8, groundY - 0.56, 0.45)}`;
+    const actorGroundXml = urls.ground
+      ? importImageLayer('IndoorGroundAsset', urls.ground)
+      : `${rectLayer('IndoorFloor', floorHex, -6.8, groundY + 0.06, 6.8, -3.2)}${rectLayer('FloorPlankLine1', trimHex, -6.8, groundY - 0.18, 6.8, groundY - 0.21, 0.45)}${rectLayer('FloorPlankLine2', trimHex, -6.8, groundY - 0.52, 6.8, groundY - 0.56, 0.45)}`;
 
     const fgXml = urls.foreground
       ? importImageLayer('IndoorFgAsset', urls.foreground)
@@ -1349,7 +1415,9 @@ function buildEnvironmentPlanesV2(
 
   const groundHex = isNightStreet ? '#334155' : isDuskStudio ? '#273244' : isMountain ? '#65A30D' : '#15803D';
   const pathHex = isNightStreet ? '#1E293B' : isMountain ? '#A16207' : '#CA8A04';
-  const actorGroundXml = `${rectLayer('GroundPlane', groundHex, -7.2, groundY + 0.08, 7.2, -3.2)}${rectLayer('WalkPath', pathHex, -7.2, groundY + 0.04, 7.2, groundY - 0.36, isNightStreet ? 0.95 : 0.48)}`;
+  const actorGroundXml = urls.ground
+    ? importImageLayer('OutdoorGroundAsset', urls.ground)
+    : `${rectLayer('GroundPlane', groundHex, -7.2, groundY + 0.08, 7.2, -3.2)}${rectLayer('WalkPath', pathHex, -7.2, groundY + 0.04, 7.2, groundY - 0.36, isNightStreet ? 0.95 : 0.48)}`;
 
   const fgXml = urls.foreground
     ? importImageLayer('OutdoorFgAsset', urls.foreground)
@@ -1363,15 +1431,12 @@ function buildEnvironmentPlanesV2(
 }
 
 /**
- * Phase 1A v2 Synfig compiler (`synfig-rig-v2`):
+ * Phase 1A + Phase 2 + Phase 3 v2 Synfig compiler (`synfig-rig-v2`):
  * - Uses pure-TS deterministic 2-bone IK motionSolver.ts
- * - 5-plane parallax environment (Sky, FarBg, MidBg, Actors, Foreground)
- * - Separate indoor & outdoor scene templates with time-of-day grading
- * - Camera pan, zoom, target tracking, and shake
- * - Ground-pinned contact shadows detached from bounce/jump
- * - Articulated 2-bone legs & BOTH arms independently animated
- * - Gaze-driven expressive eyes/brows + real 8-viseme Synfig <layer type="switch">
- * - Mouth tilt applied ONLY to MouthPivot (never rotates Head)
+ * - Layered character part SVG artwork + 4 view angles + 9 animated expressions + 8 viseme SVGs
+ * - 5-plane parallax environment (Sky, FarBg, MidBg, Actors, Foreground) with configurable speeds
+ * - 17 indoor & outdoor environment templates with 6 time-of-day grades & weather particles
+ * - Reusable prop library & non-duplicating hand-held character-prop interactions
  */
 export function compileSceneToSynfigXmlV2(
   scene: SceneSpec,
@@ -1409,6 +1474,29 @@ export function compileSceneToSynfigXmlV2(
   const camSamples = sampleCameraTrack(scene, endFrame, fps, motionsByCharId);
   const env = buildEnvironmentPlanesV2(scene, endFrame, groundY);
 
+  // Resolve Phase 3 character-to-prop interactions so held props attach to hands and skip world duplication.
+  const sceneProps = scene.environmentSpec?.props ?? [];
+  const heldPropIds = new Set<string>();
+  const openedDoorIds = new Set<string>();
+  const heldPropXmlByCharId = new Map<string, { hand: 'left' | 'right'; xml: string }>();
+  for (const placement of scene.characters) {
+    const resolved = resolveCharacterPropInteraction(placement, sceneProps);
+    if (!resolved) continue;
+    if (resolved.kind === 'open_door') {
+      openedDoorIds.add(resolved.propId);
+    }
+    if (resolved.attachToCharacterHand) {
+      const prop = sceneProps.find((p) => p.id === resolved.propId);
+      if (prop) {
+        heldPropIds.add(prop.id);
+        const xml = prop.assetUrl
+          ? importImageLayer(`HeldProp_${prop.id}`, prop.assetUrl, clamp(prop.scale ?? 0.35, 0.15, 1.0), 0, -0.02)
+          : rectLayer(`HeldProp_${prop.id}_${prop.kind}`, prop.tintHex ?? '#F59E0B', -0.08, 0.08, 0.08, -0.08);
+        heldPropXmlByCharId.set(placement.characterId, { hand: resolved.hand, xml });
+      }
+    }
+  }
+
   const shadowLayers: string[] = [];
   const characterLayers: string[] = [];
   for (const placement of scene.characters) {
@@ -1422,36 +1510,57 @@ export function compileSceneToSynfigXmlV2(
       endFrame,
       fps,
       scene.lipSyncCues ?? [],
+      heldPropXmlByCharId.get(design.id),
     );
     shadowLayers.push(compiled.shadowXml);
     characterLayers.push(compiled.characterXml);
   }
 
-  // Optional props placed cleanly into their designated depth plane.
+  // Optional world props placed cleanly into their designated depth plane.
   const propBucket = { far: [] as string[], mid: [] as string[], actors: [] as string[], foreground: [] as string[] };
-  for (const prop of scene.environmentSpec?.props ?? []) {
+  for (const prop of sceneProps) {
+    if (heldPropIds.has(prop.id) || prop.heldByCharacterId) continue;
     const plane = prop.plane ?? 'mid';
     const px = prop.positionX;
     const py = prop.positionY ?? groundY + 0.25;
     const ps = clamp(prop.scale ?? 1, 0.25, 3.0);
-    const xml = prop.assetUrl
-      ? importImageLayer(`Prop_${prop.id}`, prop.assetUrl, ps, px, py)
-      : rectLayer(`Prop_${prop.id}_${prop.kind}`, '#64748B', px - 0.2 * ps, py + 0.2 * ps, px + 0.2 * ps, py - 0.2 * ps);
+    let xml: string;
+    if (prop.kind === 'door' && openedDoorIds.has(prop.id)) {
+      const openFrame = Math.max(2, Math.min(endFrame, Math.round(endFrame * 0.42)));
+      const closedXml = prop.assetUrl
+        ? importImageLayer(`Prop_${prop.id}_Closed`, prop.assetUrl, ps, px, py)
+        : rectLayer(`Prop_${prop.id}_Closed`, prop.tintHex ?? '#8B5E3C', px - 0.24 * ps, py + 0.48 * ps, px + 0.24 * ps, py - 0.48 * ps);
+      const openXml = `${rectLayer(`Prop_${prop.id}_OpenOpening`, '#0F172A', px - 0.22 * ps, py + 0.46 * ps, px + 0.22 * ps, py - 0.46 * ps)}${rectLayer(`Prop_${prop.id}_OpenLeaf`, prop.tintHex ?? '#A16207', px + 0.12 * ps, py + 0.46 * ps, px + 0.26 * ps, py - 0.46 * ps)}`;
+      xml = `<layer type="switch" active="true" version="0.1" desc="${xmlEscape(`DoorStateSwitch_${prop.id}`)}"><param name="layer_name"><animated type="string"><waypoint time="0f" before="constant" after="constant"><string>door_closed</string></waypoint><waypoint time="${openFrame}f" before="constant" after="constant"><string>door_open</string></waypoint></animated></param><param name="canvas"><canvas><layer type="group" active="true" version="0.1" desc="door_closed"><param name="canvas"><canvas>${closedXml}</canvas></param></layer><layer type="group" active="true" version="0.1" desc="door_open"><param name="canvas"><canvas>${openXml}</canvas></param></layer></canvas></param></layer>`;
+    } else {
+      xml = prop.assetUrl
+        ? importImageLayer(`Prop_${prop.id}`, prop.assetUrl, ps, px, py)
+        : rectLayer(`Prop_${prop.id}_${prop.kind}`, prop.tintHex ?? '#64748B', px - 0.2 * ps, py + 0.2 * ps, px + 0.2 * ps, py - 0.2 * ps);
+    }
     propBucket[plane].push(xml);
   }
 
-  const plane0 = buildParallaxPlaneXml('Plane_0_Sky', camSamples, 0.0, env.skyXml, false, false);
-  const plane1 = buildParallaxPlaneXml('Plane_1_FarBg', camSamples, 0.15, `${env.farXml}\n${propBucket.far.join('\n')}`, true, true);
-  const plane2 = buildParallaxPlaneXml('Plane_2_MidBg', camSamples, 0.45, `${env.midXml}\n${propBucket.mid.join('\n')}`, true, true);
+  const depths = resolveParallaxDepths(scene.environmentSpec?.parallaxDepths);
+  const plane0 = buildParallaxPlaneXml('Plane_0_Sky', camSamples, depths.sky, env.skyXml, false, false);
+  const plane1 = buildParallaxPlaneXml('Plane_1_FarBg', camSamples, depths.far, `${env.farXml}\n${propBucket.far.join('\n')}`, true, true);
+  const plane2 = buildParallaxPlaneXml('Plane_2_MidBg', camSamples, depths.mid, `${env.midXml}\n${propBucket.mid.join('\n')}`, true, true);
   const plane3 = buildParallaxPlaneXml(
     'Plane_3_Actors',
     camSamples,
-    1.0,
+    depths.actors,
     `${env.actorGroundXml}\n${propBucket.actors.join('\n')}\n${shadowLayers.join('\n')}\n${characterLayers.join('\n')}`,
     true,
     true,
   );
-  const plane4 = buildParallaxPlaneXml('Plane_4_Foreground', camSamples, 1.25, `${env.fgXml}\n${propBucket.foreground.join('\n')}`, true, true);
+  const plane4 = buildParallaxPlaneXml('Plane_4_Foreground', camSamples, depths.foreground, `${env.fgXml}\n${propBucket.foreground.join('\n')}`, true, true);
+
+  const weatherXml = buildWeatherEffectsXml({
+    weather: scene.environmentSpec?.weather,
+    intensity: scene.environmentSpec?.weatherIntensity,
+    endFrame,
+    indoor: isIndoorScene(scene),
+    fogHex: resolveLightingPreset(scene.timeOfDay).fogHex,
+  });
 
   const safeTitle = xmlEscape(scene.title || scene.id);
   const safeDesc = xmlEscape(scene.actionSummary || scene.backgroundDescription || scene.title);
@@ -1469,6 +1578,7 @@ export function compileSceneToSynfigXmlV2(
       ${plane2}
       ${plane3}
       ${plane4}
+      ${weatherXml}
       ${env.gradeXml}
     </canvas></param>
   </layer>

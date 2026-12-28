@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { estimateDialogueDurationSeconds, generateLipSyncCues } from './lipSync.ts';
+import { validateAndRepairEpisodeContinuity } from './continuityValidator.ts';
 import {
   DEFAULT_CARTOON_LANGUAGE,
   buildScriptLanguageInstruction,
@@ -81,6 +82,9 @@ const VALID_EXPRESSIONS = new Set<CharacterExpression>([
   'sad',
   'angry',
   'surprised',
+  'afraid',
+  'confused',
+  'excited',
   'thinking',
 ]);
 const VALID_ACTIONS = new Set<CharacterAction>([
@@ -256,6 +260,16 @@ function normalizeManifest(
         accentHex: sanitizeHex(pal.accentHex, '#F59E0B'),
       },
       rigVersion: 'synfig-rig-v1',
+      ...(typeof obj.characterProfileId === 'string' && obj.characterProfileId.trim()
+        ? { characterProfileId: obj.characterProfileId.trim().slice(0, 64) }
+        : {}),
+      ...(typeof obj.preferredView === 'string' &&
+      ['front', 'three_quarter', 'profile', 'back'].includes(obj.preferredView)
+        ? { preferredView: obj.preferredView as CharacterDesign['preferredView'] }
+        : {}),
+      ...(obj.appearance && typeof obj.appearance === 'object'
+        ? { appearance: obj.appearance as CharacterDesign['appearance'] }
+        : {}),
     };
   });
 
@@ -268,7 +282,9 @@ function normalizeManifest(
     const rawCam = String(obj.cameraMove ?? 'static') as CameraMoveType;
     const rawTrans = String(obj.transitionOut ?? 'fade') as SceneTransitionType;
     const rawTime = String(obj.timeOfDay ?? 'day');
-    const timeOfDay = (['morning', 'day', 'dusk', 'night'].includes(rawTime) ? rawTime : 'day') as SceneSpec['timeOfDay'];
+    const timeOfDay = (
+      ['morning', 'day', 'afternoon', 'sunset', 'dusk', 'night'].includes(rawTime) ? rawTime : 'day'
+    ) as SceneSpec['timeOfDay'];
 
     const placementsRaw = Array.isArray(obj.characters) ? obj.characters : [];
     const placements = placementsRaw
@@ -284,6 +300,24 @@ function normalizeManifest(
           facing: (po.facing === 'left' ? 'left' : 'right') as 'left' | 'right',
           expression: VALID_EXPRESSIONS.has(expr) ? expr : 'neutral',
           action: VALID_ACTIONS.has(act) ? act : 'talk',
+          ...(typeof po.endPositionX === 'number'
+            ? { endPositionX: Math.max(-3.5, Math.min(3.5, po.endPositionX)) }
+            : {}),
+          ...(typeof po.gait === 'string' && ['stand', 'walk', 'run', 'jump'].includes(po.gait)
+            ? { gait: po.gait as SceneSpec['characters'][number]['gait'] }
+            : {}),
+          ...(po.rigVersion === 'synfig-rig-v1' || po.rigVersion === 'synfig-rig-v2'
+            ? { rigVersion: po.rigVersion as SceneSpec['characters'][number]['rigVersion'] }
+            : {}),
+          ...(Array.isArray(po.beats) && po.beats.length > 0
+            ? { beats: po.beats as SceneSpec['characters'][number]['beats'] }
+            : {}),
+          ...(po.gaze && typeof po.gaze === 'object'
+            ? { gaze: po.gaze as SceneSpec['characters'][number]['gaze'] }
+            : {}),
+          ...(po.interaction && typeof po.interaction === 'object'
+            ? { interaction: po.interaction as SceneSpec['characters'][number]['interaction'] }
+            : {}),
         };
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
@@ -343,6 +377,9 @@ function normalizeManifest(
         },
       ],
       actionSummary: String(obj.actionSummary ?? '').slice(0, 320),
+      ...(obj.environmentSpec && typeof obj.environmentSpec === 'object'
+        ? { environmentSpec: obj.environmentSpec as SceneSpec['environmentSpec'] }
+        : {}),
     };
 
     scene.lipSyncCues = generateLipSyncCues(scene.dialogue, fps);
@@ -354,7 +391,7 @@ function normalizeManifest(
   );
   const arc = (raw.storyArc ?? {}) as Record<string, unknown>;
 
-  return {
+  const baseManifest: EpisodeManifest = {
     schemaVersion: 1,
     id: `ep_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
     title: String(raw.title ?? 'Untitled 2D Episode').slice(0, 120),
@@ -366,7 +403,9 @@ function normalizeManifest(
     width,
     height,
     targetDurationSeconds,
-    totalPlannedDurationSeconds,
+    totalPlannedDurationSeconds: Number(
+      scenes.reduce((acc, s) => acc + s.durationSeconds, 0).toFixed(2),
+    ),
     characters,
     scenes,
     storyArc: {
@@ -384,6 +423,15 @@ function normalizeManifest(
     },
     createdAt: new Date().toISOString(),
   };
+
+  const { manifest: repaired } = validateAndRepairEpisodeContinuity(baseManifest, { applyRepairs: true });
+  for (const scene of repaired.scenes) {
+    scene.lipSyncCues = generateLipSyncCues(scene.dialogue, repaired.fps);
+  }
+  repaired.totalPlannedDurationSeconds = Number(
+    repaired.scenes.reduce((acc, s) => acc + s.durationSeconds, 0).toFixed(2),
+  );
+  return repaired;
 }
 
 export interface PlanEpisodeOptions {
@@ -429,7 +477,7 @@ export async function planCartoonEpisodeWithAi(
     'Allowed voiceId values: Puck, Charon, Kore, Fenrir, Zephyr.',
     'Allowed musicMood values: upbeat, calm, mysterious, dramatic, comedic, resolution.',
     'Allowed sfxTag values: whoosh, pop, ding, footsteps, applause, chime, thunder, or empty string.',
-    'Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame.',
+    'Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame, place every speaker on stage in their scene, keep character IDs consistent across scenes, and maintain logical facing/spatial continuity from scene to scene.',
   ].join(' ');
 
   const userPrompt = [

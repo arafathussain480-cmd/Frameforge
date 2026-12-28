@@ -3,13 +3,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { inspectWavBuffer, type synthesizeDialogueLine } from '../cartoon2d/audioEngine.ts';
+import {
+  applyVoiceProsodyConditioning,
+  concatenateWavSegments,
+  inspectWavBuffer,
+  isTtsConfigured,
+  type synthesizeDialogueLine,
+} from '../cartoon2d/audioEngine.ts';
 import type { CharacterDesign } from '../cartoon2d/types.ts';
 import type { ProductionMode } from '../../types.ts';
 import {
   buildVoiceDirectionForLanguage,
+  detectExtendedVoiceEmotion,
   detectVoiceDeliveryEmotion,
+  getEmotionAcousticPreset,
   normalizeGeminiVoice,
+  normalizeTextForSpeech,
   segmentDialogueText,
   type SupportedVoiceLanguage,
 } from '../voiceLanguage.ts';
@@ -23,6 +32,7 @@ import {
   VoiceProviderError,
   type VoiceAutomationSettings,
   type VoiceEvaluationStatus,
+  type VoiceFailureDiagnostic,
   type VoiceJobRecord,
   type VoiceProviderCapability,
   type VoiceProviderId,
@@ -34,6 +44,10 @@ import {
   type VoiceSystemStatusSnapshot,
   type VoiceWorkerHealth,
 } from './types.ts';
+import {
+  defaultCharacterVoiceProfileStore,
+  type CharacterVoiceProfileStore,
+} from './voiceProfileStore.ts';
 import { defaultVoiceStore, type VoiceAutomationStore } from './voiceStore.ts';
 
 const execFileAsync = promisify(execFile);
@@ -43,6 +57,7 @@ export interface VoiceDialogueLineRequest {
   sceneId: string;
   speakerId: string;
   characterName: string;
+  characterProfileId?: string | null;
   requestedVoiceId?: string | null;
   characterVoiceStyle?: string | null;
   isNarrator?: boolean;
@@ -50,6 +65,9 @@ export interface VoiceDialogueLineRequest {
   text: string;
   startOffsetSeconds?: number;
   expectedDurationSeconds?: number;
+  pitchSemitones?: number;
+  speakingSpeed?: number;
+  pronunciationMap?: Record<string, string>;
 }
 
 export function computeVoiceSegmentCacheKey(input: {
@@ -59,8 +77,12 @@ export function computeVoiceSegmentCacheKey(input: {
   emotion: string;
   text: string;
   style?: string | null;
+  pitchSemitones?: number;
+  speakingSpeed?: number;
 }): string {
-  const payload = JSON.stringify({
+  const pitch = Number((input.pitchSemitones ?? 0).toFixed(2));
+  const speed = Number((input.speakingSpeed ?? 1.0).toFixed(3));
+  const payloadObj: Record<string, unknown> = {
     v: 1,
     providerId: input.providerId,
     voiceId: input.voiceId,
@@ -68,15 +90,54 @@ export function computeVoiceSegmentCacheKey(input: {
     emotion: input.emotion,
     style: (input.style ?? '').trim(),
     text: input.text.trim(),
-  });
+  };
+  if (Math.abs(pitch) >= 0.05 || Math.abs(speed - 1.0) >= 0.015) {
+    payloadObj.pitchSemitones = pitch;
+    payloadObj.speakingSpeed = speed;
+  }
+  const payload = JSON.stringify(payloadObj);
   return crypto.createHash('sha256').update(payload, 'utf-8').digest('hex').slice(0, 32);
 }
 
 function writeAtomic(filePath: string, data: Buffer | string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, filePath);
+  } finally {
+    if (fs.existsSync(tmp)) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+export function cleanupOrphanedVoiceTempFiles(cacheDir: string): number {
+  let removed = 0;
+  const subdirs = ['voice-segments', 'voice-lines', 'voice-episodes', 'sfx'];
+  for (const sub of subdirs) {
+    const dir = path.join(cacheDir, sub);
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (/\.tmp(?:\.wav)?$/i.test(name)) {
+          try {
+            fs.unlinkSync(path.join(dir, name));
+            removed += 1;
+          } catch {
+            // Ignore locked temp file
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable directory
+    }
+  }
+  return removed;
 }
 
 /**
@@ -228,6 +289,7 @@ export async function buildTimedEpisodeVoiceWav(input: {
     `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.89:attack=2:release=50:level=disabled,atrim=0:${durStr},apad=whole_dur=${durStr}[outa]`,
   );
 
+  const tmpOut = `${input.outputWavPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp.wav`;
   try {
     await execFileAsync(
       'ffmpeg',
@@ -244,16 +306,25 @@ export async function buildTimedEpisodeVoiceWav(input: {
         '48000',
         '-ac',
         '2',
-        input.outputWavPath,
+        tmpOut,
       ],
       { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 },
     );
-    const metrics = inspectWavBuffer(fs.readFileSync(input.outputWavPath));
+    const metrics = inspectWavBuffer(fs.readFileSync(tmpOut));
+    if (metrics.durationSeconds <= 0) {
+      return {
+        ok: false,
+        outputWavPath: input.outputWavPath,
+        durationSeconds: 0,
+        error: 'Assembled episode WAV has zero duration.',
+      };
+    }
+    fs.renameSync(tmpOut, input.outputWavPath);
     return {
-      ok: metrics.durationSeconds > 0,
+      ok: true,
       outputWavPath: input.outputWavPath,
       durationSeconds: metrics.durationSeconds,
-      error: metrics.durationSeconds > 0 ? null : 'Assembled episode WAV has zero duration.',
+      error: null,
     };
   } catch (err) {
     return {
@@ -262,18 +333,29 @@ export async function buildTimedEpisodeVoiceWav(input: {
       durationSeconds: 0,
       error: err instanceof Error ? err.message : 'FFmpeg episode voice mix failed.',
     };
+  } finally {
+    if (fs.existsSync(tmpOut)) {
+      try {
+        fs.unlinkSync(tmpOut);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
   }
 }
 
 export class VoiceAutomationManager {
   public readonly store: VoiceAutomationStore;
+  public readonly profileStore: CharacterVoiceProfileStore;
   public readonly gpuManager: SmartCpuGpuManager;
   public readonly registry: VoiceProviderRegistry;
   private readonly retryBaseMs: number;
   private readonly customTestSynth?: typeof synthesizeDialogueLine;
+  private readonly inFlightByKey = new Map<string, Promise<VoiceJobRecord>>();
 
   constructor(options: {
     store?: VoiceAutomationStore;
+    profileStore?: CharacterVoiceProfileStore;
     gpuManager?: SmartCpuGpuManager;
     registry?: VoiceProviderRegistry;
     fetchImpl?: typeof fetch;
@@ -282,6 +364,7 @@ export class VoiceAutomationManager {
     retryBaseMs?: number;
   } = {}) {
     this.store = options.store ?? defaultVoiceStore;
+    this.profileStore = options.profileStore ?? defaultCharacterVoiceProfileStore;
     this.gpuManager =
       options.gpuManager ??
       new SmartCpuGpuManager({
@@ -367,6 +450,22 @@ export class VoiceAutomationManager {
         avgAudioDurationSecondsPerSegment: totalUsage.avgAudioDurationSecondsPerSegment,
         avgRealtimeFactor: totalUsage.avgRealtimeFactor,
       },
+      externalCapabilities: {
+        geminiTts: {
+          configured: isTtsConfigured(),
+          enabled: false,
+          supportsSpeechGeneration: true,
+          supportsNativeEmotionControl: true,
+          statusReason: 'Permanently disabled by FrameForge Mithi-only voice policy (dailyLimit=0, monthlyLimit=0).',
+        },
+        openRouterTts: {
+          configured: Boolean((process.env.OPENROUTER_API_KEY ?? '').trim()),
+          enabled: false,
+          supportsSpeechGeneration: false,
+          capability: 'text_chat_completions_only',
+          note: 'OpenRouter integration supports text/JSON chat completions only; it has no TTS/audio generation endpoint.',
+        },
+      },
       recentJobs,
     };
   }
@@ -385,6 +484,40 @@ export class VoiceAutomationManager {
     await this.store.setEvaluationStatus(providerId, status);
   }
 
+  private async resolveLinesWithProfiles(
+    lines: VoiceDialogueLineRequest[],
+    mode: ProductionMode,
+  ): Promise<VoiceDialogueLineRequest[]> {
+    if (mode !== '2d_cartoon') return lines;
+    const out: VoiceDialogueLineRequest[] = [];
+    for (const line of lines) {
+      const resolved = await this.profileStore.resolveForSpeaker({
+        characterProfileId: line.characterProfileId,
+        characterId: line.speakerId,
+        characterName: line.characterName,
+        requestedVoiceId: line.requestedVoiceId,
+        isNarrator: Boolean(line.isNarrator || line.speakerId === 'narrator'),
+        defaultPitchSemitones: line.pitchSemitones,
+        defaultSpeakingSpeed: line.speakingSpeed,
+        defaultPronunciationMap: line.pronunciationMap,
+      });
+      out.push({
+        ...line,
+        requestedVoiceId: resolved.profile
+          ? resolved.voiceId
+          : (line.requestedVoiceId?.trim() || resolved.voiceId),
+        pitchSemitones: line.pitchSemitones ?? resolved.pitchSemitones,
+        speakingSpeed: line.speakingSpeed ?? resolved.speakingSpeed,
+        pronunciationMap: {
+          ...resolved.pronunciationMap,
+          ...(line.pronunciationMap ?? {}),
+        },
+        emotionHint: line.emotionHint ?? resolved.profile?.baselineEmotion ?? null,
+      });
+    }
+    return out;
+  }
+
   private buildSegmentsFromLines(input: {
     lines: VoiceDialogueLineRequest[];
     language: SupportedVoiceLanguage;
@@ -395,11 +528,13 @@ export class VoiceAutomationManager {
     const maxChars = input.maxSegmentChars ?? 220;
 
     for (const line of input.lines) {
-      const cleaned = line.text.replace(/\s+/g, ' ').trim();
-      if (!cleaned) continue;
-      const chunks = segmentDialogueText(cleaned, input.language, maxChars);
+      const normalized = normalizeTextForSpeech(line.text, input.language, line.pronunciationMap);
+      if (!normalized) continue;
+      const chunks = segmentDialogueText(normalized, input.language, maxChars);
       const isNarrator = Boolean(line.isNarrator || line.speakerId === 'narrator');
-      const emotion = detectVoiceDeliveryEmotion(cleaned, line.emotionHint ?? null, isNarrator);
+      const emotion = detectVoiceDeliveryEmotion(normalized, line.emotionHint ?? null, isNarrator);
+      const extEmotion = detectExtendedVoiceEmotion(normalized, line.emotionHint ?? null, isNarrator);
+      const preset = getEmotionAcousticPreset(extEmotion);
       const requestedVoice =
         line.requestedVoiceId?.trim() ||
         (isNarrator ? input.settings.defaultVoices.narrator : input.settings.defaultVoices.female);
@@ -418,15 +553,19 @@ export class VoiceAutomationManager {
           totalSegmentsForLine: chunks.length,
           speakerId: line.speakerId,
           characterName: line.characterName || line.speakerId,
+          characterProfileId: line.characterProfileId ?? null,
           requestedVoiceId: requestedVoice,
           characterVoiceStyle: line.characterVoiceStyle ?? null,
           isNarrator,
           language: input.language,
           emotion,
           text: chunkText,
-          pauseAfterMs: idx === chunks.length - 1 ? 360 : 200,
+          pauseAfterMs: idx === chunks.length - 1 ? Math.max(360, preset.pauseAfterMs) : 200,
           startOffsetSeconds: Number(chunkOffset.toFixed(3)),
           expectedDurationSeconds: Number(perChunkEst.toFixed(3)),
+          pitchSemitones: line.pitchSemitones ?? 0,
+          speakingSpeed: line.speakingSpeed ?? 1.0,
+          pronunciationMap: line.pronunciationMap,
         });
         chunkOffset += perChunkEst + 0.2;
       });
@@ -444,11 +583,45 @@ export class VoiceAutomationManager {
     preferredProvider?: 'auto' | VoiceProviderId;
     expressive?: boolean;
     assembleEpisodeAudio?: boolean;
+    maxSegmentAttempts?: number;
     onSegmentComplete?: (job: VoiceJobRecord) => Promise<void> | void;
     synthesizerOverride?: typeof synthesizeDialogueLine;
   }): Promise<VoiceJobRecord> {
     const idempotencyKey =
       input.idempotencyKey?.trim() || `voice:${input.episodeId}:${input.language}:v1`;
+
+    // Prevent concurrent duplicate synthesis jobs for the same idempotencyKey.
+    const existingInFlight = this.inFlightByKey.get(idempotencyKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const runPromise = this.executeSynthesizeEpisodeScript(input, idempotencyKey).finally(() => {
+      this.inFlightByKey.delete(idempotencyKey);
+    });
+    this.inFlightByKey.set(idempotencyKey, runPromise);
+    return runPromise;
+  }
+
+  private async executeSynthesizeEpisodeScript(
+    input: {
+      episodeId: string;
+      mode: ProductionMode;
+      language: SupportedVoiceLanguage;
+      lines: VoiceDialogueLineRequest[];
+      cacheDir: string;
+      idempotencyKey?: string;
+      preferredProvider?: 'auto' | VoiceProviderId;
+      expressive?: boolean;
+      assembleEpisodeAudio?: boolean;
+      maxSegmentAttempts?: number;
+      onSegmentComplete?: (job: VoiceJobRecord) => Promise<void> | void;
+      synthesizerOverride?: typeof synthesizeDialogueLine;
+    },
+    idempotencyKey: string,
+  ): Promise<VoiceJobRecord> {
+    cleanupOrphanedVoiceTempFiles(input.cacheDir);
+
     const existing = await this.store.findJobByIdempotencyKey(idempotencyKey);
 
     if (existing && existing.status === 'completed') {
@@ -475,8 +648,9 @@ export class VoiceAutomationManager {
         ? createInjectedMithiTestProvider(baseOverrideTarget, activeSynthOverride)
         : undefined;
 
+    const profiledLines = await this.resolveLinesWithProfiles(input.lines, input.mode);
     const segmentInputs = this.buildSegmentsFromLines({
-      lines: input.lines,
+      lines: profiledLines,
       language: input.language,
       settings,
     });
@@ -486,8 +660,11 @@ export class VoiceAutomationManager {
     if (existing) {
       job = structuredClone(existing);
       job.status = 'running';
+      job.stage = 'probing';
       job.pauseReason = null;
       job.errorMessage = null;
+      job.failureDiagnostics = Array.isArray(job.failureDiagnostics) ? job.failureDiagnostics : [];
+      job.mergedLineWavPaths = job.mergedLineWavPaths ?? {};
       job.updatedAt = now;
     } else {
       const checkpoints: VoiceSegmentCheckpoint[] = segmentInputs.map((seg) => ({
@@ -509,6 +686,8 @@ export class VoiceAutomationManager {
           emotion: seg.emotion,
           style: seg.characterVoiceStyle,
           text: seg.text,
+          pitchSemitones: seg.pitchSemitones,
+          speakingSpeed: seg.speakingSpeed,
         }),
         status: 'pending',
         providerUsed: null,
@@ -533,6 +712,8 @@ export class VoiceAutomationManager {
         language: input.language,
         preferredProvider: requestedProvider,
         status: 'running',
+        stage: 'probing',
+        progressPercent: 0,
         completedSegments: 0,
         totalSegments: checkpoints.length,
         retryCount: 0,
@@ -541,6 +722,8 @@ export class VoiceAutomationManager {
         actualAudioDurationSeconds: 0,
         totalGenerationMs: 0,
         mixedEpisodeWavPath: null,
+        mergedLineWavPaths: {},
+        failureDiagnostics: [],
         segments: checkpoints,
         createdAt: now,
         updatedAt: now,
@@ -548,14 +731,20 @@ export class VoiceAutomationManager {
       };
     }
 
+    this.recomputeJobTotals(job);
     job = await this.store.saveJob(job);
 
     if (job.segments.length === 0) {
       job.status = 'completed';
+      job.stage = 'completed';
+      job.progressPercent = 100;
       job.completedAt = new Date().toISOString();
       job.updatedAt = job.completedAt;
       return this.store.saveJob(job);
     }
+
+    job.stage = 'synthesizing';
+    job = await this.store.saveJob(job);
 
     const excludedWorkers = new Set<string>();
     const excludedProviders = new Set<VoiceProviderId>();
@@ -705,7 +894,8 @@ export class VoiceAutomationManager {
           continue;
         }
 
-        const maxAttempts = 2;
+        const maxAttempts = Math.min(4, Math.max(1, input.maxSegmentAttempts ?? 2));
+        const maxJobRetries = Math.max(12, job.totalSegments * 4);
         let attempt = 0;
         let fallbackTriggered = false;
 
@@ -719,7 +909,22 @@ export class VoiceAutomationManager {
               expressive: input.expressive,
             });
 
-            writeAtomic(cachedWavPath, res.wavBuffer);
+            const pitchShift = segInput.pitchSemitones ?? 0;
+            const speedMult = segInput.speakingSpeed ?? 1.0;
+            const needsProsody =
+              Math.abs(pitchShift) >= 0.05 || Math.abs(speedMult - 1.0) >= 0.015;
+            const conditioned = needsProsody
+              ? await applyVoiceProsodyConditioning({
+                  wavBuffer: res.wavBuffer,
+                  pitchSemitones: pitchShift,
+                  speakingSpeed: speedMult,
+                  applyLimiterAndFade: true,
+                })
+              : null;
+            const finalWavBuffer = conditioned?.wavBuffer ?? res.wavBuffer;
+            const finalDurationSeconds = conditioned?.durationSeconds ?? res.durationSeconds;
+
+            writeAtomic(cachedWavPath, finalWavBuffer);
             writeAtomic(
               cachedMetaPath,
               JSON.stringify({
@@ -729,7 +934,13 @@ export class VoiceAutomationManager {
                 voiceId: res.voiceUsed,
                 workerId: res.workerId,
                 executionDevice: res.executionDevice,
-                durationSeconds: res.durationSeconds,
+                durationSeconds: finalDurationSeconds,
+                postProcessing: {
+                  pitchSemitones: pitchShift,
+                  speakingSpeed: speedMult,
+                  nativeEmotionControl: false,
+                  acousticPostProcessingApplied: Boolean(conditioned?.applied),
+                },
                 createdAt: new Date().toISOString(),
               }),
             );
@@ -737,7 +948,7 @@ export class VoiceAutomationManager {
             const completedAt = new Date().toISOString();
             cp.status = 'completed';
             cp.wavPath = cachedWavPath;
-            cp.durationSeconds = res.durationSeconds;
+            cp.durationSeconds = finalDurationSeconds;
             cp.elapsedGenerationMs = res.elapsedMs;
             cp.providerUsed = res.providerId;
             cp.modelUsed = res.modelUsed;
@@ -746,9 +957,15 @@ export class VoiceAutomationManager {
             cp.executionDevice = res.executionDevice;
             cp.cached = false;
             cp.error = null;
+            cp.postProcessing = {
+              pitchSemitones: pitchShift,
+              speakingSpeed: speedMult,
+              nativeEmotionControl: false,
+              acousticPostProcessingApplied: Boolean(conditioned?.applied),
+            };
             cp.updatedAt = completedAt;
 
-            const metrics = inspectWavBuffer(res.wavBuffer);
+            const metrics = inspectWavBuffer(finalWavBuffer);
             await this.store.recordUsageEvent({
               id: `vuse_${crypto.randomBytes(6).toString('hex')}`,
               voiceJobId: job.voiceJobId,
@@ -799,13 +1016,43 @@ export class VoiceAutomationManager {
             job.retryCount += 1;
             segmentFailureReason = vErr.message;
 
+            const diag: VoiceFailureDiagnostic = {
+              timestamp: new Date().toISOString(),
+              segmentId: cp.segmentId,
+              providerId: decision.chosenProviderId,
+              workerId: decision.chosenWorker?.workerId ?? null,
+              errorCode: vErr.code,
+              httpStatus: vErr.httpStatus ?? null,
+              attempt,
+              transient: vErr.transient,
+              message: vErr.message.slice(0, 260),
+            };
+            job.failureDiagnostics = [...(job.failureDiagnostics ?? []), diag].slice(-50);
+
+            if (job.retryCount > maxJobRetries) {
+              fallbackTriggered = true;
+              segmentFailureReason = `Retry limit exceeded (${job.retryCount}/${maxJobRetries}): ${vErr.message}`;
+              break;
+            }
+
             if (vErr.transient && attempt < maxAttempts) {
-              await new Promise((r) => setTimeout(r, this.retryBaseMs * attempt));
+              const waitMs =
+                vErr.retryAfterMs !== undefined
+                  ? Math.min(2000, vErr.retryAfterMs)
+                  : Math.min(2000, this.retryBaseMs * Math.pow(2, attempt - 1));
+              await new Promise((r) => setTimeout(r, waitMs));
               continue;
             }
 
-            if (vErr.code === 'NOT_CONFIGURED' || vErr.code === 'DEPENDENCIES_MISSING') {
+            if (vErr.code === 'NOT_CONFIGURED' || vErr.code === 'DEPENDENCIES_MISSING' || vErr.code === 'QUOTA_EXHAUSTED') {
               excludedProviders.add(decision.chosenProviderId);
+            } else if (vErr.code === 'RATE_LIMITED' && decision.chosenWorker) {
+              excludedWorkers.add(decision.chosenWorker.workerId);
+              this.gpuManager.markWorkerCooldown(
+                decision.chosenWorker.workerId,
+                vErr.message,
+                Math.max(2_000, vErr.retryAfterMs ?? 15_000),
+              );
             } else if (decision.chosenWorker) {
               excludedWorkers.add(decision.chosenWorker.workerId);
               this.gpuManager.markWorkerUnhealthy(decision.chosenWorker.workerId, vErr.message);
@@ -815,6 +1062,9 @@ export class VoiceAutomationManager {
             fallbackTriggered = true;
           }
         }
+        if (job.retryCount > maxJobRetries) {
+          break;
+        }
       }
 
       if (!segmentSynthesized) {
@@ -822,6 +1072,7 @@ export class VoiceAutomationManager {
         cp.error = segmentFailureReason ?? 'Voice synthesis paused due to unavailable Mithi resources.';
         cp.updatedAt = new Date().toISOString();
         job.status = 'paused';
+        job.stage = 'paused';
         job.pauseReason =
           segmentFailureReason ?? 'Mithi voice models/workers unavailable; job paused cleanly with completed checkpoints.';
         job.errorMessage = job.pauseReason;
@@ -847,7 +1098,46 @@ export class VoiceAutomationManager {
       }
     }
 
+    // Merge multi-segment dialogue chunks into one contiguous WAV per lineId cleanly
+    job.stage = 'merging';
+    job.mergedLineWavPaths = job.mergedLineWavPaths ?? {};
+    const segsByLine = new Map<string, VoiceSegmentCheckpoint[]>();
+    for (const seg of job.segments) {
+      if (seg.status !== 'completed' || !seg.wavPath || !fs.existsSync(seg.wavPath)) continue;
+      const list = segsByLine.get(seg.lineId) ?? [];
+      list.push(seg);
+      segsByLine.set(seg.lineId, list);
+    }
+    for (const [lineId, group] of segsByLine.entries()) {
+      const sorted = [...group].sort((a, b) => a.segmentIndex - b.segmentIndex);
+      if (sorted.length === 1) {
+        job.mergedLineWavPaths[lineId] = sorted[0].wavPath!;
+      } else {
+        const lineKey = crypto
+          .createHash('sha256')
+          .update(JSON.stringify(sorted.map((s) => ({ k: s.cacheKey, p: s.pauseAfterMs }))), 'utf-8')
+          .digest('hex')
+          .slice(0, 24);
+        const mergedPath = path.join(input.cacheDir, 'voice-lines', `${lineKey}.wav`);
+        if (fs.existsSync(mergedPath) && inspectWavBuffer(fs.readFileSync(mergedPath)).durationSeconds > 0.05) {
+          job.mergedLineWavPaths[lineId] = mergedPath;
+        } else {
+          try {
+            await concatenateWavSegments({
+              segments: sorted.map((s) => ({ wavPath: s.wavPath!, pauseAfterMs: s.pauseAfterMs })),
+              outputWavPath: mergedPath,
+            });
+            job.mergedLineWavPaths[lineId] = mergedPath;
+          } catch {
+            // Non-fatal fallback: keep first segment path if concatenation unexpectedly fails
+            job.mergedLineWavPaths[lineId] = sorted[0].wavPath!;
+          }
+        }
+      }
+    }
+
     if (input.assembleEpisodeAudio !== false && job.segments.length > 0) {
+      job.stage = 'assembling';
       const episodeWav = path.join(input.cacheDir, 'voice-episodes', `${input.episodeId}_dialogue.wav`);
       const assembled = await buildTimedEpisodeVoiceWav({
         segments: job.segments,
@@ -860,6 +1150,8 @@ export class VoiceAutomationManager {
 
     const doneAt = new Date().toISOString();
     job.status = 'completed';
+    job.stage = 'completed';
+    job.progressPercent = 100;
     job.pauseReason = null;
     job.errorMessage = null;
     job.completedAt = doneAt;
@@ -914,6 +1206,10 @@ export class VoiceAutomationManager {
   private recomputeJobTotals(job: VoiceJobRecord): void {
     const completed = job.segments.filter((s) => s.status === 'completed');
     job.completedSegments = completed.length;
+    job.progressPercent =
+      job.totalSegments > 0
+        ? Math.min(100, Math.round((completed.length / job.totalSegments) * 100))
+        : 100;
     job.actualAudioDurationSeconds = Number(
       completed.reduce((sum, s) => sum + (s.durationSeconds ?? 0), 0).toFixed(3),
     );

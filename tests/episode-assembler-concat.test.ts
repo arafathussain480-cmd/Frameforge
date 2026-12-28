@@ -31,7 +31,7 @@ async function run() {
     process.chdir(tmpRoot);
 
     // Mirror GitHub Actions: relative output path `out/episode.mp4` and >16 scenes (17)
-    // so assembleEpisodeMp4 takes the ffmpeg concat demuxer fallback branch.
+    // verifying Phase 1B chunked xfade preserves all 16 transitions (17*0.4 - 16*0.1 = 5.2s).
     const segments = Array.from({ length: 17 }, () => ({
       videoPath: 'out/source.mp4',
       audioPath: null,
@@ -50,7 +50,7 @@ async function run() {
 
     const qa = await validateFinalEpisodeQuality('out/episode.mp4', {
       requireAudio: true,
-      expectedMinDurationSeconds: 6.0,
+      expectedMinDurationSeconds: 4.8,
       maxAvDriftSeconds: 0.75,
     });
     assert.equal(qa.valid, true, `QA failed: ${qa.errors.join(', ')}`);
@@ -58,9 +58,13 @@ async function run() {
     assert.equal(qa.hasAudio, true);
     assert.equal(qa.videoCodec, 'h264');
     assert.equal(qa.audioCodec, 'aac');
+    assert.ok(
+      qa.videoDurationSeconds !== null && Math.abs(qa.videoDurationSeconds - 5.2) <= 0.35,
+      `Expected ~5.2s with 16 preserved 0.1s fades (not 6.8s raw concat), got ${qa.videoDurationSeconds}s`,
+    );
 
     console.log(
-      `PASS: Assembled 17 scenes to relative out/episode.mp4 (${qa.videoDurationSeconds}s, ${qa.sizeBytes}B)`,
+      `PASS: Assembled 17 scenes with preserved xfade transitions to out/episode.mp4 (${qa.videoDurationSeconds}s, ${qa.sizeBytes}B)`,
     );
   } finally {
     process.chdir(originalCwd);

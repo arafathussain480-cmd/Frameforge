@@ -68,13 +68,16 @@ export async function buildManifestWithSignedAssets(params: {
     try {
       const voiceJob = await defaultVoiceStore.getJobById(params.voiceJobId);
       if (voiceJob) {
-        const byLineId = new Map<string, { segmentId: string; durationSeconds: number; exists: boolean }>();
+        const byLineId = new Map<string, { segmentId: string; downloadKey: string; durationSeconds: number; exists: boolean }>();
         for (const seg of voiceJob.segments) {
           if (seg.status !== 'completed') continue;
-          const exists = Boolean(seg.wavPath && fs.existsSync(seg.wavPath));
+          const mergedPath = voiceJob.mergedLineWavPaths?.[seg.lineId];
+          const hasMerged = Boolean(mergedPath && fs.existsSync(mergedPath));
+          const exists = hasMerged || Boolean(seg.wavPath && fs.existsSync(seg.wavPath));
           if (!byLineId.has(seg.lineId)) {
             byLineId.set(seg.lineId, {
               segmentId: seg.segmentId,
+              downloadKey: hasMerged ? `line:${seg.lineId}` : seg.segmentId,
               durationSeconds: seg.durationSeconds ?? 0,
               exists,
             });
@@ -92,7 +95,7 @@ export async function buildManifestWithSignedAssets(params: {
             }
             line.voiceSegmentId = match.segmentId;
             if (baseUrl.startsWith('https://') && match.exists) {
-              line.audioUrl = `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/voice/${encodeURIComponent(match.segmentId)}?token=${encodeURIComponent(token)}`;
+              line.audioUrl = `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/voice/${encodeURIComponent(match.downloadKey)}?token=${encodeURIComponent(token)}`;
             }
             // Do not expose server-local disk paths to remote runners.
             delete line.audioFilePath;

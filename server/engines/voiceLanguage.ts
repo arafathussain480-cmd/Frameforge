@@ -472,6 +472,213 @@ export function detectVoiceDeliveryEmotion(
   return 'normal';
 }
 
+export type VoiceExtendedEmotion = VoiceDeliveryEmotion | 'fear' | 'calm';
+
+export interface EmotionAcousticPreset {
+  emotion: VoiceExtendedEmotion;
+  baseEmotion: VoiceDeliveryEmotion;
+  pauseAfterMs: number;
+  pitchOffsetSemitones: number;
+  speedMultiplier: number;
+  note: string;
+}
+
+export const EMOTION_ACOUSTIC_PRESETS: Record<VoiceExtendedEmotion, EmotionAcousticPreset> = {
+  normal: {
+    emotion: 'normal',
+    baseEmotion: 'normal',
+    pauseAfterMs: 320,
+    pitchOffsetSemitones: 0,
+    speedMultiplier: 1.0,
+    note: 'Balanced natural conversational cadence.',
+  },
+  narration: {
+    emotion: 'narration',
+    baseEmotion: 'narration',
+    pauseAfterMs: 480,
+    pitchOffsetSemitones: -0.2,
+    speedMultiplier: 0.96,
+    note: 'Composed grounded storyteller pace.',
+  },
+  funny: {
+    emotion: 'funny',
+    baseEmotion: 'funny',
+    pauseAfterMs: 340,
+    pitchOffsetSemitones: 0.4,
+    speedMultiplier: 1.04,
+    note: 'Light animated comic pacing.',
+  },
+  excited: {
+    emotion: 'excited',
+    baseEmotion: 'excited',
+    pauseAfterMs: 300,
+    pitchOffsetSemitones: 0.65,
+    speedMultiplier: 1.06,
+    note: 'Bright, upbeat happy/excited lift.',
+  },
+  sad: {
+    emotion: 'sad',
+    baseEmotion: 'sad',
+    pauseAfterMs: 600,
+    pitchOffsetSemitones: -0.5,
+    speedMultiplier: 0.92,
+    note: 'Softer reflective sad delivery with slower pauses.',
+  },
+  disappointed: {
+    emotion: 'disappointed',
+    baseEmotion: 'disappointed',
+    pauseAfterMs: 520,
+    pitchOffsetSemitones: -0.35,
+    speedMultiplier: 0.94,
+    note: 'Restrained, gently falling cadence.',
+  },
+  surprise: {
+    emotion: 'surprise',
+    baseEmotion: 'surprise',
+    pauseAfterMs: 360,
+    pitchOffsetSemitones: 0.8,
+    speedMultiplier: 1.05,
+    note: 'Alert startled rising inflection.',
+  },
+  curious: {
+    emotion: 'curious',
+    baseEmotion: 'curious',
+    pauseAfterMs: 380,
+    pitchOffsetSemitones: 0.25,
+    speedMultiplier: 0.99,
+    note: 'Inquisitive upward questioning inflection.',
+  },
+  whisper: {
+    emotion: 'whisper',
+    baseEmotion: 'whisper',
+    pauseAfterMs: 520,
+    pitchOffsetSemitones: -0.15,
+    speedMultiplier: 0.93,
+    note: 'Quiet hushed close pacing.',
+  },
+  anger: {
+    emotion: 'anger',
+    baseEmotion: 'anger',
+    pauseAfterMs: 280,
+    pitchOffsetSemitones: 0.3,
+    speedMultiplier: 1.07,
+    note: 'Tense, firm delivery guarded by peak limiter.',
+  },
+  emotional: {
+    emotion: 'emotional',
+    baseEmotion: 'emotional',
+    pauseAfterMs: 560,
+    pitchOffsetSemitones: -0.25,
+    speedMultiplier: 0.93,
+    note: 'Sincere, unhurried heartfelt expression.',
+  },
+  fear: {
+    emotion: 'fear',
+    baseEmotion: 'surprise',
+    pauseAfterMs: 400,
+    pitchOffsetSemitones: 0.55,
+    speedMultiplier: 1.06,
+    note: 'Tighter tense nervous cadence without extreme distortion.',
+  },
+  calm: {
+    emotion: 'calm',
+    baseEmotion: 'normal',
+    pauseAfterMs: 420,
+    pitchOffsetSemitones: -0.2,
+    speedMultiplier: 0.96,
+    note: 'Gentle relaxed reassurance.',
+  },
+};
+
+export function detectExtendedVoiceEmotion(
+  text: string,
+  hint?: string | null,
+  isNarrator = false,
+): VoiceExtendedEmotion {
+  const normHint = (hint ?? '').trim().toLowerCase();
+  if (normHint === 'fear' || normHint === 'afraid' || normHint === 'scared' || normHint === 'terrified' || normHint === 'panic') {
+    return 'fear';
+  }
+  if (normHint === 'calm' || normHint === 'peaceful' || normHint === 'gentle' || normHint === 'serene') {
+    return 'calm';
+  }
+  const lower = text.toLowerCase();
+  if (/ভয়|আতঙ্ক|ভীত|শিউরে|পালাও|\bafraid\b|\bfear\b|\bscared\b|\bterrified\b|\bpanic\b/.test(lower)) {
+    return 'fear';
+  }
+  if (/শান্ত হও|ভয় পেয়ো না|সব ঠিক হয়ে যাবে|\bcalm down\b|\bpeaceful\b|\btake a breath\b/.test(lower)) {
+    return 'calm';
+  }
+  return detectVoiceDeliveryEmotion(text, hint, isNarrator);
+}
+
+export function getEmotionAcousticPreset(emotion: VoiceExtendedEmotion): EmotionAcousticPreset {
+  return EMOTION_ACOUSTIC_PRESETS[emotion] ?? EMOTION_ACOUSTIC_PRESETS.normal;
+}
+
+function escapeRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Normalizes Bangla (bn-BD) and English (en-US) dialogue/narration text prior to TTS:
+ * - Cleans stray zero-width control chars without corrupting Bangla Unicode conjuncts (\u200D inside Bengali runs).
+ * - Applies character-specific pronunciation overrides.
+ * - Normalizes pauses (`...`, `—`) and punctuation spacing for natural breathing cadence.
+ * - Expands common spoken abbreviations safely while preserving decimal numbers.
+ */
+export function normalizeTextForSpeech(
+  text: string,
+  language: SupportedVoiceLanguage,
+  pronunciationMap?: Record<string, string> | null,
+): string {
+  let out = String(text ?? '')
+    .replace(/[\u200B\uFEFF]/g, '')
+    .replace(/(?<![\u0980-\u09FF])\u200D|\u200D(?![\u0980-\u09FF])/g, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!out) return '';
+
+  if (pronunciationMap) {
+    const entries = Object.entries(pronunciationMap)
+      .filter(([k, v]) => k.trim().length > 0 && v.trim().length > 0)
+      .sort((a, b) => b[0].length - a[0].length);
+    for (const [term, spoken] of entries) {
+      const hasBengali = /[\u0980-\u09FF]/.test(term);
+      const pattern = hasBengali
+        ? new RegExp(escapeRegex(term.trim()), 'g')
+        : new RegExp(`\\b${escapeRegex(term.trim())}\\b`, 'gi');
+      out = out.replace(pattern, spoken.trim());
+    }
+  }
+
+  // Convert ellipses and em-dashes into clean breathing pauses.
+  out = out
+    .replace(/\.{3,}|…/g, ', ')
+    .replace(/\s*[—–]\s*/g, ', ');
+
+  if (language === 'bn-BD') {
+    out = out
+      .replace(/(^|\s)ড\.\s*/g, '$1ডক্টর ')
+      .replace(/(^|\s)মো\.\s*/g, '$1মোহাম্মদ ')
+      .replace(/\s+([।?!,;:])/g, '$1')
+      .replace(/([।?!,;:])([^\s"'’”)\]])/g, '$1 $2');
+  } else {
+    out = out
+      .replace(/\be\.g\./gi, 'for example')
+      .replace(/\bi\.e\./gi, 'that is')
+      .replace(/\bvs\./gi, 'versus')
+      .replace(/\betc\./gi, 'and so on')
+      .replace(/\s+([?!,;:])/g, '$1')
+      .replace(/\s+(\.)(?!\d)/g, '$1')
+      .replace(/([?!,;:])([^\s"'’”)\]])/g, '$1 $2');
+  }
+
+  return out.replace(/,\s*,+/g, ',').replace(/\s+/g, ' ').trim();
+}
+
 export interface VoiceDirectionResult {
   language: SupportedVoiceLanguage;
   voiceId: VoiceId;
@@ -907,6 +1114,11 @@ export function inspectVoiceAudioQuality(
   const tailRms = Math.sqrt(tailSumSq / tailSamples);
   const abruptEndingDetected = !isSilent && tailRms > Math.max(0.08, rmsAmplitude * 0.6);
 
+  if (sampleRate < 8000 || channels < 1) {
+    errors.push(`Invalid WAV audio format (${sampleRate}Hz, ${channels}ch).`);
+  } else if (sampleRate < 16000) {
+    warnings.push(`Low WAV sample rate (${sampleRate}Hz); >=16000Hz recommended for clean voice output.`);
+  }
   if (isSilent) warnings.push('Audio appears nearly silent (very low RMS amplitude).');
   if (clippedSamples > 0) {
     warnings.push(`Detected ${clippedSamples} clipped sample(s); peak limiter recommended.`);

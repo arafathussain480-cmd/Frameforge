@@ -228,6 +228,7 @@ export async function probeLocalMithiCpuEnvironment(): Promise<{
 
 export class SmartCpuGpuManager {
   private cachedWorkers: VoiceWorkerHealth[] = [];
+  private readonly workerCooldowns = new Map<string, { untilMs: number; reason: string }>();
   private readonly customFetch?: typeof fetch;
   private readonly customLocalProbe?: typeof probeLocalMithiCpuEnvironment;
 
@@ -511,6 +512,27 @@ export class SmartCpuGpuManager {
     );
   }
 
+  public markWorkerCooldown(workerId: string, reason: string, cooldownMs = 30_000): void {
+    this.workerCooldowns.set(workerId, {
+      untilMs: Date.now() + Math.max(100, cooldownMs),
+      reason,
+    });
+  }
+
+  public clearWorkerCooldown(workerId: string): void {
+    this.workerCooldowns.delete(workerId);
+  }
+
+  public getWorkerCooldown(workerId: string): { untilMs: number; reason: string } | null {
+    const entry = this.workerCooldowns.get(workerId);
+    if (!entry) return null;
+    if (Date.now() >= entry.untilMs) {
+      this.workerCooldowns.delete(workerId);
+      return null;
+    }
+    return entry;
+  }
+
   private workerSupportsLanguage(
     worker: VoiceWorkerHealth,
     providerId: VoiceProviderId,
@@ -587,12 +609,19 @@ export class SmartCpuGpuManager {
       };
     }
 
+    const estimatedMinutes = Math.max(0.01, (input.estimatedAudioSeconds || 0) / 60);
     const healthyWorkers = workers.filter(
-      (w) => w.healthy && w.available && !excludedWorkerIds?.has(w.workerId),
+      (w) =>
+        w.healthy &&
+        w.available &&
+        !excludedWorkerIds?.has(w.workerId) &&
+        !this.getWorkerCooldown(w.workerId),
     );
     const healthyCpuWorkers = healthyWorkers.filter((w) => w.device === 'cpu');
     const healthyGpuWorkers = healthyWorkers.filter(
-      (w) => w.device === 'gpu' && (w.freeQuotaRemainingMinutes === null || w.freeQuotaRemainingMinutes > 0.25),
+      (w) =>
+        w.device === 'gpu' &&
+        (w.freeQuotaRemainingMinutes === null || w.freeQuotaRemainingMinutes >= Math.max(0.25, estimatedMinutes)),
     );
 
     // Language-strict model priority:

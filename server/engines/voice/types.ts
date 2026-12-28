@@ -77,6 +77,11 @@ export interface VoiceProviderCapability {
   quota: VoiceProviderQuotaStatus;
   missingPrerequisites: string[];
   notes: string;
+  /** Honest feature support flags for Phase 4/5 provider capability reporting. */
+  supportsSpeechGeneration?: boolean;
+  supportsNativeEmotionControl?: boolean;
+  supportsNativePitchControl?: boolean;
+  supportsNativeSpeedControl?: boolean;
 }
 
 export interface VoiceWorkerHealth {
@@ -135,6 +140,7 @@ export interface VoiceSegmentInput {
   totalSegmentsForLine: number;
   speakerId: string;
   characterName: string;
+  characterProfileId?: string | null;
   requestedVoiceId: string;
   characterVoiceStyle?: string | null;
   isNarrator: boolean;
@@ -144,6 +150,9 @@ export interface VoiceSegmentInput {
   pauseAfterMs: number;
   startOffsetSeconds?: number;
   expectedDurationSeconds?: number;
+  pitchSemitones?: number;
+  speakingSpeed?: number;
+  pronunciationMap?: Record<string, string>;
 }
 
 export interface VoiceSegmentCheckpoint {
@@ -172,10 +181,28 @@ export interface VoiceSegmentCheckpoint {
   cached: boolean;
   retryCount: number;
   error: string | null;
+  postProcessing?: {
+    pitchSemitones: number;
+    speakingSpeed: number;
+    nativeEmotionControl: boolean;
+    acousticPostProcessingApplied: boolean;
+  };
   updatedAt: string;
 }
 
 export type VoiceJobStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed';
+
+export interface VoiceFailureDiagnostic {
+  timestamp: string;
+  segmentId: string;
+  providerId: string | null;
+  workerId: string | null;
+  errorCode: string;
+  httpStatus?: number | null;
+  attempt: number;
+  transient: boolean;
+  message: string;
+}
 
 export interface VoiceJobRecord {
   voiceJobId: string;
@@ -185,6 +212,8 @@ export interface VoiceJobRecord {
   language: SupportedVoiceLanguage;
   preferredProvider: 'auto' | VoiceProviderId;
   status: VoiceJobStatus;
+  stage?: 'queued' | 'probing' | 'synthesizing' | 'merging' | 'assembling' | 'completed' | 'paused' | 'failed';
+  progressPercent?: number;
   completedSegments: number;
   totalSegments: number;
   retryCount: number;
@@ -193,6 +222,8 @@ export interface VoiceJobRecord {
   actualAudioDurationSeconds: number;
   totalGenerationMs: number;
   mixedEpisodeWavPath: string | null;
+  mergedLineWavPaths?: Record<string, string>;
+  failureDiagnostics?: VoiceFailureDiagnostic[];
   segments: VoiceSegmentCheckpoint[];
   createdAt: string;
   updatedAt: string;
@@ -258,6 +289,8 @@ export class VoiceProviderError extends Error {
     | 'NOT_CONFIGURED'
     | 'DEPENDENCIES_MISSING'
     | 'WORKER_UNHEALTHY'
+    | 'RATE_LIMITED'
+    | 'TIMEOUT'
     | 'QUOTA_EXHAUSTED'
     | 'PAID_BLOCKED'
     | 'TRANSIENT_FAILURE'
@@ -265,6 +298,8 @@ export class VoiceProviderError extends Error {
     | 'SYNTHESIS_FAILED';
   public readonly transient: boolean;
   public readonly recoverableWithFallback: boolean;
+  public readonly httpStatus?: number;
+  public readonly retryAfterMs?: number;
 
   constructor(
     message: string,
@@ -272,12 +307,16 @@ export class VoiceProviderError extends Error {
       code: VoiceProviderError['code'];
       transient?: boolean;
       recoverableWithFallback?: boolean;
+      httpStatus?: number;
+      retryAfterMs?: number;
     },
   ) {
     super(message);
     this.code = opts.code;
     this.transient = Boolean(opts.transient);
     this.recoverableWithFallback = Boolean(opts.recoverableWithFallback);
+    this.httpStatus = opts.httpStatus;
+    this.retryAfterMs = opts.retryAfterMs;
   }
 }
 
@@ -340,6 +379,22 @@ export interface VoiceSystemStatusSnapshot {
     avgGenerationMsPerSegment: number | null;
     avgAudioDurationSecondsPerSegment: number | null;
     avgRealtimeFactor: number | null;
+  };
+  externalCapabilities?: {
+    geminiTts: {
+      configured: boolean;
+      enabled: false;
+      supportsSpeechGeneration: true;
+      supportsNativeEmotionControl: true;
+      statusReason: string;
+    };
+    openRouterTts: {
+      configured: boolean;
+      enabled: false;
+      supportsSpeechGeneration: false;
+      capability: 'text_chat_completions_only';
+      note: string;
+    };
   };
   recentJobs: VoiceJobRecord[];
 }

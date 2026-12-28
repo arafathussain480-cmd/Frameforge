@@ -229,12 +229,14 @@ interface TrajectorySample {
   vx: number;
   cumDist: number;
   facing: 'left' | 'right';
+  turnScaleX: number;
   gait: LocomotionGait;
   action: CharacterAction | LocomotionGait | 'turn' | 'sit' | 'react' | 'interact';
   expression: CharacterExpression;
   gaze: GazeTarget | undefined;
   jumpProgress: number | null; // 0..1 when jumping
   sitWeight: number;
+  segmentProgress: number; // 0..1 within active segment
 }
 
 interface NormalizedSegment {
@@ -243,6 +245,7 @@ interface NormalizedSegment {
   startX: number;
   endX: number;
   facing: 'left' | 'right';
+  prevFacing: 'left' | 'right';
   gait: LocomotionGait;
   action: CharacterAction | LocomotionGait | 'turn' | 'sit' | 'react' | 'interact';
   expression: CharacterExpression;
@@ -294,6 +297,7 @@ function buildSegments(
         startX: curX,
         endX: curX,
         facing: curFacing,
+        prevFacing: curFacing,
         gait: 'stand',
         action: 'idle',
         expression: curExpr,
@@ -315,6 +319,7 @@ function buildSegments(
           startX: curX,
           endX: curX,
           facing: curFacing,
+          prevFacing: curFacing,
           gait: 'stand',
           action: 'idle',
           expression: curExpr,
@@ -350,6 +355,7 @@ function buildSegments(
         startX: curX,
         endX: targetX,
         facing: nextFacing,
+        prevFacing: curFacing,
         gait,
         action: beat.action,
         expression: curExpr,
@@ -368,6 +374,7 @@ function buildSegments(
         startX: curX,
         endX: curX,
         facing: curFacing,
+        prevFacing: curFacing,
         gait: 'stand',
         action: 'idle',
         expression: curExpr,
@@ -408,6 +415,7 @@ function buildSegments(
         startX,
         endX,
         facing: placement.facing,
+        prevFacing: placement.facing,
         gait: 'jump',
         action: placement.action,
         expression: placement.expression,
@@ -422,12 +430,14 @@ function buildSegments(
   ) {
     // Finish walking in cleanly at ~65% of scene duration, then STOP and hold idle/facing.
     const arriveSec = Math.min(safeDur * 0.65, Math.max(0.8, Math.abs(endX - startX) / 1.45));
+    const walkFacing = endX >= startX ? 'right' : 'left';
     const walkSeg: NormalizedSegment = {
       startSec: 0,
       endSec: arriveSec,
       startX,
       endX,
-      facing: endX >= startX ? 'right' : 'left',
+      facing: walkFacing,
+      prevFacing: walkFacing,
       gait: placement.gait === 'run' ? 'run' : 'walk',
       action: placement.action,
       expression: placement.expression,
@@ -442,6 +452,7 @@ function buildSegments(
         startX: endX,
         endX,
         facing: placement.facing,
+        prevFacing: walkFacing,
         gait: 'stand',
         action: 'idle',
         expression: placement.expression,
@@ -450,13 +461,15 @@ function buildSegments(
     ];
   }
 
+  const soloFacing = isWalkAction && !hasExplicitEndX ? (endX >= startX ? 'right' : 'left') : placement.facing;
   return [
     {
       startSec: 0,
       endSec: safeDur,
       startX,
       endX,
-      facing: isWalkAction && !hasExplicitEndX ? (endX >= startX ? 'right' : 'left') : placement.facing,
+      facing: soloFacing,
+      prevFacing: soloFacing,
       gait: isWalkAction ? defaultGaitForAction(placement.action, placement.gait) : 'stand',
       action: placement.action,
       expression: placement.expression,
@@ -465,7 +478,11 @@ function buildSegments(
   ];
 }
 
-function evaluateSegmentAt(seg: NormalizedSegment, t: number): Omit<TrajectorySample, 'cumDist'> {
+function evaluateSegmentAt(
+  seg: NormalizedSegment,
+  t: number,
+  interaction?: SceneCharacterPlacement['interaction'],
+): Omit<TrajectorySample, 'cumDist'> {
   const segDur = Math.max(0.05, seg.endSec - seg.startSec);
   const u = clamp((t - seg.startSec) / segDur, 0, 1);
   const dx = seg.endX - seg.startX;
@@ -480,19 +497,36 @@ function evaluateSegmentAt(seg: NormalizedSegment, t: number): Omit<TrajectorySa
     vx = (dx * dsdu) / segDur;
   }
 
+  // Smooth horizontal turn anticipation across facing switches or explicit 'turn' beats
+  const facingChanged = seg.prevFacing !== seg.facing;
+  let activeFacing: 'left' | 'right' = seg.facing;
+  let turnScaleX = 1.0;
+  if (seg.action === 'turn' || facingChanged) {
+    const turnDur = Math.min(0.32, segDur * 0.5);
+    const localElapsed = t - seg.startSec;
+    if (localElapsed <= turnDur) {
+      const turnU = clamp(localElapsed / Math.max(0.05, turnDur), 0, 1);
+      activeFacing = turnU < 0.5 ? seg.prevFacing : seg.facing;
+      turnScaleX = Math.max(0.30, Math.abs(Math.cos(turnU * Math.PI)));
+    }
+  }
+
   const jumpProgress = seg.gait === 'jump' ? u : null;
-  const sitWeight = seg.action === 'sit' ? smoothstep(Math.min(1, u * 4)) : 0;
+  const isSit = seg.action === 'sit' || (interaction?.kind === 'sit' && Math.abs(dx) <= 1e-4);
+  const sitWeight = isSit ? smoothstep(Math.min(1, u * 4)) : 0;
 
   return {
     x,
     vx,
-    facing: seg.facing,
+    facing: activeFacing,
+    turnScaleX,
     gait: seg.gait,
     action: seg.action,
     expression: seg.expression,
     gaze: seg.gaze,
     jumpProgress,
     sitWeight,
+    segmentProgress: u,
   };
 }
 
@@ -587,7 +621,7 @@ export function solveCharacterMotion(params: {
   for (let f = 0; f <= endFrame; f += 1) {
     const t = f / fps;
     const seg = segments.find((s) => t >= s.startSec && t <= s.endSec) ?? segments[segments.length - 1];
-    const base = evaluateSegmentAt(seg, t);
+    const base = evaluateSegmentAt(seg, t, params.placement.interaction);
     if (f > 0) {
       cumDist += Math.abs(base.x - samples[f - 1].x);
     }
@@ -871,14 +905,52 @@ export function solveCharacterMotion(params: {
       };
     }
 
-    // Expressive upper-body action overrides (blended gently, BOTH arms articulated).
+    // Expressive upper-body action & prop interaction overrides (articulated across BOTH arms).
+    const interaction = params.placement.interaction;
+    if (interaction?.kind === 'pick_up') {
+      const pu = clamp(t / Math.max(0.4, totalSec * 0.45), 0, 1);
+      const lift = smoothstep(pu);
+      const reachHand: Vec2 = {
+        x: (interaction.hand === 'left' ? shoulderL.x : shoulderR.x) + lerp(0.32, 0.22, lift),
+        y: (interaction.hand === 'left' ? shoulderL.y : shoulderR.y) + lerp(-0.46, -0.20, lift),
+      };
+      if (interaction.hand === 'left') leftHandTarget = reachHand;
+      else rightHandTarget = reachHand;
+      bodyBounceY -= Math.sin(pu * Math.PI) * 0.14 * hScale;
+    } else if (interaction?.kind === 'hold') {
+      const carryHand: Vec2 = {
+        x: (interaction.hand === 'left' ? shoulderL.x : shoulderR.x) + 0.22,
+        y: (interaction.hand === 'left' ? shoulderL.y : shoulderR.y) - 0.18 + Math.sin(breathPhase) * 0.015,
+      };
+      if (interaction.hand === 'left') leftHandTarget = carryHand;
+      else rightHandTarget = carryHand;
+    } else if (interaction?.kind === 'open_door') {
+      const reachPulse = Math.sin(clamp(t / Math.max(0.5, totalSec * 0.7), 0, 1) * Math.PI);
+      const doorHand: Vec2 = {
+        x: (interaction.hand === 'left' ? shoulderL.x : shoulderR.x) + 0.18 + reachPulse * 0.26,
+        y: (interaction.hand === 'left' ? shoulderL.y : shoulderR.y) - 0.22 + reachPulse * 0.18,
+      };
+      if (interaction.hand === 'left') leftHandTarget = doorHand;
+      else rightHandTarget = doorHand;
+    } else if (s.sitWeight > 0 && !isMoving) {
+      // Relaxed seated hands resting near lap/knees
+      leftHandTarget = {
+        x: shoulderL.x + 0.16 * s.sitWeight,
+        y: shoulderL.y - 0.42 + Math.sin(breathPhase) * 0.01,
+      };
+      rightHandTarget = {
+        x: shoulderR.x + 0.18 * s.sitWeight,
+        y: shoulderR.y - 0.42 + Math.sin(breathPhase) * 0.01,
+      };
+    }
+
     if (s.action === 'wave') {
       const waveOsc = Math.sin(t * Math.PI * 3.6);
       rightHandTarget = {
         x: shoulderR.x + 0.26 + waveOsc * 0.12,
         y: shoulderR.y + 0.34 + Math.cos(t * Math.PI * 3.6) * 0.03,
       };
-      if (!isMoving) {
+      if (!isMoving && interaction?.kind !== 'hold') {
         leftHandTarget = {
           x: shoulderL.x - 0.08 + Math.sin(breathPhase) * 0.02,
           y: shoulderL.y - 0.42,
@@ -888,28 +960,35 @@ export function solveCharacterMotion(params: {
       const pump = Math.sin(t * Math.PI * 4.0) * 0.07;
       leftHandTarget = { x: shoulderL.x - 0.20, y: shoulderL.y + 0.38 + pump };
       rightHandTarget = { x: shoulderR.x + 0.20, y: shoulderR.y + 0.38 - pump };
-    } else if (s.action === 'point') {
+    } else if (s.action === 'point' || interaction?.kind === 'point') {
       rightHandTarget = { x: shoulderR.x + 0.46, y: shoulderR.y + 0.08 };
-      if (!isMoving) {
+      if (!isMoving && interaction?.kind !== 'hold') {
         leftHandTarget = { x: shoulderL.x - 0.09, y: shoulderL.y - 0.41 };
       }
     } else if (s.action === 'talk' || s.action === 'react' || s.action === 'interact') {
       const g1 = Math.sin(t * Math.PI * 2.2) * 0.08;
       const g2 = Math.cos(t * Math.PI * 1.7) * 0.06;
-      rightHandTarget = {
-        x: shoulderR.x + 0.20 + g1,
-        y: shoulderR.y - 0.16 + g2,
-      };
-      if (!isMoving) {
+      if (interaction?.kind !== 'hold' || interaction.hand === 'left') {
+        rightHandTarget = {
+          x: shoulderR.x + 0.20 + g1,
+          y: shoulderR.y - 0.16 + g2,
+        };
+      }
+      if (!isMoving && (interaction?.kind !== 'hold' || interaction.hand === 'right')) {
         leftHandTarget = {
           x: shoulderL.x - 0.06 - g2 * 0.5,
           y: shoulderL.y - 0.32 + Math.abs(g1) * 0.4,
         };
       }
-    } else if (!isMoving) {
+    } else if (!isMoving && !interaction && s.sitWeight === 0) {
       // Subtle breathing sway on hanging hands when idle.
       leftHandTarget.x += Math.sin(breathPhase) * 0.015;
       rightHandTarget.x -= Math.sin(breathPhase) * 0.015;
+    }
+
+    // Apply smooth turn scale factor to root squash/turnX
+    if (s.turnScaleX < 0.999) {
+      squashScaleX *= s.turnScaleX;
     }
 
     // Elbows bend backward (-1 in facing-right frame).

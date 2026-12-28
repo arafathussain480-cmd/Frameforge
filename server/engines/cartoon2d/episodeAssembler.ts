@@ -15,9 +15,212 @@ export interface SceneSegmentInput {
   transitionDurationSeconds: number;
 }
 
+export interface SceneTimelineEntry {
+  sceneIndex: number;
+  startSeconds: number;
+  endSeconds: number;
+  rawDurationSeconds: number;
+  transitionOut: SceneTransitionType;
+  /** Effective overlap duration with the following scene (0 for last scene or hard cut). */
+  transitionDurationSeconds: number;
+  /** Net duration contributed before the next scene starts (`rawDurationSeconds - transitionDurationSeconds`). */
+  effectiveDurationSeconds: number;
+}
+
+const MAX_XFADE_BATCH_INPUTS = 8;
+const MIN_SCENE_DURATION_FOR_XFADE = 0.15;
+const MIN_MEANINGFUL_XFADE_SECONDS = 0.05;
+const MAX_XFADE_SECONDS = 0.8;
+
+/**
+ * Computes the safe effective transition duration between two consecutive scenes.
+ * - Hard cuts (`cut`) and the final scene strictly resolve to `0` (never downgraded to a crossfade).
+ * - Non-cut transitions clamp cleanly so very short scenes never yield negative or invalid offsets.
+ */
+export function computeSafeTransitionDuration(
+  seg: Pick<SceneSegmentInput, 'durationSeconds' | 'transitionOut' | 'transitionDurationSeconds'>,
+  nextSeg: Pick<SceneSegmentInput, 'durationSeconds'> | undefined,
+): number {
+  if (!nextSeg || seg.transitionOut === 'cut') return 0;
+  const requested = Number(seg.transitionDurationSeconds ?? 0);
+  if (!Number.isFinite(requested) || requested <= 0) return 0;
+  const curDur = Math.max(0, seg.durationSeconds);
+  const nxtDur = Math.max(0, nextSeg.durationSeconds);
+  if (curDur < MIN_SCENE_DURATION_FOR_XFADE || nxtDur < MIN_SCENE_DURATION_FOR_XFADE) {
+    return 0;
+  }
+  const maxAllowed = Math.min(MAX_XFADE_SECONDS, curDur * 0.45, nxtDur * 0.45);
+  const clamped = Math.min(requested, maxAllowed);
+  if (clamped < MIN_MEANINGFUL_XFADE_SECONDS) return 0;
+  return Number(clamped.toFixed(3));
+}
+
+/**
+ * Computes the exact cumulative scene timeline matching FFmpeg xfade/acrossfade assembly.
+ * Shared by both episode assembly and subtitle offset generation to prevent drift.
+ */
+export function computeSceneTimeline(
+  segments: Array<Pick<SceneSegmentInput, 'durationSeconds' | 'transitionOut' | 'transitionDurationSeconds'>>,
+): SceneTimelineEntry[] {
+  const entries: SceneTimelineEntry[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    const nextSeg = i < segments.length - 1 ? segments[i + 1] : undefined;
+    const rawDur = Math.max(0.05, Number(seg.durationSeconds) || 0.05);
+    const td = computeSafeTransitionDuration(
+      {
+        durationSeconds: rawDur,
+        transitionOut: seg.transitionOut,
+        transitionDurationSeconds: seg.transitionDurationSeconds,
+      },
+      nextSeg
+        ? { durationSeconds: Math.max(0.05, Number(nextSeg.durationSeconds) || 0.05) }
+        : undefined,
+    );
+    const startSeconds = Number(cursor.toFixed(3));
+    const endSeconds = Number((cursor + rawDur).toFixed(3));
+    const effectiveDur = Number(Math.max(0.05, rawDur - td).toFixed(3));
+    entries.push({
+      sceneIndex: i,
+      startSeconds,
+      endSeconds,
+      rawDurationSeconds: Number(rawDur.toFixed(3)),
+      transitionOut: td === 0 ? 'cut' : seg.transitionOut,
+      transitionDurationSeconds: td,
+      effectiveDurationSeconds: effectiveDur,
+    });
+    cursor += td === 0 ? rawDur : Math.max(0, rawDur - td);
+  }
+
+  return entries;
+}
+
+async function probeMediaDurationSeconds(filePath: string): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        filePath,
+      ],
+      { timeout: 15_000 },
+    );
+    const val = Number(stdout.trim());
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+interface WorkingClip {
+  path: string;
+  durationSeconds: number;
+  transitionOut: SceneTransitionType;
+  transitionDurationSeconds: number;
+}
+
+async function renderXfadeBatch(params: {
+  clips: WorkingClip[];
+  outputPath: string;
+  fps: number;
+}): Promise<WorkingClip> {
+  const { clips, outputPath, fps } = params;
+  if (clips.length === 1) {
+    fs.copyFileSync(clips[0].path, outputPath);
+    return { ...clips[0], path: outputPath };
+  }
+
+  const inputs: string[] = [];
+  for (const c of clips) inputs.push('-i', c.path);
+
+  const filters: string[] = [];
+  let prevV = '0:v';
+  let prevA = '0:a';
+  let cumulativeDuration = clips[0].durationSeconds;
+
+  for (let i = 0; i < clips.length - 1; i += 1) {
+    const cur = clips[i];
+    const next = clips[i + 1];
+    const td = Math.min(
+      Math.max(0, cur.transitionDurationSeconds),
+      Math.max(0, cumulativeDuration - 0.05),
+      Math.max(0, next.durationSeconds - 0.05),
+    );
+    const effectiveTd = cur.transitionOut === 'cut' || td < MIN_MEANINGFUL_XFADE_SECONDS ? 0 : Number(td.toFixed(3));
+    const xfadeType = effectiveTd > 0 ? cur.transitionOut : 'fade';
+    const offset = Number(Math.max(0, cumulativeDuration - effectiveTd).toFixed(3));
+    const outV = i === clips.length - 2 ? 'vout' : `v${i + 1}`;
+    const outA = i === clips.length - 2 ? 'aout' : `a${i + 1}`;
+
+    if (effectiveTd > 0) {
+      filters.push(`[${prevV}][${i + 1}:v]xfade=transition=${xfadeType}:duration=${effectiveTd.toFixed(3)}:offset=${offset.toFixed(3)}[${outV}]`);
+      filters.push(`[${prevA}][${i + 1}:a]acrossfade=d=${effectiveTd.toFixed(3)}[${outA}]`);
+      cumulativeDuration = Math.max(0.05, cumulativeDuration + next.durationSeconds - effectiveTd);
+    } else {
+      // True hard cut fallback inside a mixed run (zero crossfade overlap).
+      filters.push(`[${prevV}][${prevA}][${i + 1}:v][${i + 1}:a]concat=n=2:v=1:a=1[${outV}][${outA}]`);
+      cumulativeDuration = Math.max(0.05, cumulativeDuration + next.durationSeconds);
+    }
+    prevV = outV;
+    prevA = outA;
+  }
+
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      ...inputs,
+      '-filter_complex',
+      filters.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-r',
+      String(fps),
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-crf',
+      '22',
+      '-preset',
+      'medium',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ],
+    { timeout: 300_000, maxBuffer: 8 * 1024 * 1024 },
+  );
+
+  const last = clips[clips.length - 1];
+  return {
+    path: outputPath,
+    durationSeconds: Number(cumulativeDuration.toFixed(3)),
+    transitionOut: last.transitionOut,
+    transitionDurationSeconds: last.transitionDurationSeconds,
+  };
+}
+
 /**
  * Assembles multiple rendered scene videos + audio tracks into one playable H.264/AAC MP4
- * with real FFmpeg transitions (`xfade` + `acrossfade` or clean concat) and `+faststart`.
+ * with real FFmpeg transitions (`xfade` + `acrossfade`), true hard cuts, complete dialogue
+ * audio endings (no premature `-shortest` truncation), and no fixed scene-count limit.
  */
 export async function assembleEpisodeMp4(params: {
   segments: SceneSegmentInput[];
@@ -33,25 +236,52 @@ export async function assembleEpisodeMp4(params: {
   const height = params.height ?? 720;
   const fps = params.fps ?? 24;
 
-  // First ensure every segment is normalized with audio (generate silent stereo fallback only if explicitly omitted).
-  const normalizedPaths: string[] = [];
+  const tempPaths: string[] = [];
   const tmpSuffix = crypto.randomBytes(3).toString('hex');
+  const normalizedClips: WorkingClip[] = [];
+  let tempCounter = 0;
 
   try {
+    // 1. Normalize each segment without premature `-shortest`: extend video (clone last frame)
+    //    only if audio/dialogue runs longer than video, and pad audio only if video is longer.
     for (let i = 0; i < params.segments.length; i += 1) {
       const seg = params.segments[i];
       if (!fs.existsSync(seg.videoPath)) {
         throw new Error(`Missing rendered scene segment: ${seg.videoPath}`);
       }
       const normPath = `${params.outputMp4Path}.seg${i}.${tmpSuffix}.mp4`;
-      normalizedPaths.push(normPath);
+      tempPaths.push(normPath);
 
       const hasAudio = Boolean(seg.audioPath && fs.existsSync(seg.audioPath));
+      const videoDur = await probeMediaDurationSeconds(seg.videoPath);
+      const audioDur = hasAudio && seg.audioPath ? await probeMediaDurationSeconds(seg.audioPath) : 0;
+      const targetDur = Number(
+        Math.max(0.05, seg.durationSeconds || 0, videoDur, audioDur).toFixed(3),
+      );
+      const videoPadDur = Math.max(0, targetDur - videoDur);
+      const vfParts = [
+        `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
+        `fps=${fps}`,
+        ...(videoDur > 0 && videoPadDur > 0.02
+          ? [`tpad=stop_mode=clone:stop_duration=${(videoPadDur + 0.05).toFixed(3)}`]
+          : []),
+        `trim=duration=${targetDur.toFixed(3)}`,
+        'setpts=PTS-STARTPTS',
+        'format=yuv420p',
+      ];
+      const afParts = [
+        'aformat=sample_rates=48000:channel_layouts=stereo',
+        `apad=whole_dur=${targetDur.toFixed(3)}`,
+        `atrim=duration=${targetDur.toFixed(3)}`,
+        'asetpts=PTS-STARTPTS',
+      ];
+
       const args: string[] = ['-y', '-i', seg.videoPath];
       if (hasAudio && seg.audioPath) {
         args.push('-i', seg.audioPath);
       } else {
-        args.push('-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${seg.durationSeconds.toFixed(3)}`);
+        args.push('-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${targetDur.toFixed(3)}`);
       }
       args.push(
         '-map',
@@ -59,7 +289,9 @@ export async function assembleEpisodeMp4(params: {
         '-map',
         '1:a:0',
         '-vf',
-        `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,fps=${fps},format=yuv420p`,
+        vfParts.join(','),
+        '-af',
+        afParts.join(','),
         '-c:v',
         'libx264',
         '-preset',
@@ -74,85 +306,81 @@ export async function assembleEpisodeMp4(params: {
         '48000',
         '-ac',
         '2',
-        '-shortest',
+        '-t',
+        targetDur.toFixed(3),
         '-movflags',
         '+faststart',
         normPath,
       );
-      await execFileAsync('ffmpeg', args, { timeout: 120_000 });
+      await execFileAsync('ffmpeg', args, { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 });
+
+      const actualNormDur = await probeMediaDurationSeconds(normPath);
+      normalizedClips.push({
+        path: normPath,
+        durationSeconds: actualNormDur > 0 ? Number(actualNormDur.toFixed(3)) : targetDur,
+        transitionOut: seg.transitionOut,
+        transitionDurationSeconds: seg.transitionDurationSeconds,
+      });
     }
 
-    if (normalizedPaths.length === 1) {
-      fs.copyFileSync(normalizedPaths[0], params.outputMp4Path);
+    // 2. Compute safe per-edge transitions using actual normalized clip durations (zero fixed scene cap!).
+    const timeline = computeSceneTimeline(normalizedClips);
+    for (let i = 0; i < normalizedClips.length; i += 1) {
+      normalizedClips[i].transitionOut = timeline[i].transitionOut;
+      normalizedClips[i].transitionDurationSeconds = timeline[i].transitionDurationSeconds;
+    }
+
+    if (normalizedClips.length === 1) {
+      fs.copyFileSync(normalizedClips[0].path, params.outputMp4Path);
       return;
     }
 
-    // Use real xfade/acrossfade chain when all transitions are non-cut and segment count <= 16;
-    // fall back to stream-copy concat demuxer for very long episodes to keep RAM bounded.
-    const useXfade =
-      normalizedPaths.length <= 16 &&
-      params.segments.slice(0, -1).some((s) => s.transitionOut !== 'cut' && s.transitionDurationSeconds > 0);
+    // 3. Split into contiguous non-cut runs separated by true hard cuts (`transitionDurationSeconds === 0`).
+    const runs: WorkingClip[][] = [];
+    let currentRun: WorkingClip[] = [];
+    for (let i = 0; i < normalizedClips.length; i += 1) {
+      const clip = normalizedClips[i];
+      currentRun.push(clip);
+      if (clip.transitionDurationSeconds === 0 || i === normalizedClips.length - 1) {
+        runs.push(currentRun);
+        currentRun = [];
+      }
+    }
 
-    if (useXfade) {
-      const inputs: string[] = [];
-      for (const p of normalizedPaths) inputs.push('-i', p);
-
-      const filters: string[] = [];
-      let prevV = '0:v';
-      let prevA = '0:a';
-      let offset = 0;
-
-      for (let i = 0; i < normalizedPaths.length - 1; i += 1) {
-        const seg = params.segments[i];
-        const td = seg.transitionOut === 'cut'
-          ? 0.05
-          : Math.min(0.8, Math.max(0.1, seg.transitionDurationSeconds || 0.4));
-        const xfadeType = seg.transitionOut === 'cut' ? 'fade' : seg.transitionOut;
-        offset = Math.max(0.1, offset + seg.durationSeconds - td);
-        const outV = i === normalizedPaths.length - 2 ? 'vout' : `v${i + 1}`;
-        const outA = i === normalizedPaths.length - 2 ? 'aout' : `a${i + 1}`;
-        filters.push(`[${prevV}][${i + 1}:v]xfade=transition=${xfadeType}:duration=${td.toFixed(3)}:offset=${offset.toFixed(3)}[${outV}]`);
-        filters.push(`[${prevA}][${i + 1}:a]acrossfade=d=${td.toFixed(3)}[${outA}]`);
-        prevV = outV;
-        prevA = outA;
+    // 4. Fold each contiguous non-cut run hierarchically in batches of <= MAX_XFADE_BATCH_INPUTS
+    //    so episodes with >16 scenes preserve EVERY transition without blowing up FFmpeg RAM/FDs.
+    const runOutputPaths: string[] = [];
+    for (let rIdx = 0; rIdx < runs.length; rIdx += 1) {
+      let activeRun = runs[rIdx];
+      if (activeRun.length === 1) {
+        runOutputPaths.push(activeRun[0].path);
+        continue;
       }
 
-      await execFileAsync(
-        'ffmpeg',
-        [
-          '-y',
-          ...inputs,
-          '-filter_complex',
-          filters.join(';'),
-          '-map',
-          '[vout]',
-          '-map',
-          '[aout]',
-          '-c:v',
-          'libx264',
-          '-pix_fmt',
-          'yuv420p',
-          '-crf',
-          '22',
-          '-preset',
-          'medium',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '128k',
-          '-movflags',
-          '+faststart',
-          params.outputMp4Path,
-        ],
-        { timeout: 300_000 },
-      );
+      while (activeRun.length > 1) {
+        const batch = activeRun.slice(0, MAX_XFADE_BATCH_INPUTS);
+        const rest = activeRun.slice(MAX_XFADE_BATCH_INPUTS);
+        const batchOutPath = `${params.outputMp4Path}.xf${tempCounter++}.${tmpSuffix}.mp4`;
+        tempPaths.push(batchOutPath);
+        const merged = await renderXfadeBatch({
+          clips: batch,
+          outputPath: batchOutPath,
+          fps,
+        });
+        activeRun = [merged, ...rest];
+      }
+      runOutputPaths.push(activeRun[0].path);
+    }
+
+    // 5. Join hard-cut-separated runs cleanly with lossless stream-copy concat demuxer.
+    if (runOutputPaths.length === 1) {
+      fs.copyFileSync(runOutputPaths[0], params.outputMp4Path);
       return;
     }
 
     const listPath = `${params.outputMp4Path}.concat.${tmpSuffix}.txt`;
-    normalizedPaths.push(listPath);
-    const listBody = normalizedPaths
-      .slice(0, params.segments.length)
+    tempPaths.push(listPath);
+    const listBody = runOutputPaths
       .map((p) => `file '${path.resolve(p).replace(/'/g, "'\\''")}'`)
       .join('\n');
     fs.writeFileSync(listPath, `${listBody}\n`, 'utf-8');
@@ -176,7 +404,7 @@ export async function assembleEpisodeMp4(params: {
       { timeout: 180_000 },
     );
   } finally {
-    for (const p of normalizedPaths) {
+    for (const p of tempPaths) {
       try {
         if (fs.existsSync(p)) fs.unlinkSync(p);
       } catch {

@@ -2823,6 +2823,46 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ job: resumed });
   }));
 
+  app.get('/api/voice/profiles', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const profiles = await activeVoiceManager.profileStore.listProfiles();
+    res.json({ profiles });
+  }));
+
+  app.put('/api/voice/profiles', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const name = safeString(body.name, 120);
+    const defaultVoiceId = safeString(body.defaultVoiceId, 64);
+    if (!name || !defaultVoiceId) {
+      res.status(400).json({ error: 'name and defaultVoiceId are required.' });
+      return;
+    }
+    const pronunciationMap: Record<string, string> = {};
+    if (body.pronunciationMap && typeof body.pronunciationMap === 'object' && !Array.isArray(body.pronunciationMap)) {
+      for (const [k, v] of Object.entries(body.pronunciationMap as Record<string, unknown>)) {
+        const cleanK = safeString(k, 80);
+        const cleanV = safeString(v, 120);
+        if (cleanK && cleanV) pronunciationMap[cleanK] = cleanV;
+      }
+    }
+    const saved = await activeVoiceManager.profileStore.upsertProfile({
+      profileId: safeString(body.profileId, 120) || undefined,
+      characterId: safeString(body.characterId, 120) || null,
+      characterProfileId: safeString(body.characterProfileId, 120) || null,
+      name,
+      defaultVoiceId,
+      pitchSemitones: typeof body.pitchSemitones === 'number' ? body.pitchSemitones : undefined,
+      speakingSpeed: typeof body.speakingSpeed === 'number' ? body.speakingSpeed : undefined,
+      pronunciationMap,
+      deliveryNotes: safeString(body.deliveryNotes, 240),
+    });
+    await safeAudit(req, 'voice.profile.upsert', {
+      targetType: 'voice_profile',
+      targetId: saved.profileId,
+      metadata: { defaultVoiceId: saved.defaultVoiceId, pitchSemitones: saved.pitchSemitones, speakingSpeed: saved.speakingSpeed },
+    });
+    res.json({ profile: saved });
+  }));
+
   app.get('/api/voice/quality-test/latest', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
     res.json({ report: loadLatestVoiceQualityReport() });
   }));
@@ -3779,14 +3819,25 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     const voiceJob = await defaultVoiceStore.getJobById(run.assets.voiceJobId);
-    const segment = voiceJob?.segments.find(
-      (s) => s.segmentId === segmentId && s.status === 'completed' && s.wavPath,
-    );
-    if (!segment || !segment.wavPath) {
+    let wavCandidate: string | null = null;
+    if (voiceJob) {
+      if (segmentId.startsWith('line:')) {
+        const lineKey = segmentId.slice('line:'.length);
+        const merged = voiceJob.mergedLineWavPaths?.[lineKey];
+        if (merged) wavCandidate = merged;
+      }
+      if (!wavCandidate) {
+        const segment = voiceJob.segments.find(
+          (s) => s.segmentId === segmentId && s.status === 'completed' && s.wavPath,
+        );
+        wavCandidate = segment?.wavPath ?? null;
+      }
+    }
+    if (!wavCandidate) {
       res.status(404).json({ error: 'Completed voice segment not found.' });
       return;
     }
-    const resolvedWav = path.resolve(segment.wavPath);
+    const resolvedWav = path.resolve(wavCandidate);
     const allowedRoot = path.resolve(ARTIFACTS_DIR) + path.sep;
     if (!resolvedWav.startsWith(allowedRoot) || !fs.existsSync(resolvedWav)) {
       res.status(404).json({ error: 'Voice audio file is not available.' });

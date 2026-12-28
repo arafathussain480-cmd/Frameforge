@@ -84,7 +84,7 @@ function stripVolatileSceneFields(scene: SceneSpec): unknown {
   };
 }
 
-export const RIG_COMPILER_ENGINE_VERSION = '2026.12-phase1a';
+export const RIG_COMPILER_ENGINE_VERSION = '2026.12-phase2-3';
 
 export interface RenderHashOptions {
   compilerVersionOverride?: string;
@@ -117,7 +117,11 @@ function collectSceneAssetPackHashes(
   characterAssetPackHashes: Record<string, string>;
 } {
   const sceneAssetPackHash =
-    (override && override.trim()) || scene.assetPackHash || manifest.assetPackHash || null;
+    (override && override.trim()) ||
+    scene.assetPackHash ||
+    scene.environmentSpec?.packHash ||
+    manifest.assetPackHash ||
+    null;
   const usedIds = new Set<string>((scene.characters ?? []).map((c) => c.characterId));
   const characterAssetPackHashes: Record<string, string> = {};
 
@@ -130,6 +134,9 @@ function collectSceneAssetPackHashes(
     if (p.assetPackHash) {
       characterAssetPackHashes[`placement:${p.characterId}`] = p.assetPackHash;
     }
+  }
+  if (scene.environmentSpec?.packHash) {
+    characterAssetPackHashes['environment:pack'] = scene.environmentSpec.packHash;
   }
   return { sceneAssetPackHash, characterAssetPackHashes };
 }
@@ -542,3 +549,109 @@ export class EpisodeProgressTracker {
     await this.persist();
   }
 }
+
+export interface SceneFrameMotionReport {
+  status: 'ok' | 'suspect_stalled' | 'frozen' | 'broken';
+  totalFrames: number;
+  sampledIndices: number[];
+  sampledCount: number;
+  uniqueSampledHashes: number;
+  maxConsecutiveDuplicateRun: number;
+  allIdentical: boolean;
+  reason: string | null;
+}
+
+/**
+ * Multi-frame static detection using evenly spaced representative frame hashes
+ * (up to 7 samples across the timeline instead of only first/last).
+ * - Rejects empty/broken renders (`totalFrames === 0`) and completely frozen scenes
+ *   where every sampled frame is byte-for-byte identical (unless `allowStaticScene`).
+ * - Warns (`suspect_stalled`) on long repeated runs inside an animated scene without
+ *   falsely rejecting legitimate scenes that contain intentional still holds.
+ */
+export function analyzeSceneFrameHashes(
+  frameHashes: string[],
+  options: { maxSamples?: number; allowStaticScene?: boolean; stallRunWarningThreshold?: number } = {},
+): SceneFrameMotionReport {
+  const totalFrames = frameHashes.length;
+  if (totalFrames === 0) {
+    return {
+      status: 'broken',
+      totalFrames: 0,
+      sampledIndices: [],
+      sampledCount: 0,
+      uniqueSampledHashes: 0,
+      maxConsecutiveDuplicateRun: 0,
+      allIdentical: false,
+      reason: 'No rendered frames found.',
+    };
+  }
+
+  const maxSamples = Math.max(2, Math.min(15, options.maxSamples ?? 7));
+  const indices: number[] = [];
+  if (totalFrames <= maxSamples) {
+    for (let i = 0; i < totalFrames; i += 1) indices.push(i);
+  } else {
+    const seen = new Set<number>();
+    for (let s = 0; s < maxSamples; s += 1) {
+      const idx = Math.round((s / (maxSamples - 1)) * (totalFrames - 1));
+      if (!seen.has(idx)) {
+        seen.add(idx);
+        indices.push(idx);
+      }
+    }
+  }
+
+  const sampledHashes = indices.map((i) => frameHashes[i]);
+  const uniqueSampledHashes = new Set(sampledHashes).size;
+  let maxRun = 1;
+  let curRun = 1;
+  for (let i = 1; i < sampledHashes.length; i += 1) {
+    if (sampledHashes[i] === sampledHashes[i - 1]) {
+      curRun += 1;
+      if (curRun > maxRun) maxRun = curRun;
+    } else {
+      curRun = 1;
+    }
+  }
+
+  const allIdentical = totalFrames >= 2 && uniqueSampledHashes === 1;
+  if (allIdentical && !options.allowStaticScene) {
+    return {
+      status: 'frozen',
+      totalFrames,
+      sampledIndices: indices,
+      sampledCount: sampledHashes.length,
+      uniqueSampledHashes,
+      maxConsecutiveDuplicateRun: maxRun,
+      allIdentical: true,
+      reason: `Completely frozen scene: all ${sampledHashes.length}/${sampledHashes.length} sampled frames share identical hash.`,
+    };
+  }
+
+  const stallThreshold = Math.max(3, options.stallRunWarningThreshold ?? Math.min(5, Math.max(4, sampledHashes.length - 1)));
+  if (!allIdentical && maxRun >= stallThreshold) {
+    return {
+      status: 'suspect_stalled',
+      totalFrames,
+      sampledIndices: indices,
+      sampledCount: sampledHashes.length,
+      uniqueSampledHashes,
+      maxConsecutiveDuplicateRun: maxRun,
+      allIdentical: false,
+      reason: `Scene contains a run of ${maxRun}/${sampledHashes.length} identical consecutive sampled frames (possible stall or intentional hold).`,
+    };
+  }
+
+  return {
+    status: 'ok',
+    totalFrames,
+    sampledIndices: indices,
+    sampledCount: sampledHashes.length,
+    uniqueSampledHashes,
+    maxConsecutiveDuplicateRun: maxRun,
+    allIdentical,
+    reason: null,
+  };
+}
+

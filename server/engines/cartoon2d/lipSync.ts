@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import type { DialogueLine, LipSyncCue, MouthViseme } from './types.ts';
+import type { DialogueLine, EpisodeManifest, LipSyncCue, MouthViseme } from './types.ts';
 
 const VISEME_OPENNESS: Record<MouthViseme, number> = {
   closed: 0.08,
@@ -43,17 +44,28 @@ function charPairToViseme(pair: string): MouthViseme {
   return 'wide';
 }
 
+export interface LipSyncGenerationOptions {
+  /** Optional total scene frame count ceiling; prevents mouth animation past scene end. */
+  maxSceneFrames?: number | null;
+}
+
 /**
  * Generates frame-accurate lip-sync mouth cues (24 fps default) from dialogue lines.
  * Supports optional audio RMS energy envelopes (from real WAV TTS output) so mouth
- * openness locks to actual speech timing and silences.
+ * openness locks to actual active speech timing, stays closed during leading/trailing
+ * silence, and resolves overlapping cues cleanly per character speaker.
  */
 export function generateLipSyncCues(
   lines: DialogueLine[],
   fps = 24,
   rmsEnvelopesByLineId?: Record<string, number[]>,
+  options?: LipSyncGenerationOptions,
 ): LipSyncCue[] {
-  const cues: LipSyncCue[] = [];
+  const rawCues: LipSyncCue[] = [];
+  const sceneFrameCeiling =
+    typeof options?.maxSceneFrames === 'number' && options.maxSceneFrames > 0
+      ? Math.round(options.maxSceneFrames)
+      : null;
 
   for (const line of lines) {
     if (!line.speakerId || line.speakerId === 'narrator') continue;
@@ -64,24 +76,78 @@ export function generateLipSyncCues(
     const chars = Array.from(text);
     if (chars.length === 0) continue;
 
-    // Group roughly 2-3 frames per phoneme step for crisp readable cartoon mouth shapes.
-    const framesPerViseme = Math.max(2, Math.min(4, Math.floor(totalFrames / Math.max(1, chars.length / 2))));
-    const env = rmsEnvelopesByLineId?.[line.id];
+    const lineEndFrame =
+      sceneFrameCeiling !== null
+        ? Math.min(sceneFrameCeiling, startFrame + totalFrames)
+        : startFrame + totalFrames;
+    if (lineEndFrame <= startFrame) continue;
 
-    let cursorFrame = startFrame;
-    const lineEndFrame = startFrame + totalFrames;
+    const env = rmsEnvelopesByLineId?.[line.id];
+    let activeStartFrame = startFrame;
+    let activeEndFrame = lineEndFrame;
+
+    if (env && env.length > 0) {
+      let firstActive = -1;
+      let lastActive = -1;
+      for (let idx = 0; idx < env.length; idx += 1) {
+        if (env[idx] >= 0.08) {
+          if (firstActive === -1) firstActive = idx;
+          lastActive = idx;
+        }
+      }
+
+      if (firstActive === -1) {
+        // Silent WAV: keep mouth closed throughout the line window.
+        rawCues.push({
+          speakerId: line.speakerId,
+          startFrame,
+          endFrame: lineEndFrame,
+          viseme: 'closed',
+          openness: 0.08,
+        });
+        continue;
+      }
+
+      const spanFrames = lineEndFrame - startFrame;
+      activeStartFrame = startFrame + Math.floor((firstActive / env.length) * spanFrames);
+      activeEndFrame = Math.min(
+        lineEndFrame,
+        startFrame + Math.max(firstActive + 1, Math.ceil(((lastActive + 1) / env.length) * spanFrames)),
+      );
+      if (activeEndFrame <= activeStartFrame) {
+        activeEndFrame = Math.min(lineEndFrame, activeStartFrame + 1);
+      }
+      if (activeStartFrame > startFrame) {
+        rawCues.push({
+          speakerId: line.speakerId,
+          startFrame,
+          endFrame: activeStartFrame,
+          viseme: 'closed',
+          openness: 0.08,
+        });
+      }
+    }
+
+    const activeSpanFrames = Math.max(1, activeEndFrame - activeStartFrame);
+    // Group roughly 2-4 frames per phoneme step across active speech span.
+    const framesPerViseme = Math.max(
+      1,
+      Math.min(4, Math.floor(activeSpanFrames / Math.max(1, chars.length / 2))),
+    );
+
+    let cursorFrame = activeStartFrame;
     let charIdx = 0;
 
-    while (cursorFrame < lineEndFrame && charIdx < chars.length) {
+    while (cursorFrame < activeEndFrame && charIdx < chars.length) {
       const pair = text.slice(charIdx, charIdx + 2);
       const step = pair === 'th' || pair === 'sh' || pair === 'ch' || pair === 'oo' || pair === 'ee' ? 2 : 1;
       let viseme = charPairToViseme(pair);
-      const nextFrame = Math.min(lineEndFrame, cursorFrame + framesPerViseme);
+      const nextFrame = Math.min(activeEndFrame, cursorFrame + framesPerViseme);
 
       // Modulate openness with actual TTS WAV RMS envelope when available.
       let openness = VISEME_OPENNESS[viseme];
       if (env && env.length > 0) {
-        const ratio = (cursorFrame - startFrame) / Math.max(1, totalFrames);
+        const ratio = (cursorFrame - startFrame) / Math.max(1, lineEndFrame - startFrame);
         const envIdx = Math.min(env.length - 1, Math.max(0, Math.floor(ratio * env.length)));
         const energy = env[envIdx];
         if (energy < 0.08) {
@@ -92,12 +158,12 @@ export function generateLipSyncCues(
         }
       }
 
-      const prev = cues[cues.length - 1];
+      const prev = rawCues[rawCues.length - 1];
       if (prev && prev.speakerId === line.speakerId && prev.viseme === viseme && prev.endFrame === cursorFrame) {
         prev.endFrame = nextFrame;
         prev.openness = Math.max(prev.openness, openness);
       } else {
-        cues.push({
+        rawCues.push({
           speakerId: line.speakerId,
           startFrame: cursorFrame,
           endFrame: nextFrame,
@@ -110,17 +176,72 @@ export function generateLipSyncCues(
       charIdx += step;
     }
 
-    // Ensure mouth cleanly closes at the end of every spoken line.
-    cues.push({
-      speakerId: line.speakerId,
-      startFrame: lineEndFrame,
-      endFrame: lineEndFrame + 2,
-      viseme: 'closed',
-      openness: 0.08,
-    });
+    // Ensure mouth closes cleanly right when spoken audio ends (never animating into silence tail).
+    const closeStart = activeEndFrame;
+    const closeTargetEnd =
+      sceneFrameCeiling !== null
+        ? Math.min(sceneFrameCeiling, closeStart + 2)
+        : activeEndFrame < lineEndFrame
+          ? lineEndFrame
+          : closeStart + 2;
+    const closeEnd = Math.max(closeStart + 1, closeTargetEnd);
+    if (sceneFrameCeiling === null || closeStart < sceneFrameCeiling) {
+      rawCues.push({
+        speakerId: line.speakerId,
+        startFrame: closeStart,
+        endFrame: sceneFrameCeiling !== null ? Math.min(sceneFrameCeiling, closeEnd) : closeEnd,
+        viseme: 'closed',
+        openness: 0.08,
+      });
+    }
   }
 
-  return cues;
+  // Resolve any overlapping frames independently per speaker while preserving multi-character concurrency.
+  const bySpeaker = new Map<string, LipSyncCue[]>();
+  const speakerOrder: string[] = [];
+  for (const cue of rawCues) {
+    if (cue.endFrame <= cue.startFrame) continue;
+    if (!bySpeaker.has(cue.speakerId)) {
+      bySpeaker.set(cue.speakerId, []);
+      speakerOrder.push(cue.speakerId);
+    }
+    bySpeaker.get(cue.speakerId)!.push(cue);
+  }
+
+  const resolved: LipSyncCue[] = [];
+  for (const speakerId of speakerOrder) {
+    const sorted = bySpeaker
+      .get(speakerId)!
+      .sort((a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame);
+    const cleaned: LipSyncCue[] = [];
+    for (const cue of sorted) {
+      while (cleaned.length > 0 && cleaned[cleaned.length - 1].endFrame > cue.startFrame) {
+        const prev = cleaned[cleaned.length - 1];
+        if (prev.startFrame < cue.startFrame) {
+          prev.endFrame = cue.startFrame;
+          break;
+        }
+        // Duplicate/fully overshadowed cue starting at >= current startFrame
+        if (prev.viseme === 'closed' && cue.viseme !== 'closed') {
+          cleaned.pop();
+        } else {
+          cue.startFrame = prev.endFrame;
+          break;
+        }
+      }
+      if (cue.endFrame <= cue.startFrame) continue;
+      const last = cleaned[cleaned.length - 1];
+      if (last && last.viseme === cue.viseme && last.endFrame === cue.startFrame) {
+        last.endFrame = cue.endFrame;
+        last.openness = Math.max(last.openness, cue.openness);
+      } else {
+        cleaned.push(cue);
+      }
+    }
+    resolved.push(...cleaned);
+  }
+
+  return resolved;
 }
 
 /**
@@ -251,7 +372,7 @@ export function buildRmsEnvelopesForDialogueLines(
   for (const line of lines) {
     if (!line.speakerId || line.speakerId === 'narrator') continue;
     const candidatePath =
-      line.audioFilePath && fs.existsSync(line.audioFilePath)
+      line.audioFilePath && isValidWavFileOnDisk(line.audioFilePath)
         ? line.audioFilePath
         : line.voiceSegmentId && options.segmentWavPathById?.has(line.voiceSegmentId)
           ? options.segmentWavPathById.get(line.voiceSegmentId)
@@ -279,3 +400,155 @@ export function estimateDialogueDurationSeconds(text: string): number {
   // Natural cartoon dialogue pace (~145 words/min = 2.42 words/sec) plus brief pause.
   return Math.max(1.2, Number((words / 2.42 + 0.45).toFixed(2)));
 }
+
+/**
+ * Verifies that a WAV file exists on disk, is non-empty, and has a valid RIFF/WAVE header.
+ */
+export function isValidWavFileOnDisk(filePath: string | null | undefined): boolean {
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) return false;
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 44) return false;
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const header = Buffer.alloc(12);
+      const read = fs.readSync(fd, header, 0, 12, 0);
+      if (read < 12) return false;
+      return (
+        header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        header.subarray(8, 12).toString('ascii') === 'WAVE'
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function resolveDialogueWavPath(
+  line: DialogueLine,
+  segmentWavPathById?: Map<string, string>,
+): string | null {
+  if (line.audioFilePath && isValidWavFileOnDisk(line.audioFilePath)) {
+    return line.audioFilePath;
+  }
+  if (line.voiceSegmentId && segmentWavPathById?.has(line.voiceSegmentId)) {
+    const segPath = segmentWavPathById.get(line.voiceSegmentId) ?? null;
+    if (segPath && isValidWavFileOnDisk(segPath)) return segPath;
+  }
+  if (line.audioFilePath && fs.existsSync(line.audioFilePath)) {
+    return line.audioFilePath;
+  }
+  return null;
+}
+
+function sha256FileSafe(filePath: string | null): string {
+  if (!filePath) return 'missing';
+  try {
+    if (!isValidWavFileOnDisk(filePath)) return 'invalid';
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 24);
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/**
+ * Computes a deterministic content fingerprint for a scene's lip-sync inputs,
+ * including the SHA-256 of each dialogue line's current WAV file on disk.
+ * Changes whenever any WAV is regenerated, replaced, edited, or disappears.
+ */
+export function computeSceneLipSyncAudioSignature(
+  lines: DialogueLine[],
+  fps = 24,
+  options: { segmentWavPathById?: Map<string, string> } = {},
+): string {
+  const entries = (lines ?? [])
+    .filter((l) => Boolean(l.speakerId && l.speakerId !== 'narrator'))
+    .map((line) => {
+      const wavPath = resolveDialogueWavPath(line, options.segmentWavPathById);
+      return {
+        id: line.id,
+        speakerId: line.speakerId,
+        text: line.text.trim(),
+        startOffsetSeconds: Number((line.startOffsetSeconds ?? 0).toFixed(3)),
+        durationSeconds: Number((line.actualDurationSeconds ?? line.estimatedDurationSeconds ?? 0).toFixed(3)),
+        wavHash: sha256FileSafe(wavPath),
+      };
+    });
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ v: 1, fps, entries }), 'utf-8')
+    .digest('hex')
+    .slice(0, 24);
+}
+
+/**
+ * Computes a deterministic content fingerprint across all scenes of a 2D episode manifest.
+ */
+export function computeEpisodeLipSyncAudioSignature(
+  manifest: Pick<EpisodeManifest, 'fps' | 'scenes'>,
+  options: { segmentWavPathById?: Map<string, string> } = {},
+): string {
+  const sceneEntries = (manifest.scenes ?? []).map((scene) => ({
+    sceneId: scene.id,
+    sig: computeSceneLipSyncAudioSignature(scene.dialogue ?? [], manifest.fps, options),
+  }));
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ v: 1, fps: manifest.fps, sceneEntries }), 'utf-8')
+    .digest('hex')
+    .slice(0, 24);
+}
+
+export interface RecomputeEpisodeLipSyncResult {
+  totalCues: number;
+  totalWavLines: number;
+  totalFallbackLines: number;
+  warnings: string[];
+  signature: string;
+  sceneSignatures: Record<string, string>;
+}
+
+/**
+ * Invalidates stale lipSyncCues across every scene and regenerates fresh cues
+ * strictly from the current dialogue audio files on disk (with safe neutral fallback
+ * when a WAV is unavailable). Preserves Bangla and English phoneme mappings.
+ */
+export function recomputeEpisodeLipSync(
+  manifest: Pick<EpisodeManifest, 'fps' | 'scenes'>,
+  options: { segmentWavPathById?: Map<string, string> } = {},
+): RecomputeEpisodeLipSyncResult {
+  let totalCues = 0;
+  let totalWavLines = 0;
+  let totalFallbackLines = 0;
+  const warnings: string[] = [];
+  const sceneSignatures: Record<string, string> = {};
+
+  for (const scene of manifest.scenes) {
+    // Explicitly invalidate any prior cues before rebuilding for this scene.
+    scene.lipSyncCues = [];
+    const dialogue = scene.dialogue ?? [];
+    const rmsBatch = buildRmsEnvelopesForDialogueLines(dialogue, manifest.fps, {
+      segmentWavPathById: options.segmentWavPathById,
+    });
+    totalWavLines += rmsBatch.extractedCount;
+    totalFallbackLines += rmsBatch.fallbackCount;
+    warnings.push(...rmsBatch.warnings);
+    const cues = generateLipSyncCues(dialogue, manifest.fps, rmsBatch.envelopes);
+    scene.lipSyncCues = cues;
+    totalCues += cues.length;
+    sceneSignatures[scene.id] = computeSceneLipSyncAudioSignature(dialogue, manifest.fps, options);
+  }
+
+  return {
+    totalCues,
+    totalWavLines,
+    totalFallbackLines,
+    warnings,
+    signature: computeEpisodeLipSyncAudioSignature(manifest, options),
+    sceneSignatures,
+  };
+}
+

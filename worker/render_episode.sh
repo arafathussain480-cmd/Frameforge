@@ -18,6 +18,9 @@ PROGRESS_FILE="${PROGRESS_FILE:-$OUT_DIR/progress.json}"
 PROGRESS_UPDATE_URL="${PROGRESS_UPDATE_URL:-}"
 REQUIRE_TTS="${REQUIRE_TTS:-false}"
 
+MAX_SCENE_RETRIES="${MAX_SCENE_RETRIES:-2}"
+LOCK_FILE="$OUT_DIR/.render.lock"
+
 if [[ -z "$MANIFEST_PATH" || ! -f "$MANIFEST_PATH" ]]; then
   echo "ERROR: Episode manifest JSON not found: $MANIFEST_PATH" >&2
   exit 2
@@ -29,8 +32,21 @@ REPORT_FILE="$OUT_DIR/episode-report.json"
 FINAL_MP4="$OUT_DIR/episode.mp4"
 touch "$LOG_FILE"
 
+if [[ -f "$LOCK_FILE" ]]; then
+  EXISTING_PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+  if [[ "$EXISTING_PID" =~ ^[0-9]+$ ]] && [[ "$EXISTING_PID" != "$$" ]] && kill -0 "$EXISTING_PID" 2>/dev/null; then
+    echo "ERROR: Duplicate render prevented — active render_episode.sh PID $EXISTING_PID holds $LOCK_FILE" >&2
+    exit 1
+  fi
+fi
+echo "$$" > "$LOCK_FILE"
+
+# Sweep orphaned partial/tmp files before starting
+find "$OUT_DIR/scenes" -type f \( -name "*.tmp" -o -name "*.part" \) -delete 2>/dev/null || true
+
 dump_log_on_failure() {
   local rc=$?
+  rm -f "$LOCK_FILE" 2>/dev/null || true
   if [[ "$rc" -ne 0 && -f "$LOG_FILE" ]]; then
     echo "ERROR: render_episode.sh failed (exit code $rc). Last 80 lines of $LOG_FILE:" >&2
     tail -n 80 "$LOG_FILE" >&2 || true
@@ -55,33 +71,55 @@ log "Compiling Synfig .sif scenes from manifest: $MANIFEST_PATH"
 node --import tsx -e "
 import fs from 'node:fs';
 import path from 'node:path';
+import { validateAndRepairEpisodeContinuity } from './server/engines/cartoon2d/continuityValidator.ts';
+import { CartoonAssetPipeline } from './server/engines/cartoon2d/assetPipeline.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
-const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
-const outDir = process.argv[2];
-let totalLipSync = 0;
-for (const scene of manifest.scenes) {
-  totalLipSync += Array.isArray(scene.lipSyncCues) ? scene.lipSyncCues.length : 0;
-  const xml = compileSceneToSynfigXml(scene, manifest.characters, {
+(async () => {
+  const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+  const { manifest, report: continuity } = validateAndRepairEpisodeContinuity(rawManifest, { applyRepairs: true });
+  const usesV2 =
+    manifest.rigCompilerVersion === 'synfig-rig-v2' ||
+    manifest.characters.some((c) => c.rigVersion === 'synfig-rig-v2') ||
+    manifest.scenes.some((s) => s.rigCompilerVersion === 'synfig-rig-v2');
+  const outDir = process.argv[2];
+  if (usesV2) {
+    const assetPipeline = new CartoonAssetPipeline({
+      cacheRootDir: path.join(outDir, 'v2-assets'),
+      syncCloudinary: false,
+      enableOptionalFlux: false,
+    });
+    await assetPipeline.prepareEpisodeAssets(manifest);
+  }
+  fs.writeFileSync(path.join(outDir, 'manifest.resolved.json'), JSON.stringify(manifest, null, 2), 'utf-8');
+  let totalLipSync = 0;
+  for (const scene of manifest.scenes) {
+    totalLipSync += Array.isArray(scene.lipSyncCues) ? scene.lipSyncCues.length : 0;
+    const xml = compileSceneToSynfigXml(scene, manifest.characters, {
+      width: manifest.width || 1280,
+      height: manifest.height || 720,
+      fps: manifest.fps || 24,
+      rigCompilerVersion: manifest.rigCompilerVersion,
+    });
+    const sceneDir = path.join(outDir, 'scenes', scene.id);
+    fs.mkdirSync(sceneDir, { recursive: true });
+    fs.writeFileSync(path.join(sceneDir, 'scene.sif'), xml, 'utf-8');
+  }
+  fs.writeFileSync(path.join(outDir, 'scene-list.json'), JSON.stringify(manifest.scenes.map(s => ({
+    id: s.id,
+    durationSeconds: s.durationSeconds,
+    transitionOut: s.transitionOut || 'fade',
+    transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
+    mood: (s.musicCues && s.musicCues[0] && s.musicCues[0].mood) || 'calm',
     width: manifest.width || 1280,
     height: manifest.height || 720,
     fps: manifest.fps || 24,
-  });
-  const sceneDir = path.join(outDir, 'scenes', scene.id);
-  fs.mkdirSync(sceneDir, { recursive: true });
-  fs.writeFileSync(path.join(sceneDir, 'scene.sif'), xml, 'utf-8');
-}
-fs.writeFileSync(path.join(outDir, 'scene-list.json'), JSON.stringify(manifest.scenes.map(s => ({
-  id: s.id,
-  durationSeconds: s.durationSeconds,
-  transitionOut: s.transitionOut || 'fade',
-  transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
-  mood: (s.musicCues && s.musicCues[0] && s.musicCues[0].mood) || 'calm',
-  width: manifest.width || 1280,
-  height: manifest.height || 720,
-  fps: manifest.fps || 24,
-}))), 'utf-8');
-console.log('Compiled ' + manifest.scenes.length + ' Synfig scene(s) with ' + totalLipSync + ' preserved lipSyncCue(s).');
+  }))), 'utf-8');
+  console.log('Compiled ' + manifest.scenes.length + ' Synfig scene(s) with ' + totalLipSync + ' preserved lipSyncCue(s). Continuity: ' + continuity.summary);
+})();
 " "$MANIFEST_PATH" "$OUT_DIR" >>"$LOG_FILE" 2>&1
+if [[ -f "$OUT_DIR/manifest.resolved.json" ]]; then
+  MANIFEST_PATH="$OUT_DIR/manifest.resolved.json"
+fi
 
 WIDTH="$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m.width||1280);" "$MANIFEST_PATH")"
 HEIGHT="$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m.height||720);" "$MANIFEST_PATH")"
@@ -188,63 +226,104 @@ import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeR
   DUR="$(node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(l.find(x=>x.id===process.argv[2]).durationSeconds);" "$OUT_DIR/scene-list.json" "$SCENE_ID")"
   END_FRAME="$(node -e "console.log(Math.max(12, Math.round(Number(process.argv[1])*Number(process.argv[2]))-1));" "$DUR" "$FPS")"
 
-  log "Scene $SCENE_ID: rendering ($END_FRAME end-frame @ ${FPS}fps, ${WIDTH}x${HEIGHT})..."
-  if ! synfig -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
-    -o "$FRAMES_DIR/frame.png" "$SCENE_DIR/scene.sif" >>"$LOG_FILE" 2>&1; then
-    node --import tsx -e "
+  SCENE_ATTEMPT=0
+  SCENE_RENDER_OK=0
+  while [[ "$SCENE_ATTEMPT" -le "$MAX_SCENE_RETRIES" ]]; do
+    rm -rf "$FRAMES_DIR"
+    rm -f "$SCENE_DIR/scene.tmp.mp4"
+    mkdir -p "$FRAMES_DIR"
+
+    if [[ "$SCENE_ATTEMPT" -eq 0 ]]; then
+      log "Scene $SCENE_ID: rendering ($END_FRAME end-frame @ ${FPS}fps, ${WIDTH}x${HEIGHT})..."
+    else
+      log "Scene $SCENE_ID: retry attempt $SCENE_ATTEMPT/$MAX_SCENE_RETRIES after partial cleanup..."
+    fi
+
+    if ! synfig -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
+      -o "$FRAMES_DIR/frame.png" "$SCENE_DIR/scene.sif" >>"$LOG_FILE" 2>&1; then
+      log "WARN: Synfig render error for $SCENE_ID (attempt $((SCENE_ATTEMPT+1)))"
+      SCENE_ATTEMPT=$((SCENE_ATTEMPT+1))
+      continue
+    fi
+
+    FIRST_F="$(find "$FRAMES_DIR" -maxdepth 1 -name 'frame*.png' | sort | head -n 1)"
+    if [[ -z "$FIRST_F" ]]; then
+      log "WARN: Synfig produced no frames for $SCENE_ID (attempt $((SCENE_ATTEMPT+1)))"
+      SCENE_ATTEMPT=$((SCENE_ATTEMPT+1))
+      continue
+    fi
+
+    MOTION_CHECK_OUT="$(node --import tsx -e "
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
-(async () => {
-  const r = loadProgressRecord(process.argv[1]);
-  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Synfig render failed.');
-})();
-" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
-    exit 1
-  fi
+import path from 'node:path';
+import { analyzeSceneFrameHashes } from './server/engines/cartoon2d/episodeProgress.ts';
+const dir = process.argv[1];
+const files = fs.readdirSync(dir).filter((f) => /^frame.*\.png$/i.test(f)).sort().map((f) => path.join(dir, f));
+const maxSamples = 7;
+const sampledFiles = [];
+if (files.length <= maxSamples) {
+  sampledFiles.push(...files);
+} else {
+  const seen = new Set();
+  for (let s = 0; s < maxSamples; s += 1) {
+    const idx = Math.round((s / (maxSamples - 1)) * (files.length - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      sampledFiles.push(files[idx]);
+    }
+  }
+}
+const hashes = sampledFiles.map((fp) => crypto.createHash('sha256').update(fs.readFileSync(fp)).digest('hex'));
+const report = analyzeSceneFrameHashes(hashes, { maxSamples });
+console.log(JSON.stringify({ ...report, totalFrames: files.length }));
+" "$FRAMES_DIR" 2>>"$LOG_FILE" || echo '{"status":"broken","reason":"Motion hash analysis failed."}')"
 
-  FIRST_F="$(find "$FRAMES_DIR" -maxdepth 1 -name 'frame*.png' | sort | head -n 1)"
-  LAST_F="$(find "$FRAMES_DIR" -maxdepth 1 -name 'frame*.png' | sort | tail -n 1)"
-  if [[ -z "$FIRST_F" || -z "$LAST_F" ]]; then
+    MOTION_STATUS="$(node -e "const r=JSON.parse(process.argv[1]); console.log(r.status||'broken');" "$MOTION_CHECK_OUT")"
+    MOTION_SUMMARY="$(node -e "const r=JSON.parse(process.argv[1]); console.log('frames='+(r.totalFrames||0)+' sampled='+(r.sampledCount||0)+' unique='+(r.uniqueSampledHashes||0)+' maxRun='+(r.maxConsecutiveDuplicateRun||0));" "$MOTION_CHECK_OUT")"
+    if [[ "$MOTION_STATUS" == "frozen" || "$MOTION_STATUS" == "broken" ]]; then
+      MOTION_REASON="$(node -e "const r=JSON.parse(process.argv[1]); console.log(r.reason||'Rendered frames appear static.');" "$MOTION_CHECK_OUT")"
+      log "WARN: Scene $SCENE_ID motion check ($MOTION_SUMMARY): $MOTION_REASON (attempt $((SCENE_ATTEMPT+1)))"
+      SCENE_ATTEMPT=$((SCENE_ATTEMPT+1))
+      continue
+    elif [[ "$MOTION_STATUS" == "suspect_stalled" ]]; then
+      MOTION_REASON="$(node -e "const r=JSON.parse(process.argv[1]); console.log(r.reason||'');" "$MOTION_CHECK_OUT")"
+      log "WARN: Scene $SCENE_ID motion check ($MOTION_SUMMARY): $MOTION_REASON"
+    else
+      log "Scene $SCENE_ID motion check OK ($MOTION_SUMMARY)."
+    fi
+
+    START_NUM="0"
+    PATTERN="$FRAMES_DIR/frame.%04d.png"
+    if [[ "$FIRST_F" =~ frame\.([0-9]+)\.png$ ]]; then
+      NUM_STR="${BASH_REMATCH[1]}"
+      START_NUM="$((10#$NUM_STR))"
+      PATTERN="$FRAMES_DIR/frame.%0${#NUM_STR}d.png"
+    fi
+
+    if ! ffmpeg -y -framerate "$FPS" -start_number "$START_NUM" -i "$PATTERN" \
+      -c:v libx264 -pix_fmt yuv420p -crf 22 -preset medium -movflags +faststart \
+      "$SCENE_DIR/scene.tmp.mp4" >>"$LOG_FILE" 2>&1; then
+      log "WARN: FFmpeg encode failed for $SCENE_ID (attempt $((SCENE_ATTEMPT+1)))"
+      rm -f "$SCENE_DIR/scene.tmp.mp4"
+      SCENE_ATTEMPT=$((SCENE_ATTEMPT+1))
+      continue
+    fi
+
+    mv -f "$SCENE_DIR/scene.tmp.mp4" "$SCENE_DIR/scene.mp4"
+    SCENE_RENDER_OK=1
+    break
+  done
+
+  if [[ "$SCENE_RENDER_OK" -ne 1 ]]; then
     node --import tsx -e "
 import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
 (async () => {
   const r = loadProgressRecord(process.argv[1]);
-  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Synfig produced no frames.');
+  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Scene render failed after retries.');
 })();
 " "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
-    log "ERROR: Synfig produced no frames for $SCENE_ID"
-    exit 1
-  fi
-  if [[ "$(sha256sum "$FIRST_F" | awk '{print $1}')" == "$(sha256sum "$LAST_F" | awk '{print $1}')" ]]; then
-    node --import tsx -e "
-import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
-(async () => {
-  const r = loadProgressRecord(process.argv[1]);
-  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'Rendered frames appear static.');
-})();
-" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
-    log "ERROR: Rendered frames for $SCENE_ID appear static."
-    exit 1
-  fi
-
-  START_NUM="0"
-  PATTERN="$FRAMES_DIR/frame.%04d.png"
-  if [[ "$FIRST_F" =~ frame\.([0-9]+)\.png$ ]]; then
-    NUM_STR="${BASH_REMATCH[1]}"
-    START_NUM="$((10#$NUM_STR))"
-    PATTERN="$FRAMES_DIR/frame.%0${#NUM_STR}d.png"
-  fi
-
-  if ! ffmpeg -y -framerate "$FPS" -start_number "$START_NUM" -i "$PATTERN" \
-    -c:v libx264 -pix_fmt yuv420p -crf 22 -preset medium -movflags +faststart \
-    "$SCENE_DIR/scene.mp4" >>"$LOG_FILE" 2>&1; then
-    node --import tsx -e "
-import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
-(async () => {
-  const r = loadProgressRecord(process.argv[1]);
-  if (r) await new EpisodeProgressTracker(r, process.argv[1], process.argv[2] || '').markSceneFailed(process.argv[3], 'FFmpeg scene encode failed.');
-})();
-" "$PROGRESS_FILE" "$PROGRESS_UPDATE_URL" "$SCENE_ID" >>"$LOG_FILE" 2>&1 || true
+    log "ERROR: Scene $SCENE_ID failed after $((MAX_SCENE_RETRIES+1)) attempt(s)."
     exit 1
   fi
 
@@ -310,8 +389,9 @@ log "Preparing cached dialogue TTS + procedural SFX and assembling final episode
 node --import tsx -e "
 import fs from 'node:fs';
 import path from 'node:path';
-import { mixSceneAudioTrack, prepareEpisodeAudioAssets } from './server/engines/cartoon2d/audioEngine.ts';
-import { assembleEpisodeMp4, validateFinalEpisodeQuality } from './server/engines/cartoon2d/episodeAssembler.ts';
+import { mixSceneAudioTrack, prepareEpisodeAudioAssets, validateSceneAudioAlignment } from './server/engines/cartoon2d/audioEngine.ts';
+import { assembleEpisodeMp4, computeSceneTimeline, validateFinalEpisodeQuality } from './server/engines/cartoon2d/episodeAssembler.ts';
+import { runEpisodeQualityControl } from './server/engines/cartoon2d/episodeQualityControl.ts';
 import { EpisodeProgressTracker, initOrLoadEpisodeProgress, sanitizeIdSegment } from './server/engines/cartoon2d/episodeProgress.ts';
 import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeRunner.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
@@ -430,6 +510,11 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       const sceneDir = path.join(outDir, 'scenes', s.id);
       const wavPath = path.join(sceneDir, 'audio.wav');
       const planScene = audioPlan.scenes.find((p) => p.sceneId === s.id);
+      const manifestScene = (manifest.scenes || []).find((ms) => ms.id === s.id);
+      const dialogueClipInputs = (planScene?.dialogueClips || []).map((c) => ({
+        filePath: c.filePath,
+        startOffsetSeconds: c.startOffsetSeconds,
+      }));
 
       const mixMetrics = await mixSceneAudioTrack({
         workDir: path.join(sceneDir, 'audio_work'),
@@ -437,11 +522,24 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
         sceneDurationSeconds: s.durationSeconds,
         musicMood: planScene?.musicMood || s.mood || 'calm',
         sfxCues: planScene?.sfxCues || [],
-        dialogueClips: (planScene?.dialogueClips || []).map((c) => ({
-          filePath: c.filePath,
-          startOffsetSeconds: c.startOffsetSeconds,
-        })),
+        dialogueClips: dialogueClipInputs,
+        environmentAmbience: manifestScene
+          ? { envSpec: manifestScene.environmentSpec || null, timeOfDay: manifestScene.timeOfDay }
+          : null,
+        boundaryFadeSeconds: 0.02,
       });
+
+      const alignment = validateSceneAudioAlignment({
+        sceneId: s.id,
+        plannedDurationSeconds: s.durationSeconds,
+        dialogueClips: dialogueClipInputs,
+        mixedMetrics: mixMetrics,
+      });
+      if (!alignment.valid) {
+        console.log('WARN: Scene audio alignment check failed for ' + s.id + ': ' + alignment.errors.join('; '));
+      } else if (alignment.warnings.length > 0) {
+        console.log('WARN: Scene audio alignment notice for ' + s.id + ': ' + alignment.warnings.join('; '));
+      }
 
       if (mixMetrics.peakAmplitude > maxPeakAmplitude) maxPeakAmplitude = mixMetrics.peakAmplitude;
       totalClippedSamples += mixMetrics.clippedSamples;
@@ -514,16 +612,26 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     const outHeight = sceneList[0]?.height || manifest.height || 720;
     const subLang = resolveSubtitleLanguageForMode('2d_cartoon', manifest.language || 'bn-BD');
 
+    const sceneTimeline = computeSceneTimeline(
+      segments.map((seg) => ({
+        durationSeconds: seg.durationSeconds,
+        transitionOut: seg.transitionOut,
+        transitionDurationSeconds: seg.transitionDurationSeconds,
+      })),
+    );
     const rawCues = [];
-    let sceneCursor = 0;
-    for (const scene of manifest.scenes || []) {
+    const scenesArr = manifest.scenes || [];
+    for (let si = 0; si < scenesArr.length; si += 1) {
+      const scene = scenesArr[si];
+      const tl = sceneTimeline[si];
+      const sceneStart = tl ? tl.startSeconds : 0;
       const planScene = audioPlan.scenes.find((p) => p.sceneId === scene.id);
       const clipByLineId = new Map((planScene?.dialogueClips || []).map((c) => [c.lineId, c]));
       for (const line of scene.dialogue || []) {
         const clip = clipByLineId.get(line.id);
-        const startSec = sceneCursor + Math.max(0, clip?.startOffsetSeconds ?? line.startOffsetSeconds ?? 0);
+        const startSec = sceneStart + Math.max(0, clip?.startOffsetSeconds ?? line.startOffsetSeconds ?? 0);
         const durSec = Math.max(
-          0.4,
+          0.35,
           clip?.actualDurationSeconds ?? line.actualDurationSeconds ?? line.estimatedDurationSeconds ?? 2.0,
         );
         const timingSource = clip?.actualDurationSeconds
@@ -539,7 +647,6 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
           timingSource,
         });
       }
-      sceneCursor += Math.max(0.5, scene.durationSeconds || 0);
     }
 
     const assPath = path.join(outDir, 'episode.ass');
@@ -601,13 +708,24 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     console.log('WARN:', msg);
   }
 
-  // Assembly Step 3: Final Video QA + optional Cloudinary upload (never uploads temp files)
+  // Assembly Step 3: Final Video QC (FFprobe + FFmpeg black/freeze/silence + subtitle checks)
   await tracker.markAssemblyWorking('final_video');
   let qa;
+  let episodeQcReport = null;
   try {
     qa = await validateFinalEpisodeQuality(finalPath, { requireAudio: true });
     if (!qa.valid) {
       throw new Error('Episode QA failed: ' + qa.errors.join('; '));
+    }
+    const srtText = subtitleSrtPath && fs.existsSync(subtitleSrtPath) ? fs.readFileSync(subtitleSrtPath, 'utf-8') : null;
+    episodeQcReport = await runEpisodeQualityControl({
+      videoPath: finalPath,
+      manifest,
+      srtContent: srtText,
+      requireAudio: true,
+    });
+    if (!episodeQcReport.automatedChecksPassed) {
+      throw new Error('Automated Episode QC failed: ' + episodeQcReport.errors.join('; '));
     }
   } catch (err) {
     await tracker.markAssemblyFailed('final_video', err instanceof Error ? err.message : String(err));
@@ -617,6 +735,7 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       action: 'render-2d-episode',
       status: 'failed',
       error: err instanceof Error ? err.message : String(err),
+      episodeQcReport,
     }, null, 2));
     throw err;
   }
@@ -662,6 +781,7 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     logoApplied,
     postProcessWarnings,
     qualityReport: qa,
+    episodeQcReport,
     audioSummary: {
       ttsStatus: audioPlan.ttsStatus,
       ttsModel: audioPlan.ttsModel,

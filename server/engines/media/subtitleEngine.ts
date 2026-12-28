@@ -284,12 +284,23 @@ export function buildSubtitleBundle(input: {
       ? 'audio_wav_duration'
       : 'estimated_script';
 
+  const sortedRawCues = input.rawCues
+    .map((rc, originalIndex) => ({ rc, originalIndex }))
+    .sort((a, b) => {
+      const ds = a.rc.startSeconds - b.rc.startSeconds;
+      if (Math.abs(ds) > 1e-6) return ds;
+      const de = a.rc.endSeconds - b.rc.endSeconds;
+      if (Math.abs(de) > 1e-6) return de;
+      return a.originalIndex - b.originalIndex;
+    })
+    .map((item) => item.rc);
+
   const normalizedCues: TimedSubtitleCue[] = [];
-  for (const rc of input.rawCues) {
+  for (const rc of sortedRawCues) {
     const cleanText = rc.text.replace(/\s+/g, ' ').trim();
     if (!cleanText) continue;
     const start = Math.max(0, rc.startSeconds);
-    const end = Math.max(start + 0.3, rc.endSeconds);
+    const end = Math.max(start + 0.05, rc.endSeconds);
     const words = buildWordTimings(cleanText, start, end);
     const baseCue: TimedSubtitleCue = {
       startSeconds: start,
@@ -301,6 +312,21 @@ export function buildSubtitleBundle(input: {
     };
     const chunks = splitCueToMaxTwoLines(baseCue, maxCharsPerLine);
     normalizedCues.push(...chunks);
+  }
+
+  // Enforce strict chronological ordering and trim unintended overlaps strictly by pulling
+  // the earlier cue's end back (never pushing the following cue outside its dialogue interval).
+  normalizedCues.sort((a, b) => a.startSeconds - b.startSeconds || a.endSeconds - b.endSeconds);
+  for (let i = 0; i < normalizedCues.length - 1; i += 1) {
+    const cur = normalizedCues[i];
+    const next = normalizedCues[i + 1];
+    if (cur.endSeconds > next.startSeconds) {
+      const trimmedEnd = Math.max(cur.startSeconds + 0.05, next.startSeconds);
+      if (trimmedEnd < cur.endSeconds) {
+        cur.endSeconds = Number(trimmedEnd.toFixed(3));
+        cur.words = buildWordTimings(cur.text, cur.startSeconds, cur.endSeconds);
+      }
+    }
   }
 
   const srt = formatSubtitlesSrt(

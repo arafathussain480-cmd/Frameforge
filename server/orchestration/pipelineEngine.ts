@@ -4,10 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { planCartoonEpisodeWithAi } from '../engines/cartoon2d/storyPlanner.ts';
 import { compileSceneToSynfigXml } from '../engines/cartoon2d/rigCompiler.ts';
-import { buildRmsEnvelopesForDialogueLines, generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
-import { synthesizeDialogueLine, inspectWavFile } from '../engines/cartoon2d/audioEngine.ts';
+import {
+  computeEpisodeLipSyncAudioSignature,
+  isValidWavFileOnDisk,
+  recomputeEpisodeLipSync,
+} from '../engines/cartoon2d/lipSync.ts';
+import { computeSceneTimeline } from '../engines/cartoon2d/episodeAssembler.ts';
+import {
+  synthesizeDialogueLine,
+  inspectWavFile,
+  inspectEpisodeAudioQuality,
+} from '../engines/cartoon2d/audioEngine.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, VoiceId } from '../engines/cartoon2d/types.ts';
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
+import { validateAndRepairEpisodeContinuity } from '../engines/cartoon2d/continuityValidator.ts';
+import { runEpisodeQualityControl } from '../engines/cartoon2d/episodeQualityControl.ts';
+import { bindEpisodeCharactersToLibrary } from '../engines/cartoon2d/characterLibraryBridge.ts';
+import { CartoonAssetPipeline } from '../engines/cartoon2d/assetPipeline.ts';
 import {
   buildSubtitleBundle,
   resolveSubtitleLanguageForMode,
@@ -1061,9 +1074,11 @@ async function finalizeCinematicAssembly(params: {
 
 export class PipelineEngine {
   private readonly deps: PipelineRuntimeDeps;
+  private readonly hasCustomRender2d: boolean;
   private readonly abortFlags = new Set<string>();
 
   constructor(overrides: Partial<PipelineRuntimeDeps> = {}) {
+    this.hasCustomRender2d = Boolean(overrides.render2dEpisode);
     this.deps = { ...createDefaultPipelineDeps(), ...overrides };
   }
 
@@ -1476,6 +1491,7 @@ export class PipelineEngine {
     delete run.assets.manifestCinematic;
     delete run.assets.voiceAssets;
     delete run.assets.lipSyncCueCount;
+    delete run.assets.lipSyncAudioSignature;
     delete run.assets.compiledSifCount;
     delete run.assets.localVideoPath;
     delete run.assets.videoProbe;
@@ -1887,8 +1903,18 @@ export class PipelineEngine {
               run.title = manifest.title;
             }
           }
+          const { manifest: repairedManifest, report: continuityReport } =
+            validateAndRepairEpisodeContinuity(run.assets.manifest2d, { applyRepairs: true });
+          run.assets.manifest2d = repairedManifest;
+          run.assets.continuityReport = continuityReport;
+          if (!continuityReport.passed) {
+            throw new StageExecutionError(continuityReport.summary);
+          }
+          if (continuityReport.repairCount > 0) {
+            appendRunLog(run, 'story_generation', 'info', continuityReport.summary);
+          }
           const m = run.assets.manifest2d;
-          stage.activityMessage = `Generated story "${m.title}" (${selectedLang}) with ${m.characters.length} character(s)`;
+          stage.activityMessage = `Generated story "${m.title}" (${selectedLang}) with ${m.characters.length} character(s)${continuityReport.repairCount > 0 ? ` (${continuityReport.repairCount} continuity repair(s))` : ''}`;
           stage.outputPreview = {
             kind: 'text',
             summary: m.synopsis || m.title,
@@ -1943,9 +1969,17 @@ export class PipelineEngine {
         const subtitleCues = (() => {
           if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
             const charMap = new Map(run.assets.manifest2d.characters.map((c) => [c.id, c.name]));
-            let sceneStart = 0;
+            const timeline = computeSceneTimeline(
+              run.assets.manifest2d.scenes.map((s) => ({
+                durationSeconds: s.durationSeconds,
+                transitionOut: s.transitionOut || 'fade',
+                transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
+              })),
+            );
             const out: Array<{ startSeconds: number; endSeconds: number; speakerName?: string; text: string }> = [];
-            for (const scene of run.assets.manifest2d.scenes) {
+            for (let si = 0; si < run.assets.manifest2d.scenes.length; si += 1) {
+              const scene = run.assets.manifest2d.scenes[si];
+              const sceneStart = timeline[si]?.startSeconds ?? 0;
               for (const line of scene.dialogue) {
                 const start = sceneStart + Math.max(0, line.startOffsetSeconds);
                 const end = start + Math.max(0.5, line.actualDurationSeconds ?? line.estimatedDurationSeconds);
@@ -1956,7 +1990,6 @@ export class PipelineEngine {
                   text: line.text,
                 });
               }
-              sceneStart += scene.durationSeconds;
             }
             return out;
           }
@@ -2007,6 +2040,25 @@ export class PipelineEngine {
             ? run.assets.manifest2d?.scenes.length ?? 0
             : run.assets.manifestCinematic?.shots.length ?? 0;
         if (sceneCount === 0) throw new StageExecutionError('No scenes or shots planned.');
+        if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
+          const prevReport = run.assets.continuityReport ?? null;
+          const { manifest: validatedManifest, report: continuityReport } =
+            validateAndRepairEpisodeContinuity(run.assets.manifest2d, { applyRepairs: true });
+          run.assets.manifest2d = validatedManifest;
+          if (!continuityReport.passed) {
+            run.assets.continuityReport = continuityReport;
+            throw new StageExecutionError(continuityReport.summary);
+          }
+          if (!prevReport || continuityReport.issueCount > 0) {
+            run.assets.continuityReport = continuityReport;
+          }
+          if (continuityReport.repairCount > 0 || !run.storyboard) {
+            const refreshedSb = buildStoryboardFrom2d(validatedManifest);
+            refreshedSb.language = normalizeVoiceLanguage(run.ttsLanguage ?? refreshedSb.language, '2d_cartoon');
+            run.storyboard = refreshedSb;
+            appendRunLog(run, 'scene_planning', 'info', continuityReport.summary);
+          }
+        }
         if (run.mode === 'realistic_cinematic' && run.assets.manifestCinematic) {
           run.assets.movementPlan = buildShotMovementPlan(run.assets.manifestCinematic.shots, {
             intensity: run.movementIntensity ?? 'balanced',
@@ -2016,11 +2068,19 @@ export class PipelineEngine {
         stage.progressDetail =
           run.mode === 'realistic_cinematic' && run.assets.movementPlan?.length
             ? `${sceneCount} shots + ${run.assets.movementPlan.length} Ken Burns motion plans`
-            : `${sceneCount} scenes validated`;
-        stage.activityMessage = `Validated ${sceneCount} production scenes & timing`;
+            : run.assets.continuityReport
+              ? `${sceneCount} scenes · ${run.assets.continuityReport.repairCount} repair(s)`
+              : `${sceneCount} scenes validated`;
+        stage.activityMessage =
+          run.mode === '2d_cartoon' && run.assets.continuityReport
+            ? run.assets.continuityReport.summary
+            : `Validated ${sceneCount} production scenes & timing`;
         stage.outputPreview = {
           kind: 'text',
-          summary: `${sceneCount} scenes locked for ${run.durationSeconds}s target duration.`,
+          summary:
+            run.mode === '2d_cartoon' && run.assets.continuityReport
+              ? `${sceneCount} scenes locked · ${run.assets.continuityReport.summary}`
+              : `${sceneCount} scenes locked for ${run.durationSeconds}s target duration.`,
         };
         await this.deps.store.save(run, 'stage_update');
         return;
@@ -2029,6 +2089,48 @@ export class PipelineEngine {
       case 'character_asset_prep': {
         const manifest = run.assets.manifest2d;
         if (!manifest) throw new StageExecutionError('Missing 2D episode manifest.');
+        const charStore = this.deps.characterStore ?? defaultCharacterStore;
+        const usesRigV2 =
+          manifest.rigCompilerVersion === 'synfig-rig-v2' ||
+          manifest.characters.some((c) => c.rigVersion === 'synfig-rig-v2') ||
+          manifest.scenes.some(
+            (s) =>
+              s.rigCompilerVersion === 'synfig-rig-v2' ||
+              s.characters.some((p) => p.rigVersion === 'synfig-rig-v2'),
+          );
+        const assetCacheRoot = path.join(ARTIFACTS_DIR, 'cartoon2d_assets');
+        let libraryMatched = 0;
+        let assetPackSummary = '';
+
+        try {
+          const bindResult = await bindEpisodeCharactersToLibrary({
+            manifest,
+            ownerUserId: run.ownerUserId,
+            productionRunId: run.id,
+            characterStore: charStore,
+            cacheRootDir: assetCacheRoot,
+            materializeRigPacks: usesRigV2,
+          });
+          libraryMatched = bindResult.matchedProfiles.length;
+        } catch (err) {
+          // Non-blocking: never fail episode prep if the optional shared Character Library lookup fails.
+          void err;
+        }
+
+        if (usesRigV2) {
+          try {
+            const assetPipeline = new CartoonAssetPipeline({
+              cacheRootDir: assetCacheRoot,
+              syncCloudinary: false,
+              enableOptionalFlux: false,
+            });
+            const resolved = await assetPipeline.prepareEpisodeAssets(manifest);
+            assetPackSummary = ` · v2 packs: ${Object.keys(resolved.characterPacks).length} chars, ${Object.keys(resolved.environmentPacks).length} envs, ${resolved.cacheHits} cache hit(s)`;
+          } catch (err) {
+            void err;
+          }
+        }
+
         let compiled = 0;
         const total = manifest.scenes.length;
         for (const scene of manifest.scenes) {
@@ -2036,6 +2138,7 @@ export class PipelineEngine {
             width: manifest.width,
             height: manifest.height,
             fps: manifest.fps,
+            rigCompilerVersion: manifest.rigCompilerVersion,
           });
           if (!xml.includes('<canvas')) {
             throw new StageExecutionError(`Rig compiler produced invalid Synfig XML for ${scene.id}`);
@@ -2048,6 +2151,7 @@ export class PipelineEngine {
           runId,
           (latest) => {
             latest.assets.compiledSifCount = compiled;
+            latest.assets.manifest2d = manifest;
             const st = latest.stages.find((s) => s.id === 'character_asset_prep');
             if (st) {
               st.progressPercent = 100;
@@ -2055,7 +2159,7 @@ export class PipelineEngine {
               st.activityMessage = `Compiled ${compiled} articulated Synfig .sif scene rigs`;
               st.outputPreview = {
                 kind: 'text',
-                summary: `${compiled} Synfig .sif scenes compiled (${manifest.characters.length} reusable character rigs).`,
+                summary: `${compiled} Synfig .sif scenes compiled (${manifest.characters.length} reusable character rigs${libraryMatched > 0 ? `, ${libraryMatched} linked to Character Library` : ''}${assetPackSummary}).`,
               };
             }
           },
@@ -2509,6 +2613,7 @@ export class PipelineEngine {
                 sceneId: scene.id,
                 speakerId: line.speakerId,
                 characterName: char?.name ?? 'Narrator',
+                characterProfileId: char?.characterProfileId ?? null,
                 requestedVoiceId: direction.voiceId,
                 characterVoiceStyle: direction.style,
                 isNarrator,
@@ -2711,7 +2816,7 @@ export class PipelineEngine {
           );
         }
 
-        // Attach finished Mithi WAV durations and segment IDs onto manifest2d so downstream rendering reuses them directly.
+        // Attach finished Mithi WAV durations and merged line paths onto manifest2d so downstream rendering reuses complete multi-chunk dialogue audio.
         await this.deps.store.mutate(
           runId,
           (latest) => {
@@ -2719,11 +2824,15 @@ export class PipelineEngine {
             const byLine = new Map<string, { segmentId: string; wavPath: string | null; durationSeconds: number }>();
             for (const seg of voiceJob.segments) {
               if (seg.status !== 'completed') continue;
+              const mergedCandidate = voiceJob.mergedLineWavPaths?.[seg.lineId];
               const existing = byLine.get(seg.lineId);
               if (!existing) {
                 byLine.set(seg.lineId, {
                   segmentId: seg.segmentId,
-                  wavPath: seg.wavPath ?? null,
+                  wavPath:
+                    mergedCandidate && fs.existsSync(mergedCandidate)
+                      ? mergedCandidate
+                      : seg.wavPath ?? null,
                   durationSeconds: seg.durationSeconds ?? 0,
                 });
               } else {
@@ -2738,10 +2847,43 @@ export class PipelineEngine {
                 if (match.durationSeconds > 0) {
                   line.actualDurationSeconds = Number(match.durationSeconds.toFixed(3));
                 }
-                if (match.wavPath && fs.existsSync(match.wavPath)) {
+                if (match.wavPath && isValidWavFileOnDisk(match.wavPath)) {
                   line.audioFilePath = match.wavPath;
                 }
               }
+            }
+            // Refresh SRT subtitle timings using actual WAV durations so captions stay locked to dialogue audio.
+            const charMap = new Map(latest.assets.manifest2d.characters.map((c) => [c.id, c.name]));
+            const timeline = computeSceneTimeline(
+              latest.assets.manifest2d.scenes.map((s) => ({
+                durationSeconds: s.durationSeconds,
+                transitionOut: s.transitionOut || 'fade',
+                transitionDurationSeconds: s.transitionDurationSeconds ?? 0.45,
+              })),
+            );
+            const updatedCues: Array<{ startSeconds: number; endSeconds: number; speakerName?: string; text: string }> = [];
+            let usedActual = false;
+            for (let si = 0; si < latest.assets.manifest2d.scenes.length; si += 1) {
+              const sc = latest.assets.manifest2d.scenes[si];
+              const sceneStart = timeline[si]?.startSeconds ?? 0;
+              for (const dl of sc.dialogue ?? []) {
+                const dur = dl.actualDurationSeconds ?? dl.estimatedDurationSeconds;
+                if (dl.actualDurationSeconds) usedActual = true;
+                const start = sceneStart + Math.max(0, dl.startOffsetSeconds);
+                updatedCues.push({
+                  startSeconds: start,
+                  endSeconds: start + Math.max(0.5, dur),
+                  speakerName: dl.speakerId === 'narrator' ? undefined : (charMap.get(dl.speakerId) ?? dl.speakerId),
+                  text: dl.text,
+                });
+              }
+            }
+            if (updatedCues.length > 0) {
+              const refreshedSub = formatSubtitlesSrt(updatedCues, ttsLang);
+              latest.assets.subtitles = {
+                ...refreshedSub,
+                timingSource: usedActual ? 'audio_wav_duration' : 'estimated_script',
+              };
             }
           },
           'stage_update',
@@ -2759,8 +2901,14 @@ export class PipelineEngine {
             const voiceJob = await (this.deps.voiceManager ?? defaultVoiceManager).store.getJobById(run.assets.voiceJobId);
             if (voiceJob) {
               for (const seg of voiceJob.segments) {
-                if (seg.status === 'completed' && seg.wavPath && fs.existsSync(seg.wavPath)) {
-                  segmentWavPathById.set(seg.segmentId, seg.wavPath);
+                if (seg.status === 'completed' && seg.wavPath && isValidWavFileOnDisk(seg.wavPath)) {
+                  const preferredLineWav = voiceJob.mergedLineWavPaths?.[seg.lineId];
+                  segmentWavPathById.set(
+                    seg.segmentId,
+                    preferredLineWav && isValidWavFileOnDisk(preferredLineWav)
+                      ? preferredLineWav
+                      : seg.wavPath,
+                  );
                 }
               }
             }
@@ -2769,21 +2917,14 @@ export class PipelineEngine {
           }
         }
 
-        let totalCues = 0;
-        let totalWavLines = 0;
-        let totalFallbackLines = 0;
-        const lipSyncWarnings: string[] = [];
-        for (const scene of manifest.scenes) {
-          const rmsBatch = buildRmsEnvelopesForDialogueLines(scene.dialogue, manifest.fps, {
-            segmentWavPathById,
-          });
-          totalWavLines += rmsBatch.extractedCount;
-          totalFallbackLines += rmsBatch.fallbackCount;
-          lipSyncWarnings.push(...rmsBatch.warnings);
-          const cues = generateLipSyncCues(scene.dialogue, manifest.fps, rmsBatch.envelopes);
-          scene.lipSyncCues = cues;
-          totalCues += cues.length;
-        }
+        const recomputed = recomputeEpisodeLipSync(manifest, { segmentWavPathById });
+        const {
+          totalCues,
+          totalWavLines,
+          totalFallbackLines,
+          warnings: lipSyncWarnings,
+          signature,
+        } = recomputed;
         if (lipSyncWarnings.length > 0) {
           appendRunLog(
             run,
@@ -2792,7 +2933,40 @@ export class PipelineEngine {
             `WAV RMS extraction fell back to neutral timing for ${totalFallbackLines} line(s): ${lipSyncWarnings.slice(0, 3).join(' | ')}`,
           );
         }
+        if (totalWavLines > 0) {
+          const epLang = normalizeVoiceLanguage(run.ttsLanguage ?? manifest.language, '2d_cartoon');
+          const qcReport = inspectEpisodeAudioQuality({
+            language: epLang,
+            fps: manifest.fps,
+            scenes: manifest.scenes.map((sc) => ({
+              sceneId: sc.id,
+              durationSeconds: sc.durationSeconds,
+              lipSyncCues: sc.lipSyncCues,
+              dialogue: (sc.dialogue ?? []).map((dl) => ({
+                lineId: dl.id,
+                speakerId: dl.speakerId,
+                text: dl.text,
+                filePath:
+                  dl.audioFilePath ??
+                  (dl.voiceSegmentId ? segmentWavPathById.get(dl.voiceSegmentId) : null) ??
+                  null,
+                startOffsetSeconds: dl.startOffsetSeconds,
+                plannedDurationSeconds: dl.actualDurationSeconds ?? dl.estimatedDurationSeconds,
+              })),
+            })),
+          });
+          if (qcReport.issues.length > 0) {
+            appendRunLog(
+              run,
+              'lip_sync_processing',
+              qcReport.valid ? 'info' : 'warn',
+              `Audio & lip-sync QC checked ${qcReport.totalDialogueChecked} line(s): ${qcReport.issues.slice(0, 3).map((i) => `${i.code}: ${i.message}`).join(' | ')}`,
+            );
+          }
+        }
+
         run.assets.lipSyncCueCount = totalCues;
+        run.assets.lipSyncAudioSignature = signature;
         stage.progressPercent = 100;
         stage.progressDetail = `${totalCues} phoneme viseme cues (${totalWavLines} WAV-driven, ${totalFallbackLines} neutral fallback)`;
         stage.activityMessage =
@@ -2814,35 +2988,119 @@ export class PipelineEngine {
         await this.deps.store.save(run, 'stage_update');
 
         // VOICE-FILES-GUARD: Render disk is ephemeral; a redeploy wipes voice WAVs
-        // while the run record survives in DB. Re-run voice generation if files are gone,
-        // instead of dispatching a render that will fail with missing Mithi WAVs.
+        // while the run record survives in DB. Re-run voice generation only when valid WAVs
+        // are missing/corrupt, AND recompute lip-sync cues whenever WAV audio was regenerated,
+        // replaced, or differs from the last lip-sync signature (invalidating stale cues).
+        let dispatchRun = run;
         {
           const dialogueLines = (run.assets.manifest2d?.scenes ?? []).flatMap((sc) => sc.dialogue ?? []);
           if (dialogueLines.length > 0) {
+            const vm = this.deps.voiceManager ?? defaultVoiceManager;
             let voiceReady = false;
+            let segmentWavPathById = new Map<string, string>();
             try {
-              const vm = this.deps.voiceManager ?? defaultVoiceManager;
               const job = run.assets.voiceJobId ? await vm.store.getJobById(run.assets.voiceJobId) : null;
               if (job) {
-                const okLines = new Set(
-                  job.segments
-                    .filter((seg) => seg.status === 'completed' && seg.wavPath && fs.existsSync(seg.wavPath))
-                    .map((seg) => seg.lineId),
+                const okLines = new Set<string>();
+                for (const seg of job.segments) {
+                  if (seg.status === 'completed' && seg.wavPath && isValidWavFileOnDisk(seg.wavPath)) {
+                    okLines.add(seg.lineId);
+                    segmentWavPathById.set(seg.segmentId, seg.wavPath);
+                  }
+                }
+                voiceReady = dialogueLines.every(
+                  (l) => okLines.has(l.id) || isValidWavFileOnDisk(l.audioFilePath),
                 );
-                voiceReady = dialogueLines.every((l) => okLines.has(l.id));
+              } else {
+                voiceReady = dialogueLines.every((l) => isValidWavFileOnDisk(l.audioFilePath));
               }
             } catch {
               voiceReady = false;
             }
+
+            let regeneratedVoices = false;
             if (!voiceReady) {
-              stage.activityMessage = 'Voice WAV files missing on server disk (redeploy wiped cache). Regenerating voices before render...';
+              stage.activityMessage = 'Voice WAV files missing or invalid on server disk. Regenerating voices before render...';
               await this.deps.store.save(run, 'stage_update');
               await this.executeSingleStage(runId, 'voice_generation');
+              regeneratedVoices = true;
+
+              const postVoiceRun = (await this.deps.store.getById(runId)) ?? run;
+              segmentWavPathById = new Map<string, string>();
+              if (postVoiceRun.assets.voiceJobId) {
+                try {
+                  const freshJob = await vm.store.getJobById(postVoiceRun.assets.voiceJobId);
+                  if (freshJob) {
+                    for (const seg of freshJob.segments) {
+                      if (seg.status === 'completed' && seg.wavPath && isValidWavFileOnDisk(seg.wavPath)) {
+                        segmentWavPathById.set(seg.segmentId, seg.wavPath);
+                      }
+                    }
+                  }
+                } catch {
+                  // Non-fatal: computeEpisodeLipSyncAudioSignature falls back to line.audioFilePath.
+                }
+              }
+              dispatchRun = postVoiceRun;
+            }
+
+            const checkManifest = dispatchRun.assets.manifest2d;
+            if (checkManifest) {
+              const currentSig = computeEpisodeLipSyncAudioSignature(checkManifest, {
+                segmentWavPathById,
+              });
+              const storedSig = dispatchRun.assets.lipSyncAudioSignature ?? null;
+              const missingDialogueCues = checkManifest.scenes.some(
+                (sc) =>
+                  (sc.dialogue ?? []).some((l) => l.speakerId && l.speakerId !== 'narrator') &&
+                  (!Array.isArray(sc.lipSyncCues) || sc.lipSyncCues.length === 0),
+              );
+              const needsLipSyncRefresh =
+                regeneratedVoices ||
+                missingDialogueCues ||
+                (storedSig !== null && storedSig !== currentSig);
+
+              if (needsLipSyncRefresh) {
+                await this.deps.store.mutate(
+                  runId,
+                  (latest) => {
+                    for (const sc of latest.assets.manifest2d?.scenes ?? []) {
+                      sc.lipSyncCues = [];
+                    }
+                    latest.assets.lipSyncCueCount = 0;
+                    latest.assets.lipSyncAudioSignature = null;
+                    const st = latest.stages.find((s) => s.id === 'animation_rendering');
+                    if (st) {
+                      st.activityMessage = regeneratedVoices
+                        ? 'Voices regenerated — recalculating lip-sync cues from updated WAV files...'
+                        : 'Detected updated voice WAV files — recalculating lip-sync cues before render...';
+                    }
+                  },
+                  'stage_update',
+                );
+                await this.executeSingleStage(runId, 'lip_sync_processing');
+                dispatchRun = (await this.deps.store.getById(runId)) ?? dispatchRun;
+              }
             }
           }
         }
 
-        const outcome = await this.deps.render2dEpisode(run, {
+        // Duplicate-render prevention: if stage was already completed and verified MP4 is intact with no voice/lip-sync invalidation, reuse cleanly.
+        const existingLocalVideo = dispatchRun.assets.localVideoPath;
+        if (
+          stage.status === 'completed' &&
+          existingLocalVideo &&
+          fs.existsSync(existingLocalVideo) &&
+          dispatchRun.assets.videoProbe?.valid
+        ) {
+          stage.progressPercent = 100;
+          stage.progressDetail = 'Preserved existing verified MP4';
+          stage.activityMessage = '2D cartoon MP4 already verified on disk (duplicate render prevented)';
+          await this.deps.store.save(dispatchRun, 'stage_update');
+          return;
+        }
+
+        const outcome = await this.deps.render2dEpisode(dispatchRun, {
           shouldAbort: () => this.abortFlags.has(runId),
           onProgress: async (msg, extRunId, extRunUrl) => {
             const latest = await this.deps.store.getById(runId);
@@ -3234,6 +3492,47 @@ export class PipelineEngine {
           run.assets.subtitleSidecarPath = sidecarCandidate;
         }
 
+        // Automated 2D episode QC (blackdetect, freezedetect, silencedetect, A/V drift, subtitle bounds, manifest integrity).
+        if (run.mode === '2d_cartoon' && fs.existsSync(videoPath)) {
+          const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
+          const strictEpisodeVerification =
+            !this.hasCustomRender2d || Boolean(run.assets.episodeProgress);
+          const doneScenesCount =
+            run.assets.episodeProgress?.scenes.filter((s) => s.status === 'done').length ?? 0;
+          const totalFramesEst =
+            doneScenesCount > 0 && run.assets.manifest2d
+              ? run.assets.manifest2d.scenes.reduce(
+                  (sum, s) => sum + Math.round(s.durationSeconds * (run.assets.manifest2d?.fps ?? run.fps)),
+                  0,
+                )
+              : null;
+
+          const qcReport = await runEpisodeQualityControl({
+            videoPath,
+            manifest: run.assets.manifest2d ?? null,
+            srtContent: run.assets.subtitles?.srtContent ?? null,
+            mixedAudioWavPath: run.assets.mixedVoiceWavPath ?? null,
+            expectedWidth: width,
+            expectedHeight: height,
+            expectedFps: run.fps,
+            expectedDurationSeconds: strictEpisodeVerification
+              ? undefined
+              : probe.durationSeconds ?? undefined,
+            requireBlackCheck: true,
+            requireFreezeCheck: strictEpisodeVerification,
+            requireSilenceCheck: strictEpisodeVerification,
+            requireSubtitleVideoDurationMatch: strictEpisodeVerification,
+            synfigFramesRendered: totalFramesEst,
+          });
+          run.assets.cartoonQualityReport = qcReport;
+          if (!qcReport.automatedChecksPassed) {
+            throw new StageExecutionError(qcReport.summary);
+          }
+          if (qcReport.warnings.length > 0) {
+            appendRunLog(run, 'quality_verification', 'warn', qcReport.warnings.slice(0, 3).join(' | '));
+          }
+        }
+
         // Non-blocking advisory monetization policy report (never blocks video creation).
         try {
           const mediaSettings = defaultMediaSettingsStore.load();
@@ -3264,18 +3563,28 @@ export class PipelineEngine {
           // Policy check must never block video creation.
         }
 
+        const cartoonQc = run.assets.cartoonQualityReport;
         stage.progressPercent = 100;
-        stage.progressDetail = `${probe.videoCodec ?? 'video'} ${probe.width}x${probe.height} @ ${probe.fps ?? run.fps}fps (${probe.durationSeconds?.toFixed(2) ?? '?'}s)`;
-        stage.activityMessage = 'Passed FFprobe video, audio, codec, and duration verification';
+        stage.progressDetail = cartoonQc
+          ? cartoonQc.summary
+          : `${probe.videoCodec ?? 'video'} ${probe.width}x${probe.height} @ ${probe.fps ?? run.fps}fps (${probe.durationSeconds?.toFixed(2) ?? '?'}s)`;
+        stage.activityMessage = cartoonQc
+          ? 'Passed automated 2D episode FFprobe, black/freeze/silence, A/V sync, and subtitle QC'
+          : 'Passed FFprobe video, audio, codec, and duration verification';
         stage.outputPreview = {
           kind: 'report',
           summary: stage.progressDetail,
-          items: [
-            { label: 'Video Codec', value: probe.videoCodec ?? 'unknown' },
-            { label: 'Audio Codec', value: probe.audioCodec ?? 'none' },
-            { label: 'Resolution', value: `${probe.width}x${probe.height}` },
-            { label: 'Duration', value: `${probe.durationSeconds?.toFixed(2) ?? '?'}s` },
-          ],
+          items: cartoonQc
+            ? cartoonQc.checks.slice(0, 6).map((c) => ({
+                label: c.name,
+                value: `${c.passed ? 'PASS' : 'FAIL'} · ${c.detail.slice(0, 80)}`,
+              }))
+            : [
+                { label: 'Video Codec', value: probe.videoCodec ?? 'unknown' },
+                { label: 'Audio Codec', value: probe.audioCodec ?? 'none' },
+                { label: 'Resolution', value: `${probe.width}x${probe.height}` },
+                { label: 'Duration', value: `${probe.durationSeconds?.toFixed(2) ?? '?'}s` },
+              ],
         };
         await this.deps.store.save(run, 'stage_update');
         return;

@@ -4,6 +4,9 @@ export type CharacterExpression =
   | 'sad'
   | 'angry'
   | 'surprised'
+  | 'afraid'
+  | 'confused'
+  | 'excited'
   | 'thinking';
 
 export type CharacterAction =
@@ -27,6 +30,64 @@ export type BackgroundPreset =
   | 'classroom'
   | 'mountain_path';
 
+export type EnvironmentType =
+  | 'village'
+  | 'city'
+  | 'street'
+  | 'house'
+  | 'bedroom'
+  | 'school'
+  | 'classroom'
+  | 'office'
+  | 'hospital'
+  | 'market'
+  | 'park'
+  | 'forest'
+  | 'mountain'
+  | 'river'
+  | 'beach'
+  | 'camp'
+  | 'studio_dusk';
+
+export type TimeOfDayPreset = 'morning' | 'day' | 'afternoon' | 'sunset' | 'dusk' | 'night';
+
+export type WeatherEffectType =
+  | 'none'
+  | 'clouds'
+  | 'rain'
+  | 'fog'
+  | 'wind'
+  | 'falling_leaves'
+  | 'dust_motes';
+
+export type PropKind =
+  | 'chair'
+  | 'table'
+  | 'door'
+  | 'window'
+  | 'bed'
+  | 'car'
+  | 'tree'
+  | 'building'
+  | 'book'
+  | 'phone'
+  | 'bag'
+  | 'food'
+  | 'lamp_post'
+  | 'bench'
+  | 'sofa'
+  | 'desk'
+  | 'signboard'
+  | 'campfire';
+
+export type PropInteractionKind =
+  | 'pick_up'
+  | 'sit'
+  | 'stand_near'
+  | 'open_door'
+  | 'point'
+  | 'hold';
+
 export type CameraMoveType = 'static' | 'pan_left' | 'pan_right' | 'zoom_in' | 'zoom_out' | 'shake';
 
 export type SceneTransitionType = 'cut' | 'fade' | 'wipeleft' | 'wiperight' | 'dissolve';
@@ -35,15 +96,64 @@ export type VoiceId = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
 
 export type RigCompilerVersion = 'synfig-rig-v1' | 'synfig-rig-v2';
 
-export type CharacterViewAngle = 'front' | 'three_quarter' | 'profile';
+export type CharacterViewAngle = 'front' | 'three_quarter' | 'profile' | 'back';
 
 export type LocomotionGait = 'stand' | 'walk' | 'run' | 'jump';
+
+export type CharacterFaceShape = 'oval' | 'round' | 'square' | 'heart' | 'long';
+export type CharacterHairStyle =
+  | 'short_spiky'
+  | 'bob'
+  | 'long_wavy'
+  | 'ponytail'
+  | 'curly'
+  | 'bun'
+  | 'side_part'
+  | 'bald';
+export type CharacterEyeShape = 'almond' | 'round' | 'wide' | 'sharp' | 'droopy';
+export type CharacterEyebrowShape = 'soft_arc' | 'straight' | 'thick_angled' | 'raised_thin';
+export type CharacterClothingStyle =
+  | 'tshirt_jeans'
+  | 'kurta_pajama'
+  | 'jacket_pants'
+  | 'dress'
+  | 'school_uniform'
+  | 'hoodie';
+export type CharacterShoeStyle = 'sneakers' | 'boots' | 'sandals' | 'loafers';
+export type CharacterAccessoryKind =
+  | 'glasses'
+  | 'hat'
+  | 'scarf'
+  | 'backpack'
+  | 'earrings'
+  | 'watch'
+  | 'headband';
+
+export interface CharacterAppearanceSpec {
+  faceShape?: CharacterFaceShape;
+  hairStyle?: CharacterHairStyle;
+  eyeShape?: CharacterEyeShape;
+  eyeColorHex?: string;
+  eyebrowShape?: CharacterEyebrowShape;
+  clothingStyle?: CharacterClothingStyle;
+  shoeStyle?: CharacterShoeStyle;
+  shoeColorHex?: string;
+  accessories?: CharacterAccessoryKind[];
+  headToBodyRatio?: number;
+  shoulderWidthRatio?: number;
+}
 
 export interface GazeTarget {
   mode: 'camera' | 'left' | 'right' | 'up' | 'down' | 'character' | 'point';
   targetCharacterId?: string;
   x?: number;
   y?: number;
+}
+
+export interface CharacterPropInteraction {
+  propId: string;
+  kind: PropInteractionKind;
+  hand?: 'left' | 'right';
 }
 
 export interface CharacterActionBeat {
@@ -53,8 +163,10 @@ export interface CharacterActionBeat {
   action: CharacterAction | LocomotionGait | 'turn' | 'sit' | 'react' | 'interact';
   targetX?: number;
   targetFacing?: 'left' | 'right';
+  targetView?: CharacterViewAngle;
   expression?: CharacterExpression;
   gaze?: GazeTarget;
+  propInteraction?: CharacterPropInteraction;
 }
 
 export interface CharacterRigAssetPack {
@@ -63,29 +175,54 @@ export interface CharacterRigAssetPack {
   hash?: string;
   /** Optional mapped local paths or HTTPS URLs for Phase 2 layered artwork parts. */
   partUrls?: Record<string, string>;
+  /** Per-view part maps (`front` | `three_quarter` | `profile` | `back`). */
+  views?: Partial<Record<CharacterViewAngle, Record<string, string>>>;
+  /** Optional per-expression facial artwork overrides. */
+  expressions?: Partial<Record<CharacterExpression, Record<string, string>>>;
+  /** Optional per-viseme mouth artwork paths/URLs mapped to all 8 visemes. */
+  visemes?: Partial<Record<MouthViseme, string>>;
 }
 
 export interface EnvironmentPropSpec {
   id: string;
-  kind: string;
+  kind: PropKind | string;
   positionX: number;
   positionY?: number;
   scale?: number;
   plane?: 'far' | 'mid' | 'actors' | 'foreground';
+  state?: 'default' | 'open' | 'closed';
+  tintHex?: string;
   assetUrl?: string;
+  heldByCharacterId?: string;
+}
+
+export interface ParallaxDepthConfig {
+  sky?: number;
+  far?: number;
+  mid?: number;
+  actors?: number;
+  foreground?: number;
 }
 
 export interface EnvironmentSpec {
   kind?: 'indoor' | 'outdoor';
+  environmentType?: EnvironmentType;
+  packId?: string;
+  packVersion?: string;
+  packHash?: string;
   templateId?: string;
   lightingTintHex?: string;
   ambientIntensity?: number; // 0.0 - 1.0
   groundY?: number; // Synfig world Y where character feet plant
+  weather?: WeatherEffectType;
+  weatherIntensity?: number; // 0.0 - 1.0
+  parallaxDepths?: ParallaxDepthConfig;
   props?: EnvironmentPropSpec[];
   layerAssetUrls?: {
     sky?: string;
     far?: string;
     mid?: string;
+    ground?: string;
     foreground?: string;
   };
 }
@@ -100,6 +237,8 @@ export interface CharacterPalette {
 
 export interface CharacterDesign {
   id: string;
+  /** Optional link to the shared FrameForge Character Library (CharacterProfile.id). */
+  characterProfileId?: string;
   name: string;
   role: string;
   description: string;
@@ -110,6 +249,8 @@ export interface CharacterDesign {
   buildScale: number; // 0.8 - 1.25
   palette: CharacterPalette;
   rigVersion: string;
+  /** Optional Phase 2 structured appearance customization (persisted across scenes/episodes). */
+  appearance?: CharacterAppearanceSpec;
   /** Optional Phase 1A/2 view hint for v2 rig compilation. */
   preferredView?: CharacterViewAngle;
   /** Optional Phase 2 external artwork pack metadata and part references. */
@@ -151,6 +292,7 @@ export interface SceneCharacterPlacement {
   gait?: LocomotionGait;
   gaze?: GazeTarget;
   beats?: CharacterActionBeat[];
+  interaction?: CharacterPropInteraction;
   rigVersion?: RigCompilerVersion;
   assetPackHash?: string;
 }
@@ -170,7 +312,7 @@ export interface SceneSpec {
   durationSeconds: number;
   backgroundPreset: BackgroundPreset;
   backgroundDescription: string;
-  timeOfDay: 'morning' | 'day' | 'dusk' | 'night';
+  timeOfDay: TimeOfDayPreset;
   cameraMove: CameraMoveType;
   transitionOut: SceneTransitionType;
   transitionDurationSeconds: number;

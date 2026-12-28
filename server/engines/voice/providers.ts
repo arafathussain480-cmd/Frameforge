@@ -58,6 +58,27 @@ interface SharedMithiSynthConfig {
   req: VoiceSynthesizeSegmentRequest;
 }
 
+function parseRetryAfterMs(headers: Headers | undefined, payload: Record<string, unknown>): number | undefined {
+  const bodyRetrySec = typeof payload.retryAfterSeconds === 'number' ? payload.retryAfterSeconds : undefined;
+  if (bodyRetrySec !== undefined && Number.isFinite(bodyRetrySec) && bodyRetrySec > 0) {
+    return Math.min(30_000, Math.round(bodyRetrySec * 1000));
+  }
+  const raw = headers?.get('retry-after');
+  if (!raw) return undefined;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(30_000, Math.round(secs * 1000));
+  }
+  return undefined;
+}
+
+function isStrictValidVoiceWav(wavMetrics: ReturnType<typeof inspectWavBuffer>): boolean {
+  if (wavMetrics.durationSeconds <= 0.05) return false;
+  if (wavMetrics.sampleRate < 8000 || wavMetrics.channels < 1 || wavMetrics.bitsPerSample !== 16) return false;
+  if (wavMetrics.rmsAmplitude <= 0.0005 && wavMetrics.peakAmplitude <= 0.002) return false;
+  return true;
+}
+
 async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<VoiceSynthesizeSegmentResult> {
   const { segment, worker, preferredDevice } = cfg.req;
   if (segment.language !== 'bn-BD' && segment.language !== 'en-US') {
@@ -89,7 +110,8 @@ async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<Vo
     const fetchFn = cfg.fetchImpl ?? fetch;
     const endpoint = `${validated.url.toString().replace(/\/+$/, '')}/synthesize`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 180_000);
+    const timeoutMs = Number(process.env.VOICE_SYNTHESIS_TIMEOUT_MS ?? 180_000) || 180_000;
+    const timeout = setTimeout(() => controller.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
     try {
       const started = Date.now();
       const res = await fetchFn(endpoint, {
@@ -115,17 +137,40 @@ async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<Vo
           typeof payload.error === 'string'
             ? payload.error
             : `Worker ${worker.workerId} failed with HTTP ${res.status}`;
+        const rawErrCode = typeof payload.errorCode === 'string' ? payload.errorCode.toLowerCase() : '';
+        const isQuota =
+          res.status === 402 ||
+          rawErrCode.includes('quota') ||
+          /\bquota[_\s-]*exhausted\b|\binsufficient[_\s-]*quota\b/i.test(msg);
+        if (isQuota) {
+          throw new VoiceProviderError(msg, {
+            code: 'QUOTA_EXHAUSTED',
+            transient: false,
+            recoverableWithFallback: true,
+            httpStatus: res.status,
+          });
+        }
+        if (res.status === 429 || rawErrCode.includes('rate_limit')) {
+          throw new VoiceProviderError(msg, {
+            code: 'RATE_LIMITED',
+            transient: true,
+            recoverableWithFallback: true,
+            httpStatus: res.status,
+            retryAfterMs: parseRetryAfterMs(res.headers, payload),
+          });
+        }
         throw new VoiceProviderError(msg, {
-          code: res.status >= 500 || res.status === 429 ? 'WORKER_UNHEALTHY' : 'SYNTHESIS_FAILED',
-          transient: res.status >= 500 || res.status === 429,
+          code: res.status >= 500 || res.status === 408 ? 'WORKER_UNHEALTHY' : 'SYNTHESIS_FAILED',
+          transient: res.status >= 500 || res.status === 408,
           recoverableWithFallback: true,
+          httpStatus: res.status,
         });
       }
 
       const wavBuffer = Buffer.from(payload.audioBase64, 'base64');
       const wavMetrics = inspectWavBuffer(wavBuffer);
-      if (wavMetrics.durationSeconds <= 0.05 || (wavMetrics.rmsAmplitude <= 0.0005 && wavMetrics.peakAmplitude <= 0.002)) {
-        throw new VoiceProviderError('Worker returned empty or silent WAV audio.', {
+      if (!isStrictValidVoiceWav(wavMetrics)) {
+        throw new VoiceProviderError('Worker returned empty, invalid-header, or silent WAV audio.', {
           code: 'INVALID_AUDIO',
           recoverableWithFallback: true,
         });
@@ -147,18 +192,23 @@ async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<Vo
         executionDevice:
           payload.deviceUsed === 'cuda' || payload.deviceUsed === 'gpu' ? 'gpu' : worker.device,
         workerId: worker.workerId,
-        metadata: { workerType: worker.type, languageUsed: langCode },
+        metadata: {
+          workerType: worker.type,
+          languageUsed: langCode,
+          nativeEmotionControlUsed: false,
+        },
       };
     } catch (err) {
       if (err instanceof VoiceProviderError) throw err;
-      throw new VoiceProviderError(
-        err instanceof Error ? err.message : `Remote Mithi worker ${worker.workerId} unreachable.`,
-        {
-          code: 'WORKER_UNHEALTHY',
-          transient: true,
-          recoverableWithFallback: true,
-        },
-      );
+      const errMsg = err instanceof Error ? err.message : `Remote Mithi worker ${worker.workerId} unreachable.`;
+      const isTimeout =
+        (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) ||
+        /\btimed?\s*out\b|ETIMEDOUT|ABORT_ERR/i.test(errMsg);
+      throw new VoiceProviderError(errMsg, {
+        code: isTimeout ? 'TIMEOUT' : 'WORKER_UNHEALTHY',
+        transient: true,
+        recoverableWithFallback: true,
+      });
     } finally {
       clearTimeout(timeout);
     }
@@ -216,8 +266,8 @@ async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<Vo
     }
     const wavBuffer = fs.readFileSync(tmpOut);
     const metrics = inspectWavBuffer(wavBuffer);
-    if (metrics.durationSeconds <= 0.05 || (metrics.rmsAmplitude <= 0.0005 && metrics.peakAmplitude <= 0.002)) {
-      throw new VoiceProviderError(`Local ${cfg.providerId} worker generated empty or silent WAV audio.`, {
+    if (!isStrictValidVoiceWav(metrics)) {
+      throw new VoiceProviderError(`Local ${cfg.providerId} worker generated empty, corrupt, or silent WAV audio.`, {
         code: 'INVALID_AUDIO',
         recoverableWithFallback: true,
       });
@@ -243,13 +293,15 @@ async function synthesizeViaMithiWorker(cfg: SharedMithiSynthConfig): Promise<Vo
       voiceUsed: cfg.voiceUsed,
       executionDevice: 'cpu',
       workerId: 'local-cpu-worker',
-      metadata: { languageUsed: langCode },
+      metadata: { languageUsed: langCode, nativeEmotionControlUsed: false },
     };
   } catch (err) {
     if (err instanceof VoiceProviderError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
+    const isTimeout = /ETIMEDOUT|killed|timeout/i.test(msg);
     throw new VoiceProviderError(`Local ${cfg.modelName} CPU error: ${msg}`, {
-      code: 'DEPENDENCIES_MISSING',
+      code: isTimeout ? 'TIMEOUT' : 'DEPENDENCIES_MISSING',
+      transient: isTimeout,
       recoverableWithFallback: true,
     });
   } finally {
@@ -346,8 +398,12 @@ export class MithiV2FlashProvider implements VoiceSynthesisProvider {
         resetsNote: 'Open-source self-hosted/worker execution has no per-character billing; host CPU/GPU worker capacity caps apply.',
       },
       missingPrerequisites: missing.slice(0, 4),
+      supportsSpeechGeneration: true,
+      supportsNativeEmotionControl: false,
+      supportsNativePitchControl: false,
+      supportsNativeSpeedControl: false,
       notes: available
-        ? 'Healthy Mithi v2 Flash worker detected (primary Bengali engine). Quality evaluation reflects recorded real samples and listening checks.'
+        ? 'Healthy Mithi v2 Flash worker detected (primary Bengali engine). Note: upstream Mithi accepts text/lang/voice only; pacing/pitch/emotion shaping uses punctuation and FFmpeg post-processing.'
         : 'Not ready: configure VOICE_MITHI_V2_FLASH_DIR locally or connect a verified CPU/GPU HTTP worker with Oomni/mithi-v2-flash loaded.',
     };
   }
@@ -455,8 +511,12 @@ export class MithiTinyProvider implements VoiceSynthesisProvider {
         resetsNote: 'Open-source self-hosted/worker execution has no per-character billing; host CPU/GPU worker capacity caps apply.',
       },
       missingPrerequisites: missing.slice(0, 4),
+      supportsSpeechGeneration: true,
+      supportsNativeEmotionControl: false,
+      supportsNativePitchControl: false,
+      supportsNativeSpeedControl: false,
       notes: available
-        ? 'Healthy Mithi Tiny worker detected (primary English engine). Quality evaluation reflects recorded real samples and listening checks.'
+        ? 'Healthy Mithi Tiny worker detected (primary English engine). Note: upstream Mithi accepts text/lang/voice only; pacing/pitch/emotion shaping uses punctuation and FFmpeg post-processing.'
         : 'Not ready: install Python TTS deps + Oomni/mithi-tiny weights locally or connect a verified CPU/GPU HTTP worker.',
     };
   }
