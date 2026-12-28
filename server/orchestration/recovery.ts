@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool, PoolClient } from 'pg';
-import { getPool, sanitizeDbError } from '../db/client.ts';
+import { getPool, recordDbError, sanitizeDbError } from '../db/client.ts';
 import type { StateRepository } from '../db/repository.ts';
 import type { ProductionRun, PipelineStageState } from './types.ts';
 import type { ProductionRunStore } from './productionStore.ts';
@@ -156,7 +156,7 @@ export async function acquireRecoveryLock(
           }
         },
       };
-    } catch {
+    } catch (err) {
       if (client) {
         try {
           client.release();
@@ -164,7 +164,14 @@ export async function acquireRecoveryLock(
           // Ignore release failure.
         }
       }
-      throw new Error('PostgreSQL advisory lock acquisition failed (database unavailable).');
+      const safe = recordDbError(err);
+      const wrapped = new Error(
+        `PostgreSQL advisory lock acquisition failed${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`,
+      );
+      if (safe.code) {
+        (wrapped as Error & { code?: string }).code = safe.code;
+      }
+      throw wrapped;
     }
   }
 
@@ -326,9 +333,11 @@ export async function reconcileOrphanedJobs(params: {
     });
   } catch (err) {
     report.dbUnavailable = true;
+    const safe = recordDbError(err);
     const msg = sanitizeDbError(err, 'Database unavailable during startup recovery.');
-    warnings.push(msg);
-    log('warn', msg);
+    const logMsg = `${msg}${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`;
+    warnings.push(logMsg);
+    log('warn', logMsg);
     report.finishedAt = new Date().toISOString();
     return report;
   }
@@ -351,9 +360,11 @@ export async function reconcileOrphanedJobs(params: {
       allRuns = await params.store.list();
     } catch (err) {
       report.dbUnavailable = true;
+      const safe = recordDbError(err);
       const msg = sanitizeDbError(err, 'Unable to read production runs during recovery.');
-      warnings.push(msg);
-      log('warn', msg);
+      const logMsg = `${msg}${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`;
+      warnings.push(logMsg);
+      log('warn', logMsg);
     }
 
     const orphanedRuns = allRuns.filter((r) => r.status === 'running' || r.status === 'queued');
@@ -569,9 +580,11 @@ export async function reconcileOrphanedJobs(params: {
       }
     } catch (err) {
       report.dbUnavailable = true;
+      const safe = recordDbError(err);
       const msg = sanitizeDbError(err, 'Unable to read render jobs during recovery.');
-      warnings.push(msg);
-      log('warn', msg);
+      const logMsg = `${msg}${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`;
+      warnings.push(logMsg);
+      log('warn', logMsg);
     }
   } finally {
     await globalLock.release();

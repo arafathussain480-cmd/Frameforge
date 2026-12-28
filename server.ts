@@ -7,7 +7,15 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { ARTIFACTS_DIR } from './server/store.ts';
 import { defaultMediaSettingsStore } from './server/settings/mediaSettings.ts';
 import { getRepository } from './server/db/index.ts';
-import { closeDb, sanitizeDbError } from './server/db/client.ts';
+import {
+  checkDbHealth,
+  closeDb,
+  extractSafeDbError,
+  getDbConfigSummary,
+  getLastDbErrorStatus,
+  recordDbError,
+  sanitizeDbError,
+} from './server/db/client.ts';
 import { isDuplicateKeyError, type StateRepository } from './server/db/repository.ts';
 import {
   LoginRateLimiter,
@@ -216,10 +224,22 @@ function isDbConnectivityError(err: unknown): boolean {
     code === 'ECONNREFUSED' ||
     code === 'ETIMEDOUT' ||
     code === 'ENOTFOUND' ||
+    code === 'ECONNRESET' ||
+    code === 'EAI_AGAIN' ||
     code === '57P01' ||
     code === '57014' ||
+    code === '08000' ||
     code === '08001' ||
-    code === '08006'
+    code === '08003' ||
+    code === '08006' ||
+    code === '08P01' ||
+    code === '28P01' ||
+    code === '3D000' ||
+    code === '42P01' ||
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'ERR_TLS_CERT_ALTNAME_INVALID'
   );
 }
 
@@ -2405,6 +2425,54 @@ export function createApp(options: CreateAppOptions = {}) {
   // ------------------------------------------------------------------
   // Production Completion Routes (strictly additive & authenticated)
   // ------------------------------------------------------------------
+  app.get('/api/admin/db-diagnostics', requireAuth, requireRole('admin'), asyncHandler(async (_req: Request, res: Response) => {
+    const config = getDbConfigSummary();
+    const backend = repo.backend;
+    const envRaw = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+    const runtimeEnvironment =
+      envRaw === 'production' ? 'production' : envRaw === 'test' ? 'test' : 'development';
+    const envAdmin = getEnvAdminConfig();
+
+    let connection: 'ok' | 'failed' | 'not_applicable' = 'not_applicable';
+    let latencyMs: number | null = null;
+    let schemaComplete: boolean | null = null;
+    let missingTables: string[] = [];
+    let appliedMigrationsCount: number | null = null;
+    let checkError: string | null = null;
+
+    if (backend === 'postgres') {
+      const health = await checkDbHealth();
+      connection = health.ok ? 'ok' : 'failed';
+      latencyMs = health.latencyMs;
+      schemaComplete = health.ok ? health.schemaComplete : false;
+      missingTables = health.missingTables;
+      appliedMigrationsCount = health.ok ? health.appliedMigrations.length : null;
+      checkError = health.error;
+    }
+
+    const last = getLastDbErrorStatus();
+    res.json({
+      checkedAt: new Date().toISOString(),
+      runtimeEnvironment,
+      persistenceBackend: backend,
+      databaseConfigured: config.databaseConfigured,
+      databaseUrlValid: config.databaseUrlValid,
+      databaseSslEnabled: config.databaseSslEnabled,
+      databaseUrlError: config.databaseUrlError,
+      connection,
+      latencyMs,
+      schemaComplete,
+      missingTables,
+      appliedMigrationsCount,
+      checkError,
+      lastDbErrorCode: last.lastDbErrorCode,
+      lastDbErrorMessage: last.lastDbErrorMessage,
+      lastDbErrorAt: last.lastDbErrorAt,
+      lastDbOkAt: last.lastDbOkAt,
+      envAdminConfigured: envAdmin.configured,
+    });
+  }));
+
   app.get('/api/admin/export-state', requireAuth, requireRole('admin'), asyncHandler(async (req: Request, res: Response) => {
     const includeHashes =
       req.query.includePasswordHashes === 'true' &&
@@ -4798,14 +4866,20 @@ export function createApp(options: CreateAppOptions = {}) {
     res.status(404).json({ error: 'API route not found.' });
   });
 
-  // Safe Express 4 error middleware: never leak DATABASE_URL, SQL text, stack traces, or driver errors.
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  // Safe Express 4 error middleware: never leak DATABASE_URL, SQL text, stack traces, or driver errors to clients.
+  // Log only sanitized error code and redacted message on the server so Render logs reveal real DB failures.
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;
-    const status = isDbConnectivityError(err)
+    const isDbErr = isDbConnectivityError(err);
+    const status = isDbErr
       ? 503
       : isDuplicateKeyError(err)
         ? 409
         : 500;
+    const safe = isDbErr ? recordDbError(err) : extractSafeDbError(err);
+    console.error(
+      `[api] ${req.method} ${req.path} -> ${status}${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`,
+    );
     const message = sanitizeDbError(err, 'Internal server error.');
     res.status(status).json({ error: message });
   });
@@ -4833,8 +4907,11 @@ async function createServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Frameforge Phase 2 server listening on http://localhost:${PORT}`);
-    void defaultPipelineEngine.reconcileOrphanedRuns().catch(() => {
-      console.warn('[recovery] Startup reconciliation encountered an unexpected error (server remains healthy).');
+    void defaultPipelineEngine.reconcileOrphanedRuns().catch((err) => {
+      const safe = recordDbError(err);
+      console.warn(
+        `[recovery] Startup reconciliation encountered an unexpected error (server remains healthy)${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`,
+      );
     });
   });
 

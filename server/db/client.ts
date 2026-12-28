@@ -5,6 +5,10 @@ export type PersistenceBackend = 'file' | 'postgres';
 
 let activePool: Pool | null = null;
 let activePoolUrlHash: string | null = null;
+let lastDbErrorCode: string | null = null;
+let lastDbErrorMessage: string | null = null;
+let lastDbErrorAt: string | null = null;
+let lastDbOkAt: string | null = null;
 
 function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -44,15 +48,130 @@ function validateAndInspectDatabaseUrl(rawUrl: string): {
   };
 }
 
+export function redactDbSecrets(text: string): string {
+  let out = String(text ?? '').replace(/[\r\n]+/g, ' ').trim();
+  const envUrl = (process.env.DATABASE_URL ?? '').trim();
+  if (envUrl) {
+    out = out.split(envUrl).join('[REDACTED_DATABASE_URL]');
+  }
+  out = out.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, '[REDACTED_DB_URI]');
+  out = out.replace(/\b(password|passwd|pwd|secret|token)\s*=\s*[^\s;,&]+/gi, '$1=[REDACTED]');
+  out = out.replace(/\b(user|username)\s*=\s*[^\s;,&]+/gi, '$1=[REDACTED]');
+  if (out.length > 240) out = `${out.slice(0, 237)}...`;
+  return out;
+}
+
+export function extractSafeDbError(error: unknown): { code: string | null; message: string } {
+  let code: string | null = null;
+  let rawMessage = '';
+  if (error && typeof error === 'object') {
+    if ('code' in error) {
+      const candidate = String((error as { code?: unknown }).code ?? '').trim();
+      if (/^[A-Za-z0-9_]{2,40}$/.test(candidate)) code = candidate;
+    }
+    if (error instanceof Error && error.message) {
+      rawMessage = error.message;
+    } else if ('message' in error && typeof (error as { message?: unknown }).message === 'string') {
+      rawMessage = (error as { message: string }).message;
+    }
+  } else if (typeof error === 'string') {
+    rawMessage = error;
+  }
+  const message = redactDbSecrets(rawMessage || 'Unknown database error.');
+  return { code, message };
+}
+
+export function recordDbError(error: unknown): { code: string | null; message: string } {
+  const safe = extractSafeDbError(error);
+  lastDbErrorCode = safe.code;
+  lastDbErrorMessage = safe.message;
+  lastDbErrorAt = new Date().toISOString();
+  return safe;
+}
+
+export function recordDbSuccess(): void {
+  lastDbOkAt = new Date().toISOString();
+}
+
+export function getLastDbErrorStatus(): {
+  lastDbErrorCode: string | null;
+  lastDbErrorMessage: string | null;
+  lastDbErrorAt: string | null;
+  lastDbOkAt: string | null;
+} {
+  return {
+    lastDbErrorCode,
+    lastDbErrorMessage,
+    lastDbErrorAt,
+    lastDbOkAt,
+  };
+}
+
+export function getDbConfigSummary(): {
+  databaseConfigured: boolean;
+  databaseUrlValid: boolean;
+  databaseSslEnabled: boolean | null;
+  databaseUrlError: string | null;
+} {
+  const rawUrl = (process.env.DATABASE_URL ?? '').trim();
+  if (!rawUrl) {
+    return {
+      databaseConfigured: false,
+      databaseUrlValid: false,
+      databaseSslEnabled: null,
+      databaseUrlError: 'DATABASE_URL is not set.',
+    };
+  }
+  try {
+    const inspected = validateAndInspectDatabaseUrl(rawUrl);
+    return {
+      databaseConfigured: true,
+      databaseUrlValid: true,
+      databaseSslEnabled: inspected.useSsl,
+      databaseUrlError: null,
+    };
+  } catch (err) {
+    return {
+      databaseConfigured: true,
+      databaseUrlValid: false,
+      databaseSslEnabled: null,
+      databaseUrlError: extractSafeDbError(err).message,
+    };
+  }
+}
+
 export function sanitizeDbError(error: unknown, fallback = 'Database operation failed.'): string {
-  // Never echo DATABASE_URL, credentials, query text, or raw driver messages to logs/clients.
+  // Never echo DATABASE_URL, credentials, query text, or raw driver messages to clients.
   if (error && typeof error === 'object' && 'code' in error) {
     const code = String((error as { code?: unknown }).code ?? '');
     if (code === '23505') return 'A record with that unique identifier already exists.';
     if (code === '23503') return 'Referenced database record does not exist.';
     if (code === '22P02') return 'Invalid identifier format.';
     if (code === '57014') return 'Database query timed out.';
-    if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND' || code === '57P01') {
+    if (code === '28P01') return 'Database authentication failed.';
+    if (code === '3D000') return 'Configured database does not exist.';
+    if (code === '42P01') return 'Database schema is not migrated (missing required table).';
+    if (
+      code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+      code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+      code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+      code === 'ERR_TLS_CERT_ALTNAME_INVALID'
+    ) {
+      return 'Database TLS certificate verification failed.';
+    }
+    if (
+      code === 'ECONNREFUSED' ||
+      code === 'ETIMEDOUT' ||
+      code === 'ENOTFOUND' ||
+      code === 'ECONNRESET' ||
+      code === 'EAI_AGAIN' ||
+      code === '57P01' ||
+      code === '08000' ||
+      code === '08001' ||
+      code === '08003' ||
+      code === '08006' ||
+      code === '08P01'
+    ) {
       return 'Database service is temporarily unavailable.';
     }
   }
@@ -88,9 +207,12 @@ export function getPool(connectionUrlOverride?: string): Pool {
       : false,
   });
 
-  // Prevent unhandled pool-level errors from crashing the Node process; never log raw error details.
-  pool.on('error', () => {
-    console.error('[db] Idle PostgreSQL client error detected.');
+  // Prevent unhandled pool-level errors from crashing the Node process; log safe code + redacted message only.
+  pool.on('error', (err) => {
+    const safe = recordDbError(err);
+    console.error(
+      `[db] Idle PostgreSQL client error detected${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`,
+    );
   });
 
   activePool = pool;
@@ -104,7 +226,14 @@ export async function queryDb<T extends QueryResultRow = QueryResultRow>(
   poolOverride?: Pool,
 ): Promise<QueryResult<T>> {
   const pool = poolOverride ?? getPool();
-  return pool.query<T>(text, params);
+  try {
+    const res = await pool.query<T>(text, params);
+    recordDbSuccess();
+    return res;
+  } catch (err) {
+    recordDbError(err);
+    throw err;
+  }
 }
 
 export async function withTransaction<T>(
@@ -186,6 +315,7 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<DbHealthResult
     }
     const pool = poolOverride ?? getPool();
     await pool.query('SELECT 1 AS ok');
+    recordDbSuccess();
     const latencyMs = Date.now() - start;
 
     let schemaMigrationsTableExists = false;
@@ -266,6 +396,7 @@ export async function checkDbHealth(poolOverride?: Pool): Promise<DbHealthResult
       error: null,
     };
   } catch (err) {
+    recordDbError(err);
     return {
       ok: false,
       ssl: useSsl,
