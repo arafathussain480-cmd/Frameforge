@@ -1,0 +1,116 @@
+name: Verify synfig-rig-v2 Render (Isolated Synfig + FFmpeg)
+run-name: "Frameforge Rig v2 Verify · ${{ inputs.only }}"
+
+# Isolated diagnostic workflow for real Synfig CLI verification of synfig-rig-v2
+# and legacy synfig-rig-v1 compatibility.
+# - Does NOT touch production defaults, secrets, Neon DB, Cloudinary, or realistic_cinematic.
+# - Makes ZERO Gemini/OpenRouter/TTS API calls.
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Which suite to render"
+        required: false
+        type: choice
+        default: "both"
+        options:
+          - both
+          - v2
+          - v1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-rig-v2-render-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-synfig-render:
+    name: Real Synfig Render Verification (v2 + v1 compat)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 26.15.1
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.15.1'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Synfig CLI, FFmpeg, Xvfb, Python 3 & Noto Fonts
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb python3 fonts-noto-core
+          synfig --version || true
+          ffmpeg -version | head -n 1 || true
+
+      - name: Run isolated v2 & v1 Synfig render verification
+        id: verify
+        continue-on-error: true
+        run: |
+          xvfb-run -a node --import tsx scripts/verify-rig-v2-render.ts \
+            --out-dir out/rig-v2-verify \
+            --only "${{ inputs.only }}" \
+            --require-synfig
+
+      - name: Print verification summary & failure logs
+        if: always()
+        run: |
+          if [ -f out/rig-v2-verify/verification-report.json ]; then
+            node -e "
+              const fs = require('node:fs');
+              const r = JSON.parse(fs.readFileSync('out/rig-v2-verify/verification-report.json', 'utf8'));
+              console.log('Synfig:', r.environment.synfigAvailable, r.environment.synfigVersion);
+              console.log('Actual render executed:', r.actualRenderExecuted);
+              console.log('Visual inspection:', r.visualInspectionStatus);
+              for (const k of ['v2', 'v1']) {
+                const s = r.suites[k];
+                if (!s) continue;
+                console.log('--- SUITE', k, 'xmlValid=' + s.allXmlValid, 'synfigOK=' + s.allSynfigParsedAndRendered, 'err=' + s.error);
+                for (const sc of s.scenes) {
+                  console.log(' ', sc.sceneId, 'exit=' + sc.synfigExitCode, 'frames=' + sc.renderedFrameCount, 'differ=' + sc.framesDiffer, 'err=' + (sc.error || 'none'));
+                  if (sc.synfigErrorTail) console.log('   synfig tail:\n' + sc.synfigErrorTail);
+                }
+                if (s.episodeQuality) {
+                  console.log('  MP4 QA:', s.episodeQuality.valid, s.episodeQuality.width + 'x' + s.episodeQuality.height, s.episodeQuality.videoDurationSeconds + 's', s.episodeQuality.sizeBytes + 'B');
+                }
+              }
+            "
+          fi
+          if [ "${{ steps.verify.outcome }}" = "failure" ] && [ -f out/rig-v2-verify/verify.log ]; then
+            echo "=== verify.log (last 120 lines) ==="
+            tail -n 120 out/rig-v2-verify/verify.log
+          fi
+
+      - name: Upload verification MP4s, SIFs, inspection frames, and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-v2-verify-${{ inputs.only }}-${{ github.run_id }}
+          retention-days: 14
+          path: |
+            out/rig-v2-verify/verification-report.json
+            out/rig-v2-verify/verify.log
+            out/rig-v2-verify/logs/**
+            out/rig-v2-verify/v2/manifest.json
+            out/rig-v2-verify/v2/episode.mp4
+            out/rig-v2-verify/v2/scenes/*/scene.sif
+            out/rig-v2-verify/v1/manifest.json
+            out/rig-v2-verify/v1/episode.mp4
+            out/rig-v2-verify/v1/scenes/*/scene.sif
+            out/rig-v2-verify/inspection-frames/**
+          if-no-files-found: warn
+
+      - name: Propagate verification exit status
+        if: steps.verify.outcome == 'failure'
+        run: |
+          echo "Real Synfig verification failed. Inspect uploaded artifacts under rig-v2-verify-${{ inputs.only }}-${{ github.run_id }}."
+          exit 1

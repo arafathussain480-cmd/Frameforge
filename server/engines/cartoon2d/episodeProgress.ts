@@ -84,16 +84,84 @@ function stripVolatileSceneFields(scene: SceneSpec): unknown {
   };
 }
 
+export const RIG_COMPILER_ENGINE_VERSION = '2026.12-phase1a';
+
+export interface RenderHashOptions {
+  compilerVersionOverride?: string;
+  assetPackHashOverride?: string;
+}
+
+function resolveSceneRigCompilerVersion(
+  manifest: EpisodeManifest,
+  scene: SceneSpec,
+  override?: string,
+): string {
+  if (override && override.trim()) return override.trim();
+  if (scene.rigCompilerVersion) return scene.rigCompilerVersion;
+  if (manifest.rigCompilerVersion) return manifest.rigCompilerVersion;
+
+  const usedIds = new Set<string>((scene.characters ?? []).map((c) => c.characterId));
+  const hasV2Placement = (scene.characters ?? []).some((p) => p.rigVersion === 'synfig-rig-v2');
+  const hasV2Character = (manifest.characters ?? []).some(
+    (c) => usedIds.has(c.id) && c.rigVersion === 'synfig-rig-v2',
+  );
+  return hasV2Placement || hasV2Character ? 'synfig-rig-v2' : 'synfig-rig-v1';
+}
+
+function collectSceneAssetPackHashes(
+  manifest: EpisodeManifest,
+  scene: SceneSpec,
+  override?: string,
+): {
+  sceneAssetPackHash: string | null;
+  characterAssetPackHashes: Record<string, string>;
+} {
+  const sceneAssetPackHash =
+    (override && override.trim()) || scene.assetPackHash || manifest.assetPackHash || null;
+  const usedIds = new Set<string>((scene.characters ?? []).map((c) => c.characterId));
+  const characterAssetPackHashes: Record<string, string> = {};
+
+  for (const char of (manifest.characters ?? []).slice().sort((a, b) => a.id.localeCompare(b.id))) {
+    if (!usedIds.has(char.id)) continue;
+    const h = char.rigAssetPack?.hash ?? char.rigAssetPack?.version ?? null;
+    if (h) characterAssetPackHashes[char.id] = h;
+  }
+  for (const p of (scene.characters ?? []).slice().sort((a, b) => a.characterId.localeCompare(b.characterId))) {
+    if (p.assetPackHash) {
+      characterAssetPackHashes[`placement:${p.characterId}`] = p.assetPackHash;
+    }
+  }
+  return { sceneAssetPackHash, characterAssetPackHashes };
+}
+
 /**
- * Computes a stable hash of the episode manifest content (excluding timestamps and transient signed URLs).
+ * Computes a stable hash of the episode manifest content (excluding timestamps and transient signed URLs),
+ * including rig compiler version and asset pack hash so renderer upgrades invalidate stale caches.
  */
-export function computeManifestHash(manifest: EpisodeManifest): string {
+export function computeManifestHash(
+  manifest: EpisodeManifest,
+  options: RenderHashOptions = {},
+): string {
+  const compilerVersion =
+    (options.compilerVersionOverride && options.compilerVersionOverride.trim()) ||
+    manifest.rigCompilerVersion ||
+    ((manifest.scenes ?? []).some((s) => resolveSceneRigCompilerVersion(manifest, s) === 'synfig-rig-v2')
+      ? 'synfig-rig-v2'
+      : 'synfig-rig-v1');
+  const assetPackHash =
+    (options.assetPackHashOverride && options.assetPackHashOverride.trim()) ||
+    manifest.assetPackHash ||
+    null;
+
   return sha256Short({
     id: manifest.id,
     width: manifest.width ?? 1280,
     height: manifest.height ?? 720,
     fps: manifest.fps ?? 24,
     language: manifest.language ?? 'en-US',
+    rigCompilerEngineVersion: RIG_COMPILER_ENGINE_VERSION,
+    rigCompilerVersion: compilerVersion,
+    assetPackHash,
     characters: manifest.characters ?? [],
     scenes: (manifest.scenes ?? []).map(stripVolatileSceneFields),
   });
@@ -101,9 +169,14 @@ export function computeManifestHash(manifest: EpisodeManifest): string {
 
 /**
  * Computes a stable hash of a single scene's render inputs (including characters used by it,
- * resolution, and fps) so editing one scene invalidates only that scene.
+ * resolution, fps, rig compiler version, and asset pack hashes) so editing one scene or
+ * upgrading the renderer/assets invalidates only affected cached scenes.
  */
-export function computeSceneContentHash(manifest: EpisodeManifest, scene: SceneSpec): string {
+export function computeSceneContentHash(
+  manifest: EpisodeManifest,
+  scene: SceneSpec,
+  options: RenderHashOptions = {},
+): string {
   const usedIds = new Set<string>([
     ...(scene.characters ?? []).map((c) => c.characterId),
     ...(scene.dialogue ?? []).map((d) => d.speakerId),
@@ -112,11 +185,25 @@ export function computeSceneContentHash(manifest: EpisodeManifest, scene: SceneS
     .filter((c) => usedIds.has(c.id))
     .slice()
     .sort((a, b) => a.id.localeCompare(b.id));
+  const rigCompilerVersion = resolveSceneRigCompilerVersion(
+    manifest,
+    scene,
+    options.compilerVersionOverride,
+  );
+  const { sceneAssetPackHash, characterAssetPackHashes } = collectSceneAssetPackHashes(
+    manifest,
+    scene,
+    options.assetPackHashOverride,
+  );
 
   return sha256Short({
     width: manifest.width ?? 1280,
     height: manifest.height ?? 720,
     fps: manifest.fps ?? 24,
+    rigCompilerEngineVersion: RIG_COMPILER_ENGINE_VERSION,
+    rigCompilerVersion,
+    assetPackHash: sceneAssetPackHash,
+    characterAssetPackHashes,
     scene: stripVolatileSceneFields(scene),
     characters: relevantChars,
   });

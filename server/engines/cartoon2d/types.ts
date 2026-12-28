@@ -33,6 +33,63 @@ export type SceneTransitionType = 'cut' | 'fade' | 'wipeleft' | 'wiperight' | 'd
 
 export type VoiceId = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
 
+export type RigCompilerVersion = 'synfig-rig-v1' | 'synfig-rig-v2';
+
+export type CharacterViewAngle = 'front' | 'three_quarter' | 'profile';
+
+export type LocomotionGait = 'stand' | 'walk' | 'run' | 'jump';
+
+export interface GazeTarget {
+  mode: 'camera' | 'left' | 'right' | 'up' | 'down' | 'character' | 'point';
+  targetCharacterId?: string;
+  x?: number;
+  y?: number;
+}
+
+export interface CharacterActionBeat {
+  id?: string;
+  startOffsetSeconds: number;
+  durationSeconds: number;
+  action: CharacterAction | LocomotionGait | 'turn' | 'sit' | 'react' | 'interact';
+  targetX?: number;
+  targetFacing?: 'left' | 'right';
+  expression?: CharacterExpression;
+  gaze?: GazeTarget;
+}
+
+export interface CharacterRigAssetPack {
+  packId?: string;
+  version?: string;
+  hash?: string;
+  /** Optional mapped local paths or HTTPS URLs for Phase 2 layered artwork parts. */
+  partUrls?: Record<string, string>;
+}
+
+export interface EnvironmentPropSpec {
+  id: string;
+  kind: string;
+  positionX: number;
+  positionY?: number;
+  scale?: number;
+  plane?: 'far' | 'mid' | 'actors' | 'foreground';
+  assetUrl?: string;
+}
+
+export interface EnvironmentSpec {
+  kind?: 'indoor' | 'outdoor';
+  templateId?: string;
+  lightingTintHex?: string;
+  ambientIntensity?: number; // 0.0 - 1.0
+  groundY?: number; // Synfig world Y where character feet plant
+  props?: EnvironmentPropSpec[];
+  layerAssetUrls?: {
+    sky?: string;
+    far?: string;
+    mid?: string;
+    foreground?: string;
+  };
+}
+
 export interface CharacterPalette {
   skinHex: string;
   hairHex: string;
@@ -53,6 +110,10 @@ export interface CharacterDesign {
   buildScale: number; // 0.8 - 1.25
   palette: CharacterPalette;
   rigVersion: string;
+  /** Optional Phase 1A/2 view hint for v2 rig compilation. */
+  preferredView?: CharacterViewAngle;
+  /** Optional Phase 2 external artwork pack metadata and part references. */
+  rigAssetPack?: CharacterRigAssetPack;
 }
 
 export interface DialogueLine {
@@ -84,6 +145,14 @@ export interface SceneCharacterPlacement {
   facing: 'left' | 'right';
   expression: CharacterExpression;
   action: CharacterAction;
+  /** Optional v2 fields (ignored by synfig-rig-v1). */
+  view?: CharacterViewAngle;
+  endPositionX?: number;
+  gait?: LocomotionGait;
+  gaze?: GazeTarget;
+  beats?: CharacterActionBeat[];
+  rigVersion?: RigCompilerVersion;
+  assetPackHash?: string;
 }
 
 export interface MusicCue {
@@ -110,6 +179,12 @@ export interface SceneSpec {
   musicCues: MusicCue[];
   actionSummary: string;
   lipSyncCues?: LipSyncCue[];
+  /** Optional v2 compiler/camera/environment configuration (ignored by synfig-rig-v1). */
+  rigCompilerVersion?: RigCompilerVersion;
+  assetPackHash?: string;
+  cameraTargetCharacterId?: string;
+  cameraShakeIntensity?: number; // 0.0 - 1.0
+  environmentSpec?: EnvironmentSpec;
 }
 
 export interface EpisodeManifest {
@@ -140,6 +215,9 @@ export interface EpisodeManifest {
     adopted: false;
     rationale: string;
   };
+  /** Optional episode-level v2 compiler/asset-pack versioning (ignored by synfig-rig-v1). */
+  rigCompilerVersion?: RigCompilerVersion;
+  assetPackHash?: string;
   /** Optional channel subtitle/logo preferences synced to remote GitHub Actions renders. */
   mediaSettings?: {
     subtitles: {
