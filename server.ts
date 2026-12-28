@@ -3303,10 +3303,11 @@ export function createApp(options: CreateAppOptions = {}) {
   const VALID_PIPELINE_RESOLUTIONS = new Set(['640x360', '1280x720', '1920x1080', '720x1280', '1080x1920']);
   const VALID_PIPELINE_FPS = new Set([12, 24, 30]);
   const VALID_CINEMATIC_PROVIDERS = new Set<CinematicProviderId>([
-    'gemini-omni-1.2-flash',
     'runway-api',
-    'kling-api',
+    'veo-3.1-fast',
     'luma-api',
+    'gemini-omni-1.2-flash',
+    'kling-api',
     'pika-api',
   ]);
   const VALID_PIPELINE_DESTINATIONS = new Set<PublishPlatform>([
@@ -3361,6 +3362,7 @@ export function createApp(options: CreateAppOptions = {}) {
         paidApiCallsEnabled: settings.paidApiCallsEnabled,
         freeFirstOnly: settings.freeFirstOnly,
       }),
+      cinematicPriorityOrder: ['runway-api', 'veo-3.1-fast', 'luma-api'],
       fluxImage: {
         config: fluxConfig,
         quota: fluxQuota,
@@ -3414,7 +3416,12 @@ export function createApp(options: CreateAppOptions = {}) {
       modeRaw === 'realistic_cinematic'
         ? VALID_CINEMATIC_PROVIDERS.has(cinematicProviderRaw)
           ? cinematicProviderRaw
-          : 'gemini-omni-1.2-flash'
+          : 'runway-api'
+        : null;
+    const rawMaxCost = req.body?.maxCostPerRunUsd;
+    const maxCostPerRunUsd =
+      rawMaxCost !== undefined && rawMaxCost !== null && rawMaxCost !== '' && Number.isFinite(Number(rawMaxCost)) && Number(rawMaxCost) >= 0
+        ? Number(rawMaxCost)
         : null;
 
     const rawDuration = Number(req.body?.durationSeconds ?? 30);
@@ -3513,6 +3520,7 @@ export function createApp(options: CreateAppOptions = {}) {
       mode: modeRaw,
       cinematicProviderId: cinematicProviderId ?? undefined,
       cinematicEngine,
+      maxCostPerRunUsd,
       movementIntensity,
       ttsLanguage,
       voiceProvider,

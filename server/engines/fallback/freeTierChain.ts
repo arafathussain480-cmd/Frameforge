@@ -256,19 +256,41 @@ export function isRateLimitOrQuotaError(err: unknown): boolean {
   return /\b(429|quota|rate[ _-]?limit|resource[ _-]?exhausted|too many requests|limit exceeded)\b/i.test(msg);
 }
 
-export function isSwitchableFreeError(err: unknown): boolean {
+export function isAuthFailureError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
+  return /\b(401|403|unauthorized|permission[ _-]?denied|invalid[ _-]?api[ _-]?key|api_key_invalid|forbidden)\b/i.test(msg);
+}
+
+export function isDeprecatedModelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(404|not[ _-]?found|deprecated|model.*not.*exist|no longer supported|retired)\b/i.test(msg);
+}
+
+export function isInvalidOutputError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(empty response|no output|malformed json|invalid json|unexpected end of json|unexpected token)\b/i.test(msg);
+}
+
+export function isSwitchableFreeError(err: unknown): boolean {
+  if (isAuthFailureError(err)) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
   return (
     isRateLimitOrQuotaError(err) ||
-    /\b(500|502|503|504|overloaded|unavailable|ETIMEDOUT|ECONNRESET|timeout)\b/i.test(msg)
+    isDeprecatedModelError(err) ||
+    isInvalidOutputError(err) ||
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    /\b(500|502|503|504|overloaded|unavailable|ETIMEDOUT|ECONNRESET|ECONNREFUSED|timeout|timed out|aborted)\b/i.test(msg)
   );
 }
 
 /**
  * Executes a free-tier-only fallback chain in strict order.
  * - Never executes any candidate with requiresPaidCredits=true.
- * - Checks and records usage via UnifiedQuotaGovernance before each call (unless opted out).
- * - Logs every fallback clearly: which model failed, why, and which model took over.
+ * - Reserves quota BEFORE calling upstream and commits ONLY on success; refunds reservation on failure.
+ * - Does not bypass duplicate idempotency hits silently.
+ * - Logs every fallback clearly (noting when candidates share the same account/provider quota pool).
  * - Returns pausedCleanly=true when every free candidate is unavailable/exhausted.
  */
 export async function runFreeTierChain<T>(params: {
@@ -331,7 +353,7 @@ export async function runFreeTierChain<T>(params: {
       continue;
     }
 
-    // Check remaining free quota before calling upstream model.
+    let reservedEventId: string | null = null;
     if (cand.quotaCategory && enforceQuota) {
       const quotaCheck = await defaultQuotaGovernance.checkAndRecordUsage({
         category: cand.quotaCategory,
@@ -344,6 +366,7 @@ export async function runFreeTierChain<T>(params: {
         productionRunId: params.productionRunId ?? null,
         actorUserId: params.actorUserId ?? null,
         enforceLimit: true,
+        reserveOnly: true,
       });
 
       // Emit early 70% / 90% warnings cleanly.
@@ -360,26 +383,46 @@ export async function runFreeTierChain<T>(params: {
         // Non-fatal warning lookup.
       }
 
-      if (!quotaCheck.allowed && quotaCheck.reason !== 'duplicate') {
+      if (!quotaCheck.allowed) {
         const nextLabel = findNextFreeModelLabel(i);
+        const isDup = quotaCheck.reason === 'duplicate';
         attempts.push({
           candidateId: cand.id,
           model: cand.model,
           provider: cand.provider,
           status: 'blocked_quota',
           reason: quotaCheck.message,
-          switchedTo: nextLabel,
+          switchedTo: isDup ? null : nextLabel,
           timestamp: new Date().toISOString(),
         });
+        if (isDup) {
+          log(`[FREE-CHAIN] ${params.job}: ${cand.model} blocked as duplicate idempotency key.`);
+          return {
+            ok: false,
+            pausedCleanly: true,
+            value: null,
+            selectedModel: null,
+            selectedProvider: null,
+            fallbackUsed: attempts.length > 1,
+            attempts,
+            warnings,
+            error: quotaCheck.message,
+          };
+        }
         log(
           `[FREE-CHAIN] ${params.job}: ${cand.model} blocked by quota (${quotaCheck.message})${nextLabel ? ` -> switching to ${nextLabel}` : ' -> chain exhausted, pausing cleanly'}`,
         );
         continue;
       }
+
+      reservedEventId = quotaCheck.event.id;
     }
 
     try {
       const value = await cand.execute();
+      if (reservedEventId) {
+        await defaultQuotaGovernance.finalizeUsageEvent(reservedEventId, 'succeeded');
+      }
       attempts.push({
         candidateId: cand.id,
         model: cand.model,
@@ -407,7 +450,19 @@ export async function runFreeTierChain<T>(params: {
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const safeMsg = rawMsg.replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED]').slice(0, 320);
-      const nextLabel = findNextFreeModelLabel(i);
+
+      // Refund local reservation so failed upstream requests do not burn local quota.
+      if (reservedEventId) {
+        await defaultQuotaGovernance.finalizeUsageEvent(reservedEventId, 'failed_refunded', safeMsg);
+      }
+
+      const authFailed = isAuthFailureError(err);
+      const nextCand = params.candidates.slice(i + 1).find((c) => !c.requiresPaidCredits && c.available) ?? null;
+      const nextLabel = nextCand ? `${nextCand.model} (${nextCand.provider})` : null;
+      const samePoolNote =
+        nextCand && nextCand.provider === cand.provider
+          ? ' [note: shares same provider account — does not bypass account-wide limits]'
+          : '';
       const canSwitch = isSwitchableFreeError(err) && Boolean(nextLabel);
 
       attempts.push({
@@ -415,19 +470,20 @@ export async function runFreeTierChain<T>(params: {
         model: cand.model,
         provider: cand.provider,
         status: 'failed',
-        reason: safeMsg,
+        reason: authFailed ? `Authentication failed: ${safeMsg}` : safeMsg,
         switchedTo: canSwitch ? nextLabel : null,
         timestamp: new Date().toISOString(),
       });
 
       if (canSwitch) {
-        log(`[FREE-CHAIN] ${params.job}: ${cand.model} failed (${safeMsg}) -> switching to ${nextLabel}`);
+        log(`[FREE-CHAIN] ${params.job}: ${cand.model} failed (${safeMsg}) -> switching to ${nextLabel}${samePoolNote}`);
         continue;
       }
 
       if (!isSwitchableFreeError(err)) {
-        // Non-quota, non-transient error (e.g. invalid prompt / schema error): stop without masking bug.
-        log(`[FREE-CHAIN] ${params.job}: ${cand.model} failed with non-retryable error (${safeMsg}).`);
+        log(
+          `[FREE-CHAIN] ${params.job}: ${cand.model} failed with non-retryable ${authFailed ? 'authentication' : ''} error (${safeMsg}).`,
+        );
         return {
           ok: false,
           pausedCleanly: false,

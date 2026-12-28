@@ -1,4 +1,8 @@
-import type { CinematicProviderId, CinematicProjectManifest } from '../engines/cinematic/types.ts';
+import type {
+  CinematicProviderId,
+  CinematicProjectManifest,
+  HybridCinematicReport,
+} from '../engines/cinematic/types.ts';
 import type { MovementIntensity, ShotMovementPlan } from '../engines/cinematic/movementEngine.ts';
 import type { CinematicQualityReport } from '../engines/cinematic/qualityControl.ts';
 import type { EpisodeManifest } from '../engines/cartoon2d/types.ts';
@@ -182,6 +186,8 @@ export interface PipelineAssetsState {
   characterReferences?: CharacterRefAssetSummary[];
   sceneImages?: SceneImageAssetSummary[];
   movementPlan?: ShotMovementPlan[];
+  hybridReport?: HybridCinematicReport | null;
+  mixedCinematicAudioWavPath?: string | null;
   qualityReport?: CinematicQualityReport | null;
   thumbnailAsset?: {
     id: string;
@@ -300,7 +306,10 @@ export interface ProductionRun {
   finalReport: FinalCompletionReport | null;
   blockerReason: string | null;
   errorMessage: string | null;
-  estimatedCostUsd: number;
+  estimatedCostUsd: number | null;
+  actualCostUsd?: number | null;
+  costKnown?: boolean;
+  maxCostPerRunUsd?: number | null;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;
@@ -315,6 +324,7 @@ export interface StartProductionRunInput {
   mode: ProductionMode;
   cinematicProviderId?: CinematicProviderId;
   cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
+  maxCostPerRunUsd?: number | null;
   movementIntensity?: MovementIntensity;
   ttsLanguage?: string;
   voiceProvider?: string;

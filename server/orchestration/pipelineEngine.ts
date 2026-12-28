@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { planCartoonEpisodeWithAi } from '../engines/cartoon2d/storyPlanner.ts';
 import { compileSceneToSynfigXml } from '../engines/cartoon2d/rigCompiler.ts';
 import { generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
-import { synthesizeDialogueLine } from '../engines/cartoon2d/audioEngine.ts';
+import { synthesizeDialogueLine, inspectWavFile } from '../engines/cartoon2d/audioEngine.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, VoiceId } from '../engines/cartoon2d/types.ts';
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
 import {
@@ -17,7 +18,13 @@ import { defaultMediaSettingsStore } from '../settings/mediaSettings.ts';
 import { evaluateMonetizationPolicy } from '../engines/policy/monetizationPolicyChecker.ts';
 import { planCinematicProject } from '../engines/cinematic/orchestrator.ts';
 import { getCinematicProvider } from '../engines/cinematic/providers.ts';
-import type { CinematicProjectManifest, CinematicProviderId } from '../engines/cinematic/types.ts';
+import { runHybridCinematicDispatch } from '../engines/cinematic/hybridDispatcher.ts';
+import { mixCinematicEpisodeAudio, muxAudioOntoVideo } from '../engines/cinematic/audioMixer.ts';
+import type {
+  CinematicProjectManifest,
+  CinematicProviderId,
+  HybridCinematicReport,
+} from '../engines/cinematic/types.ts';
 import {
   CharacterReferenceStore,
   buildConsistentShotPrompt,
@@ -26,6 +33,8 @@ import {
 import {
   assembleCinematicEpisode,
   buildShotMovementPlan,
+  computeExpectedAssembledDuration,
+  computeTimelineOffsets,
   renderCinematicShotClip,
 } from '../engines/cinematic/movementEngine.ts';
 import {
@@ -129,12 +138,17 @@ export interface PipelineRuntimeDeps {
     error: string | null;
     progress?: EpisodeProgressRecord | null;
   }>;
-  generateCinematicVideo: (run: ProductionRun, manifest: CinematicProjectManifest) => Promise<{
+  generateCinematicVideo: (
+    run: ProductionRun,
+    manifest: CinematicProjectManifest,
+  ) => Promise<{
     ok: boolean;
     blocked: boolean;
     permanent: boolean;
     localVideoPath: string | null;
     probe: FullMediaProbe | null;
+    hybridReport?: HybridCinematicReport | null;
+    mixedAudioWavPath?: string | null;
     error: string | null;
   }>;
   probeMedia: typeof probeMediaStreams;
@@ -532,58 +546,105 @@ export function createDefaultPipelineDeps(): PipelineRuntimeDeps {
       }),
     generateCinematicVideo: async (run, manifest) => {
       const settings = await getRepository().getSettings();
-      const providerId = run.cinematicProviderId ?? manifest.providerId;
-      const provider = getCinematicProvider(providerId);
-      if (!provider) {
+      const workDir = path.join(ARTIFACTS_DIR, `cin_${run.id}`);
+      const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
+      const resolutionPreset: '720p' | '1080p' = width >= 1920 || height >= 1920 ? '1080p' : '720p';
+
+      const defaultDownloadRef = async (input: {
+        secureUrl: string;
+        publicId: string;
+        expectedSha256?: string | null;
+      }) => {
+        const adapter = new CloudinaryStorageAdapter();
+        const target = input.secureUrl.startsWith('https://res.cloudinary.com/') ? input.secureUrl : input.publicId;
+        const dl = await adapter.download(target, input.expectedSha256 ?? undefined, { resourceType: 'image' });
+        if (!dl.ok || !dl.data) {
+          return { ok: false, data: null, contentType: null, error: dl.message };
+        }
+        return {
+          ok: true,
+          data: dl.data,
+          contentType: (dl.contentType as AllowedImageMimeType | null) ?? 'image/png',
+          error: null,
+        };
+      };
+
+      const dispatch = await runHybridCinematicDispatch({
+        manifest,
+        workDir,
+        width,
+        height,
+        fps: run.fps,
+        resolution: resolutionPreset,
+        settings,
+        engineMode: run.cinematicEngine === 'still_image_cinematic' ? 'still_image_cinematic' : 'paid_ai_video',
+        movementIntensity: run.movementIntensity ?? 'balanced',
+        movementPlan: run.assets.movementPlan,
+        sceneImages: run.assets.sceneImages ?? [],
+        maxCostPerRunUsd: run.maxCostPerRunUsd ?? manifest.maxCostPerRunUsd ?? null,
+        downloadImage: defaultDownloadRef,
+        probeMedia: probeMediaStreams,
+        onProgress: async ({ shotIndex, totalShots, shot, message }) => {
+          await defaultProductionStore.mutate(
+            run.id,
+            (latest) => {
+              latest.assets.manifestCinematic = manifest;
+              const st = latest.stages.find((s) => s.id === 'video_generation');
+              if (st) {
+                st.progressPercent = Math.round(((shotIndex + 0.5) / Math.max(1, totalShots)) * 85);
+                st.progressDetail = `${shotIndex + 1}/${totalShots}: ${shot.providerUsed ?? 'processing'}`;
+                st.activityMessage = message;
+                st.lastActivityAt = new Date().toISOString();
+              }
+            },
+            'stage_update',
+          );
+        },
+      });
+
+      if (!dispatch.ok || dispatch.segments.length === 0) {
         return {
           ok: false,
-          blocked: true,
-          permanent: true,
+          blocked: dispatch.blocked,
+          permanent: dispatch.blocked,
           localVideoPath: null,
           probe: null,
-          error: `Unknown cinematic video provider: ${providerId}.`,
+          hybridReport: dispatch.report,
+          error: dispatch.error ?? 'Photorealistic cinematic video generation failed.',
         };
       }
-      const cap = provider.getCapability(settings);
-      if (cap.availability === 'not_configured') {
-        return {
-          ok: false,
-          blocked: true,
-          permanent: true,
-          localVideoPath: null,
-          probe: null,
-          error: `${cap.displayName} is not configured. Missing server env vars: ${cap.missingEnvVars.join(', ')}.`,
-        };
-      }
-      if (cap.availability === 'paid_only_blocked') {
-        return {
-          ok: false,
-          blocked: true,
-          permanent: true,
-          localVideoPath: null,
-          probe: null,
-          error: `${cap.displayName} requires paid API credits and explicit administrator approval in Settings.`,
-        };
-      }
-      const firstShot = manifest.shots[0];
-      if (!firstShot) {
+
+      const assembledResult = await finalizeCinematicAssembly({
+        run,
+        manifest,
+        workDir,
+        width,
+        height,
+        segments: dispatch.segments,
+        probeMedia: probeMediaStreams,
+      });
+
+      if (!assembledResult.ok || !assembledResult.outMp4) {
         return {
           ok: false,
           blocked: false,
-          permanent: true,
+          permanent: false,
           localVideoPath: null,
           probe: null,
-          error: 'No cinematic shots were planned.',
+          hybridReport: dispatch.report,
+          error: assembledResult.error ?? 'Cinematic episode assembly failed.',
         };
       }
-      const res = await provider.generateShot(firstShot, manifest.characters, settings);
+
       return {
-        ok: false,
-        blocked: res.status === 'blocked_not_configured' || res.status === 'blocked_paid_required',
-        permanent: true,
-        localVideoPath: res.clipPath,
-        probe: null,
-        error: res.error ?? `${cap.displayName} video generation failed.`,
+        ok: true,
+        blocked: false,
+        permanent: false,
+        localVideoPath: assembledResult.outMp4,
+        probe: assembledResult.probe,
+        hybridReport: dispatch.report,
+        mixedAudioWavPath: assembledResult.mixedWavPath,
+        error: null,
       };
     },
     probeMedia: probeMediaStreams,
@@ -823,6 +884,180 @@ export function createDefaultPipelineDeps(): PipelineRuntimeDeps {
   };
 }
 
+async function finalizeCinematicAssembly(params: {
+  run: ProductionRun;
+  manifest: CinematicProjectManifest;
+  workDir: string;
+  width: number;
+  height: number;
+  segments: Array<{
+    shotId?: string;
+    clipPath: string;
+    durationSeconds: number;
+    transitionOut: 'cut' | 'fade' | 'dissolve' | 'smoothleft';
+    transitionDurationSeconds: number;
+  }>;
+  probeMedia: typeof probeMediaStreams;
+}): Promise<{
+  ok: boolean;
+  outMp4: string | null;
+  mixedWavPath: string | null;
+  probe: FullMediaProbe | null;
+  error: string | null;
+}> {
+  const { run, manifest, workDir, width, height, segments } = params;
+  const outMp4 = path.join(ARTIFACTS_DIR, `${run.id}.mp4`);
+  const assembled = await assembleCinematicEpisode({
+    segments,
+    audioWavPath: undefined,
+    outputMp4Path: outMp4,
+    width,
+    height,
+    fps: run.fps,
+  });
+  if (!assembled.ok) {
+    return {
+      ok: false,
+      outMp4: null,
+      mixedWavPath: null,
+      probe: null,
+      error: assembled.error ?? 'FFmpeg cinematic episode assembly failed.',
+    };
+  }
+
+  const timelineOffsets = computeTimelineOffsets(segments);
+  const assembledDuration = computeExpectedAssembledDuration(segments);
+
+  // Mix Mithi voiceover + mood music bed + dialogue ducking + procedural SFX locked to exact duration.
+  const mixedWavPath = path.join(workDir, `${run.id}_cinematic_mix.wav`);
+  let finalMixedWav: string | null = null;
+  try {
+    const audioMix = await mixCinematicEpisodeAudio({
+      manifest,
+      workDir,
+      outputWavPath: mixedWavPath,
+      targetDurationSeconds: assembledDuration,
+      voiceWavPath: run.assets.mixedVoiceWavPath ?? null,
+      timelineOffsets,
+    });
+    if (audioMix.ok) {
+      const muxed = await muxAudioOntoVideo({
+        inputMp4Path: outMp4,
+        audioWavPath: audioMix.outputWavPath,
+        outputMp4Path: outMp4,
+      });
+      if (muxed.ok) {
+        finalMixedWav = audioMix.outputWavPath;
+        run.assets.mixedCinematicAudioWavPath = audioMix.outputWavPath;
+      } else {
+        run.assets.postProcessWarnings = [
+          ...(run.assets.postProcessWarnings ?? []),
+          `Audio mux skipped safely: ${muxed.error}`,
+        ];
+      }
+    } else if (audioMix.error) {
+      run.assets.postProcessWarnings = [
+        ...(run.assets.postProcessWarnings ?? []),
+        `Audio mixing warning: ${audioMix.error}`,
+      ];
+    }
+  } catch (mixErr) {
+    run.assets.postProcessWarnings = [
+      ...(run.assets.postProcessWarnings ?? []),
+      `Audio mix fallback warning: ${mixErr instanceof Error ? mixErr.message : String(mixErr)}`,
+    ];
+  }
+
+  // Fail-safe final-assembly English/Bangla subtitles synced with exact xfade timeline + logo watermark.
+  try {
+    const mediaSettings = defaultMediaSettingsStore.load();
+    const subLang = resolveSubtitleLanguageForMode('realistic_cinematic', run.ttsLanguage ?? manifest.language ?? 'en-US');
+    const voiceByLine = new Map((run.assets.voiceAssets ?? []).map((v) => [v.lineId, v]));
+    const rawCues: Array<{
+      startSeconds: number;
+      endSeconds: number;
+      text: string;
+      speakerName?: string;
+      timingSource: 'tts_timestamps' | 'audio_wav_duration' | 'estimated_script';
+    }> = [];
+
+    for (let i = 0; i < manifest.shots.length; i += 1) {
+      const shot = manifest.shots[i];
+      const slot = timelineOffsets[i];
+      const startSec = slot?.startSeconds ?? 0;
+      const shotDur = slot?.durationSeconds ?? shot.durationSeconds;
+      const text = shot.dialogueText?.trim();
+      if (text) {
+        const va = voiceByLine.get(`${shot.id}_vo`) ?? voiceByLine.get(shot.id);
+        const actualDur = va && va.durationSeconds > 0.2 ? va.durationSeconds : null;
+        const clampedEnd = Math.min(startSec + shotDur, startSec + Math.max(0.4, actualDur ?? shotDur));
+        rawCues.push({
+          startSeconds: startSec,
+          endSeconds: Math.max(startSec + 0.4, clampedEnd),
+          text,
+          speakerName: shot.speakerId && shot.speakerId !== 'narrator' ? shot.speakerId : undefined,
+          timingSource: actualDur ? 'audio_wav_duration' : 'estimated_script',
+        });
+      }
+    }
+
+    const srtPath = path.join(ARTIFACTS_DIR, `${run.id}.srt`);
+    const assPath = path.join(workDir, `${run.id}.ass`);
+    let hasAss = false;
+    if (rawCues.length > 0) {
+      const bundle = buildSubtitleBundle({
+        rawCues,
+        language: subLang,
+        width,
+        height,
+        settings: mediaSettings.subtitles,
+      });
+      writeSubtitleSidecars({ srtPath, assPath, bundle });
+      run.assets.subtitles = {
+        language: bundle.language,
+        format: 'srt',
+        cueCount: bundle.cueCount,
+        srtContent: bundle.srtContent,
+        timingSource: bundle.timingSource,
+      };
+      run.assets.subtitleSidecarPath = srtPath;
+      hasAss = true;
+    }
+
+    const logoPath = defaultMediaSettingsStore.getLogoFilePath();
+    const pp = await applyFinalSubtitlesAndLogo({
+      inputMp4Path: outMp4,
+      outputMp4Path: outMp4,
+      width,
+      height,
+      assPath: hasAss ? assPath : null,
+      subtitleSettings: mediaSettings.subtitles,
+      logoPath,
+      logoSettings: mediaSettings.logo,
+    });
+    if (pp.warnings.length > 0) {
+      run.assets.postProcessWarnings = [
+        ...(run.assets.postProcessWarnings ?? []),
+        ...pp.warnings,
+      ];
+    }
+  } catch (ppErr) {
+    run.assets.postProcessWarnings = [
+      ...(run.assets.postProcessWarnings ?? []),
+      `Subtitle/logo pass skipped safely: ${ppErr instanceof Error ? ppErr.message : String(ppErr)}`,
+    ];
+  }
+
+  const probe = await params.probeMedia(outMp4);
+  return {
+    ok: probe.valid,
+    outMp4,
+    mixedWavPath: finalMixedWav,
+    probe,
+    error: probe.valid ? null : probe.error ?? 'Final assembled cinematic MP4 failed verification.',
+  };
+}
+
 export class PipelineEngine {
   private readonly deps: PipelineRuntimeDeps;
   private readonly abortFlags = new Set<string>();
@@ -942,7 +1177,13 @@ export class PipelineEngine {
       finalReport: null,
       blockerReason: null,
       errorMessage: null,
-      estimatedCostUsd: 0,
+      estimatedCostUsd:
+        input.mode === 'realistic_cinematic' && input.cinematicEngine !== 'still_image_cinematic'
+          ? null
+          : 0,
+      actualCostUsd: null,
+      costKnown: input.mode !== 'realistic_cinematic' || input.cinematicEngine === 'still_image_cinematic',
+      maxCostPerRunUsd: input.maxCostPerRunUsd ?? null,
       createdAt: now,
       updatedAt: now,
       startedAt: null,
@@ -1580,14 +1821,20 @@ export class PipelineEngine {
 
     switch (stageId) {
       case 'prompt_received': {
-        if (run.mode === 'realistic_cinematic' && run.cinematicProviderId) {
-          const settings = await this.deps.repo.getSettings();
-          const cap = getCinematicProvider(run.cinematicProviderId)?.getCapability(settings);
-          if (cap) {
-            run.estimatedCostUsd =
-              cap.estimatedCostPerSecondUsd !== null
-                ? Number((cap.estimatedCostPerSecondUsd * run.durationSeconds).toFixed(4))
-                : 0;
+        if (run.mode === 'realistic_cinematic') {
+          if (run.cinematicEngine === 'still_image_cinematic') {
+            run.estimatedCostUsd = 0;
+            run.costKnown = true;
+          } else if (run.cinematicProviderId) {
+            const settings = await this.deps.repo.getSettings();
+            const cap = getCinematicProvider(run.cinematicProviderId)?.getCapability(settings);
+            if (cap && cap.estimatedCostPerSecondUsd !== null) {
+              run.estimatedCostUsd = Number((cap.estimatedCostPerSecondUsd * run.durationSeconds).toFixed(4));
+              run.costKnown = true;
+            } else {
+              run.estimatedCostUsd = null;
+              run.costKnown = false;
+            }
           }
         }
         stage.progressPercent = 100;
@@ -1896,6 +2143,25 @@ export class PipelineEngine {
         const downloadRef = this.deps.downloadReferenceImage ?? createDefaultPipelineDeps().downloadReferenceImage!;
 
         const fluxCfg = fluxProvider.getConfiguration();
+        const repoSettings = await this.deps.repo.getSettings();
+        const hasReadyTextToVideoAi =
+          run.cinematicEngine === 'paid_ai_video' &&
+          (['veo-3.1-fast', 'luma-api', 'gemini-omni-1.2-flash'] as CinematicProviderId[]).some(
+            (id) => getCinematicProvider(id)?.getCapability(repoSettings).availability === 'ready_paid_approved',
+          );
+
+        if (!fluxCfg.configured && hasReadyTextToVideoAi) {
+          stage.progressPercent = 100;
+          stage.progressDetail = 'FLUX unconfigured — using AI text-to-video providers directly';
+          stage.activityMessage = `Cloudflare FLUX missing (${fluxCfg.missingEnvVars.join(', ')}); continuing via paid AI text-to-video`;
+          stage.outputPreview = {
+            kind: 'report',
+            summary: stage.activityMessage,
+          };
+          await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+
         const existingByShot = new Map<string, SceneImageAssetSummary>(
           (run.assets.sceneImages ?? []).map((img) => [img.shotId, img]),
         );
@@ -2303,11 +2569,17 @@ export class PipelineEngine {
 
         const hasInjectedSynth =
           Boolean(this.deps.synthesizeTts) && this.deps.synthesizeTts !== synthesizeDialogueLine;
-        // Shared content-addressed cache lets identical line+voice+language+style reuse across runs & episodes.
-        const runCacheDir = path.join(ARTIFACTS_DIR, 'voice_cache', 'shared');
+        const usesCustomVoiceManager =
+          this.deps.voiceManager !== defaultVoiceManager && Boolean(this.deps.voiceManager);
+        // Shared content-addressed cache lets identical line+voice+language+style reuse across real runs & episodes,
+        // while injected unit-test synthesizers isolate per run in tmpdir so test sine-waves never pollute shared cache.
+        const runCacheDir =
+          hasInjectedSynth && !usesCustomVoiceManager
+            ? path.join(os.tmpdir(), 'ff-voice-test-cache', run.id)
+            : path.join(ARTIFACTS_DIR, 'voice_cache', 'shared');
         const voiceMgr =
-          this.deps.voiceManager !== defaultVoiceManager && this.deps.voiceManager
-            ? this.deps.voiceManager
+          usesCustomVoiceManager
+            ? this.deps.voiceManager!
             : hasInjectedSynth
               ? new VoiceAutomationManager({
                   store: new VoiceAutomationStore({
@@ -2557,6 +2829,7 @@ export class PipelineEngine {
           const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
 
           const segments: Array<{
+            shotId: string;
             clipPath: string;
             durationSeconds: number;
             transitionOut: (typeof movementPlan)[number]['transitionOut'];
@@ -2569,6 +2842,28 @@ export class PipelineEngine {
             }
             const shot = manifest.shots[i];
             const plan = movementPlan[i];
+            const clipPath = path.join(workDir, `${shot.id}.mp4`);
+
+            // Reuse existing validated shot clip on resume without re-rendering.
+            if (shot.outputClipPath && fs.existsSync(shot.outputClipPath)) {
+              const existingProbe = await this.deps.probeMedia(shot.outputClipPath);
+              if (existingProbe.valid) {
+                shot.providerUsed = 'still_image_cinematic';
+                shot.generationMode = 'still_image_motion';
+                shot.costUsd = 0;
+                shot.costKnown = true;
+                shot.status = 'generated';
+                segments.push({
+                  shotId: shot.id,
+                  clipPath: shot.outputClipPath,
+                  durationSeconds: plan.durationSeconds,
+                  transitionOut: plan.transitionOut,
+                  transitionDurationSeconds: plan.transitionDurationSeconds,
+                });
+                continue;
+              }
+            }
+
             const imgMeta = shot.generatedImage ?? (run.assets.sceneImages ?? []).find((x) => x.shotId === shot.id);
             const secureUrl = imgMeta && 'secureUrl' in imgMeta ? imgMeta.secureUrl : null;
             const publicId =
@@ -2596,7 +2891,6 @@ export class PipelineEngine {
             const localImg = path.join(workDir, `${shot.id}.${ext}`);
             fs.writeFileSync(localImg, dl.data);
 
-            const clipPath = path.join(workDir, `${shot.id}.mp4`);
             const rendered = await renderCinematicShotClip({
               imagePath: localImg,
               outputMp4Path: clipPath,
@@ -2604,129 +2898,98 @@ export class PipelineEngine {
               height,
               fps: run.fps,
               plan,
+              skipIfValidExisting: true,
             });
             if (!rendered.ok) {
               throw new StageExecutionError(rendered.error ?? `FFmpeg movement render failed for ${shot.id}.`);
             }
+            shot.outputClipPath = rendered.outputMp4Path;
+            shot.providerUsed = 'still_image_cinematic';
+            shot.generationMode = 'still_image_motion';
+            shot.costUsd = 0;
+            shot.costKnown = true;
+            shot.status = 'generated';
+
             segments.push({
-              clipPath,
+              shotId: shot.id,
+              clipPath: rendered.outputMp4Path,
               durationSeconds: plan.durationSeconds,
               transitionOut: plan.transitionOut,
               transitionDurationSeconds: plan.transitionDurationSeconds,
             });
-            stage.progressPercent = Math.round(((i + 1) / manifest.shots.length) * 90);
+            stage.progressPercent = Math.round(((i + 1) / manifest.shots.length) * 85);
             stage.progressDetail = `Animated ${i + 1}/${manifest.shots.length} shot(s) (${plan.parallaxMode === 'layered_parallax' ? 'layered parallax' : 'Ken Burns'})`;
             stage.lastActivityAt = new Date().toISOString();
           }
 
-          const outMp4 = path.join(ARTIFACTS_DIR, `${run.id}.mp4`);
-          const assembled = await assembleCinematicEpisode({
-            segments,
-            audioWavPath: run.assets.mixedVoiceWavPath ?? undefined,
-            outputMp4Path: outMp4,
+          const assembledResult = await finalizeCinematicAssembly({
+            run,
+            manifest,
+            workDir,
             width,
             height,
-            fps: run.fps,
+            segments,
+            probeMedia: this.deps.probeMedia,
           });
-          if (!assembled.ok) {
-            throw new StageExecutionError(assembled.error ?? 'FFmpeg cinematic episode assembly failed.');
+          if (!assembledResult.ok || !assembledResult.outMp4) {
+            throw new StageExecutionError(assembledResult.error ?? 'FFmpeg cinematic episode assembly failed.');
           }
 
-          // Fail-safe final-assembly English subtitles + channel logo watermark (never applied per shot).
-          try {
-            const mediaSettings = defaultMediaSettingsStore.load();
-            const subLang = resolveSubtitleLanguageForMode('realistic_cinematic', run.ttsLanguage ?? manifest.language ?? 'en-US');
-            const voiceByLine = new Map((run.assets.voiceAssets ?? []).map((v) => [v.lineId, v]));
-            const rawCues: Array<{
-              startSeconds: number;
-              endSeconds: number;
-              text: string;
-              speakerName?: string;
-              timingSource: 'tts_timestamps' | 'audio_wav_duration' | 'estimated_script';
-            }> = [];
-            let cursorSec = 0;
-            for (const shot of manifest.shots) {
-              const seg = segments.find((s) => path.basename(s.clipPath).startsWith(shot.id));
-              const shotDur = seg?.durationSeconds ?? shot.durationSeconds;
-              const text = shot.dialogueText?.trim();
-              if (text) {
-                const va = voiceByLine.get(shot.id);
-                const actualDur = va && va.durationSeconds > 0.2 ? va.durationSeconds : null;
-                rawCues.push({
-                  startSeconds: cursorSec,
-                  endSeconds: cursorSec + Math.max(0.4, actualDur ?? shotDur),
-                  text,
-                  speakerName: shot.speakerId && shot.speakerId !== 'narrator' ? shot.speakerId : undefined,
-                  timingSource: actualDur ? 'audio_wav_duration' : 'estimated_script',
-                });
-              }
-              cursorSec += Math.max(0.5, shotDur);
-            }
-
-            const srtPath = path.join(ARTIFACTS_DIR, `${run.id}.srt`);
-            const assPath = path.join(workDir, `${run.id}.ass`);
-            let hasAss = false;
-            if (rawCues.length > 0) {
-              const bundle = buildSubtitleBundle({
-                rawCues,
-                language: subLang,
-                width,
-                height,
-                settings: mediaSettings.subtitles,
-              });
-              writeSubtitleSidecars({ srtPath, assPath, bundle });
-              run.assets.subtitles = {
-                language: bundle.language,
-                format: 'srt',
-                cueCount: bundle.cueCount,
-                srtContent: bundle.srtContent,
-                timingSource: bundle.timingSource,
-              };
-              run.assets.subtitleSidecarPath = srtPath;
-              hasAss = true;
-            }
-
-            const logoPath = defaultMediaSettingsStore.getLogoFilePath();
-            const pp = await applyFinalSubtitlesAndLogo({
-              inputMp4Path: outMp4,
-              outputMp4Path: outMp4,
-              width,
-              height,
-              assPath: hasAss ? assPath : null,
-              subtitleSettings: mediaSettings.subtitles,
-              logoPath,
-              logoSettings: mediaSettings.logo,
-            });
-            if (pp.warnings.length > 0) {
-              run.assets.postProcessWarnings = [
-                ...(run.assets.postProcessWarnings ?? []),
-                ...pp.warnings,
-              ];
-            }
-          } catch (ppErr) {
-            run.assets.postProcessWarnings = [
-              ...(run.assets.postProcessWarnings ?? []),
-              `Subtitle/logo pass skipped safely: ${ppErr instanceof Error ? ppErr.message : String(ppErr)}`,
-            ];
+          run.assets.hybridReport = {
+            generatedAt: new Date().toISOString(),
+            outputGenerationMode: 'photorealistic_still_image_motion',
+            outputGenerationLabel: 'Photorealistic Still-Image Motion',
+            providerPriorityOrder: [],
+            primaryProviderId: run.cinematicProviderId ?? manifest.providerId,
+            totalShots: manifest.shots.length,
+            completedShots: segments.length,
+            reusedShots: 0,
+            aiVideoShots: 0,
+            stillMotionFallbackShots: segments.length,
+            failedShots: 0,
+            providerUsageCounts: { still_image_cinematic: segments.length },
+            fallbackReasons: [],
+            circuitBreakerTripped: {},
+            cost: {
+              estimatedTotalUsd: 0,
+              actualTotalUsd: 0,
+              unknownCostShotCount: 0,
+              costKnown: true,
+              maxCostPerRunUsd: run.maxCostPerRunUsd ?? null,
+              budgetExceeded: false,
+              currency: 'USD',
+            },
+            warnings: [],
+          };
+          run.estimatedCostUsd = 0;
+          run.actualCostUsd = 0;
+          run.costKnown = true;
+          run.assets.localVideoPath = assembledResult.outMp4;
+          run.assets.videoProbe = assembledResult.probe;
+          if (assembledResult.mixedWavPath) {
+            run.assets.mixedCinematicAudioWavPath = assembledResult.mixedWavPath;
           }
-
-          const probe = await this.deps.probeMedia(outMp4);
-          run.assets.localVideoPath = outMp4;
-          run.assets.videoProbe = probe;
           stage.progressPercent = 100;
-          stage.progressDetail = `${segments.length} shot(s) animated via honest Ken Burns still motion`;
-          stage.activityMessage = 'Rendered & assembled cinematic still-motion MP4 (paid AI video disabled)';
+          stage.progressDetail = `${segments.length} shot(s) animated via photorealistic Ken Burns still motion`;
+          stage.activityMessage = 'Rendered & assembled cinematic still-motion MP4 with mixed audio and subtitles';
           await this.deps.store.save(run, 'stage_update');
           return;
         }
 
         stage.progressPercent = null;
-        stage.progressDetail = 'Provider processing — progress unavailable';
-        stage.activityMessage = `Submitting shots to ${run.cinematicProviderId ?? manifest.providerId}`;
+        stage.progressDetail = 'Dispatching hybrid AI video generation pipeline';
+        stage.activityMessage = `Dispatching shots to ${run.cinematicProviderId ?? manifest.providerId} (hybrid fallback enabled)`;
         await this.deps.store.save(run, 'stage_update');
 
         const outcome = await this.deps.generateCinematicVideo(run, manifest);
+        if (outcome.hybridReport) {
+          run.assets.hybridReport = outcome.hybridReport;
+          run.estimatedCostUsd = outcome.hybridReport.cost.estimatedTotalUsd;
+          run.actualCostUsd = outcome.hybridReport.cost.actualTotalUsd;
+          run.costKnown = outcome.hybridReport.cost.costKnown;
+        }
         if (!outcome.ok || !outcome.localVideoPath) {
+          await this.deps.store.save(run, 'stage_update');
           throw new StageExecutionError(outcome.error ?? 'Photorealistic video provider unavailable.', {
             blocked: outcome.blocked,
             transient: !outcome.permanent && !outcome.blocked,
@@ -2734,9 +2997,16 @@ export class PipelineEngine {
         }
         run.assets.localVideoPath = outcome.localVideoPath;
         run.assets.videoProbe = outcome.probe;
+        if (outcome.mixedAudioWavPath) {
+          run.assets.mixedCinematicAudioWavPath = outcome.mixedAudioWavPath;
+        }
         stage.progressPercent = 100;
-        stage.progressDetail = `${manifest.shots.length} shot(s) generated`;
-        stage.activityMessage = 'Photorealistic video footage received from provider';
+        stage.progressDetail = outcome.hybridReport
+          ? `${outcome.hybridReport.outputGenerationLabel} · ${outcome.hybridReport.completedShots}/${outcome.hybridReport.totalShots} shots`
+          : `${manifest.shots.length} shot(s) generated`;
+        stage.activityMessage = outcome.hybridReport
+          ? `${outcome.hybridReport.outputGenerationLabel} ready (${outcome.hybridReport.aiVideoShots} AI video, ${outcome.hybridReport.stillMotionFallbackShots} still-motion fallback)`
+          : 'Photorealistic video footage received from provider';
         await this.deps.store.save(run, 'stage_update');
         return;
       }
@@ -2748,10 +3018,23 @@ export class PipelineEngine {
         }
         const probe = run.assets.videoProbe ?? (await this.deps.probeMedia(videoPath));
         run.assets.videoProbe = probe;
+        const mixedWav = run.assets.mixedCinematicAudioWavPath;
+        const wavMetrics = mixedWav && fs.existsSync(mixedWav) ? inspectWavFile(mixedWav) : null;
+
+        if (run.mode === 'realistic_cinematic' && mixedWav && !probe.audioCodec) {
+          throw new StageExecutionError(
+            'Mixed audio WAV was produced, but final MP4 is missing an AAC audio stream.',
+          );
+        }
+
         stage.progressPercent = 100;
-        stage.progressDetail = probe.audioCodec ? `Audio stream: ${probe.audioCodec}` : 'No audio track';
+        stage.progressDetail = probe.audioCodec
+          ? wavMetrics
+            ? `${probe.audioCodec} · peak ${wavMetrics.peakAmplitude.toFixed(2)} (${wavMetrics.durationSeconds.toFixed(1)}s)`
+            : `Audio stream: ${probe.audioCodec}`
+          : 'No audio track';
         stage.activityMessage = probe.audioCodec
-          ? `Verified mixed audio track (${probe.audioCodec}, dialogue + SFX + music)`
+          ? `Verified mixed audio track (${probe.audioCodec}, voiceover + ducked music bed + SFX)`
           : 'Audio stream check completed (video-only track)';
         await this.deps.store.save(run, 'stage_update');
         return;
@@ -2780,15 +3063,24 @@ export class PipelineEngine {
         if (!videoPath) {
           throw new StageExecutionError('No video artifact available for FFprobe quality verification.');
         }
-        if (run.mode === 'realistic_cinematic' && run.cinematicEngine === 'still_image_cinematic') {
+        if (run.mode === 'realistic_cinematic') {
           const { width, height } = resolveDimensions(run.aspectRatio, run.resolution);
+          const shotsRequiringStillCheck = (run.assets.manifestCinematic?.shots ?? [])
+            .filter((s) => s.generationMode !== 'ai_video')
+            .map((s) => s.id);
+          const expectedDuration = run.assets.movementPlan?.length
+            ? computeExpectedAssembledDuration(run.assets.movementPlan)
+            : run.durationSeconds;
+
           const report = await runCinematicQualityChecks({
             videoPath,
+            mixedAudioWavPath: run.assets.mixedCinematicAudioWavPath ?? run.assets.mixedVoiceWavPath ?? null,
             expectedWidth: width,
             expectedHeight: height,
             expectedFps: run.fps,
-            requireAudio: false,
-            expectedShotIds: run.assets.manifestCinematic?.shots.map((s) => s.id),
+            expectedDurationSeconds: expectedDuration,
+            requireAudio: Boolean(run.assets.mixedCinematicAudioWavPath || run.assets.mixedVoiceWavPath),
+            expectedShotIds: shotsRequiringStillCheck.length > 0 ? shotsRequiringStillCheck : undefined,
             sceneImages: run.assets.sceneImages,
             voiceAssets: run.assets.voiceAssets,
             expectedDialogueCount: run.assets.manifestCinematic?.shots.filter((s) => s.dialogueText?.trim()).length ?? 0,
@@ -2802,7 +3094,7 @@ export class PipelineEngine {
           }
           stage.progressPercent = 100;
           stage.progressDetail = report.summary;
-          stage.activityMessage = 'Passed automated video, black-frame, image coverage, and approval-gate QC';
+          stage.activityMessage = 'Passed automated FFprobe video, audio, black-frame, coverage, and approval-gate QC';
           stage.outputPreview = {
             kind: 'report',
             summary: report.summary,
@@ -2823,6 +3115,9 @@ export class PipelineEngine {
                 title: r.title,
                 scriptText: (r.storyboard?.scriptLines ?? []).map((l) => l.text).join(' '),
               }));
+            const assetLabels = run.assets.hybridReport?.aiVideoShots
+              ? [{ label: run.assets.hybridReport.outputGenerationLabel, source: 'pipeline' as const }]
+              : [{ label: 'Cinematic shot stills', source: 'pipeline' as const }];
             run.assets.policyReport = evaluateMonetizationPolicy({
               runId: run.id,
               title: run.publishConfig.title || run.title,
@@ -2831,7 +3126,7 @@ export class PipelineEngine {
               language: run.ttsLanguage ?? 'en-US',
               scriptText: currentScript || run.prompt,
               previousEpisodes,
-              assets: [{ label: 'Cinematic shot stills', source: 'pipeline' }],
+              assets: assetLabels,
               musicSources: [{ label: 'Ambient mix', source: 'procedural' }],
               consentedRealPeople: mediaSettings.policy.realPeopleConsented,
               madeForKids: mediaSettings.policy.madeForKids,

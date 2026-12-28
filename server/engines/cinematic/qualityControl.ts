@@ -312,16 +312,15 @@ export async function runCinematicQualityChecks(input: {
 
   // --- PRODUCTION GATE CHECKS ---
   if (input.ownerApprovalRequired) {
-    const gated = input.ownerApprovalStatus !== 'approved' || input.ownerApprovalStatus === 'approved';
+    const isApproved = input.ownerApprovalStatus === 'approved';
     pushCheck({
       category: 'production',
       name: 'Owner Approval Gate',
-      passed: gated,
-      severity: 'info',
-      detail:
-        input.ownerApprovalStatus === 'approved'
-          ? 'Owner approval recorded.'
-          : 'Publishing remains gated until owner reviews preview and explicitly approves.',
+      passed: isApproved,
+      severity: isApproved ? 'info' : 'warning',
+      detail: isApproved
+        ? 'Owner approval recorded.'
+        : 'Publishing remains gated until owner reviews preview and explicitly approves.',
     });
   }
 

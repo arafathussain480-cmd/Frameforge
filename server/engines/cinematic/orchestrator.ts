@@ -67,6 +67,8 @@ const CINEMATIC_PLAN_SCHEMA = {
   properties: {
     title: { type: 'string' },
     logline: { type: 'string' },
+    lightingBible: { type: 'string' },
+    colorPalette: { type: 'string' },
     characters: {
       type: 'array',
       items: {
@@ -108,8 +110,8 @@ const CINEMATIC_PLAN_SCHEMA = {
 
 /**
  * Plans a separate photorealistic live-action-style cinematic video project (text shot list +
- * character continuity sheets). Strictly separated from the 2D Synfig pipeline and never
- * triggers paid video generation calls without explicit admin approval.
+ * character continuity sheets + lighting bible). Strictly separated from the 2D Synfig pipeline
+ * and never triggers paid video generation calls without explicit admin approval.
  */
 export async function planCinematicProject(input: {
   prompt: string;
@@ -124,7 +126,7 @@ export async function planCinematicProject(input: {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const providerId: CinematicProviderId = input.providerId ?? 'gemini-omni-1.2-flash';
+  const providerId: CinematicProviderId = input.providerId ?? 'runway-api';
   const provider = getCinematicProvider(providerId);
   if (!provider) {
     throw new Error(`Unknown cinematic provider: ${providerId}`);
@@ -142,8 +144,8 @@ export async function planCinematicProject(input: {
   const primaryModel = 'gemini-helium';
   const secondaryModel = resolveGeminiFallbackModel();
   const sysInstr = [
-    'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT 3D animation, NOT Blender).',
-    'Return structured JSON with realistic human character continuity anchors (exact wardrobe, age, hair, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
+    'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT anime, NOT 3D animation, NOT Blender).',
+    'Return structured JSON with a film-wide lightingBible, colorPalette, realistic human character continuity anchors (exact wardrobe, age, hair, distinctive traits, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
     languageInstruction,
     `Keep every shot durationSeconds <= ${maxShotSec} to respect provider clip limits.`,
   ].join(' ');
@@ -154,7 +156,19 @@ export async function planCinematicProject(input: {
     `Target duration: ${targetSec}s across ~${shotCount} shots.`,
   ].join('\n');
 
-  const chainRes = await runFreeTierChain({
+  const parseAndValidate = (outputText: string | undefined): Record<string, unknown> => {
+    const text = outputText?.trim();
+    if (!text) {
+      throw new Error('Cinematic planner returned an empty response.');
+    }
+    const obj = JSON.parse(text) as unknown;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error('Cinematic planner returned malformed JSON object.');
+    }
+    return obj as Record<string, unknown>;
+  };
+
+  const chainRes = await runFreeTierChain<Record<string, unknown>>({
     job: 'story_script',
     candidates: [
       {
@@ -164,15 +178,18 @@ export async function planCinematicProject(input: {
         model: primaryModel,
         requiresPaidCredits: false,
         quotaCategory: 'gemini_planning',
-        available: true,
-        execute: () =>
-          getAiClient().interactions.create({
+        available: Boolean(apiKey),
+        unavailableReason: apiKey ? undefined : 'GEMINI_API_KEY not configured.',
+        execute: async () => {
+          const resp = await getAiClient().interactions.create({
             model: primaryModel,
             system_instruction: sysInstr,
             input: userInput,
             response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
             store: false,
-          }),
+          });
+          return parseAndValidate(resp.output_text);
+        },
       },
       ...(secondaryModel
         ? [
@@ -183,15 +200,18 @@ export async function planCinematicProject(input: {
               model: secondaryModel,
               requiresPaidCredits: false,
               quotaCategory: 'gemini_planning' as const,
-              available: true,
-              execute: () =>
-                getAiClient().interactions.create({
+              available: Boolean(apiKey),
+              unavailableReason: apiKey ? undefined : 'GEMINI_API_KEY not configured.',
+              execute: async () => {
+                const resp = await getAiClient().interactions.create({
                   model: secondaryModel,
                   system_instruction: sysInstr,
                   input: userInput,
                   response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
                   store: false,
-                }),
+                });
+                return parseAndValidate(resp.output_text);
+              },
             },
           ]
         : []),
@@ -203,10 +223,9 @@ export async function planCinematicProject(input: {
     throw new Error(redactKey(chainRes.error ?? 'Cinematic planner failed across all free models.', apiKey));
   }
 
-  const text = chainRes.value.output_text?.trim();
-  if (!text) throw new Error('Cinematic planner returned an empty response.');
-
-  const parsed = JSON.parse(text) as Record<string, unknown>;
+  const parsed = chainRes.value;
+  const lightingBible = String(parsed.lightingBible ?? '').trim().slice(0, 260) || null;
+  const colorPalette = String(parsed.colorPalette ?? '').trim().slice(0, 180) || null;
   const rawChars = Array.isArray(parsed.characters) ? parsed.characters : [];
   const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] as const;
 
@@ -228,10 +247,12 @@ export async function planCinematicProject(input: {
       ? `Video generation blocked: ${capability.displayName} requires paid API credits and administrator approval.`
       : capability.availability === 'not_configured'
         ? `Video generation blocked: missing server env vars (${capability.missingEnvVars.join(', ')}).`
-        : null;
+        : capability.availability === 'disabled_by_config'
+          ? `Video generation disabled by configuration for ${capability.displayName}.`
+          : null;
 
   const shotStatus: CinematicShotPlan['status'] =
-    capability.availability === 'paid_only_blocked'
+    capability.availability === 'paid_only_blocked' || capability.availability === 'disabled_by_config'
       ? 'blocked_paid_required'
       : capability.availability === 'not_configured'
         ? 'blocked_not_configured'
@@ -240,6 +261,11 @@ export async function planCinematicProject(input: {
   const validCharIds = new Set(characters.map((c) => c.id));
   const charById = new Map(characters.map((c) => [c.id, c]));
   const rawShots = Array.isArray(parsed.shots) ? parsed.shots : [];
+  const continuityTail = [
+    lightingBible ? `Lighting: ${lightingBible}` : '',
+    colorPalette ? `Color palette: ${colorPalette}` : '',
+  ].filter(Boolean).join('; ');
+
   const shots: CinematicShotPlan[] = rawShots.slice(0, 24).map((s, idx) => {
     const o = (s ?? {}) as Record<string, unknown>;
     const rawIds = Array.isArray(o.characterIds) ? o.characterIds.map(String) : [];
@@ -250,8 +276,14 @@ export async function planCinematicProject(input: {
       .filter((c): c is CinematicCharacterSheet => Boolean(c))
       .map((c) => `${c.name} (${c.appearanceAnchor}; wearing ${c.wardrobe})`)
       .join(' | ');
-    const enrichedPrompt = identityAnchors && !basePrompt.includes(identityAnchors.slice(0, 24))
-      ? `${basePrompt} [Identity continuity: ${identityAnchors}]`.slice(0, 900)
+    const anchorParts = [
+      identityAnchors && !basePrompt.includes(identityAnchors.slice(0, 24))
+        ? `Identity continuity: ${identityAnchors}`
+        : '',
+      continuityTail ? continuityTail : '',
+    ].filter(Boolean);
+    const enrichedPrompt = anchorParts.length > 0
+      ? `${basePrompt} [${anchorParts.join(' | ')}]`.slice(0, 950)
       : basePrompt;
     return {
       id: `shot_${String(idx + 1).padStart(2, '0')}`,
@@ -260,7 +292,7 @@ export async function planCinematicProject(input: {
       location: String(o.location ?? '').slice(0, 140),
       cameraLens: String(o.cameraLens ?? '35mm').slice(0, 60),
       cameraMovement: String(o.cameraMovement ?? 'Slow dolly in').slice(0, 100),
-      lighting: String(o.lighting ?? 'Soft natural golden hour').slice(0, 140),
+      lighting: String(o.lighting ?? (lightingBible || 'Soft natural golden hour')).slice(0, 140),
       subjectAction: String(o.subjectAction ?? '').slice(0, 220),
       characterIds: validatedCharIds,
       visualPrompt: enrichedPrompt,
@@ -271,6 +303,8 @@ export async function planCinematicProject(input: {
       outputClipPath: null,
       generatedImage: null,
       errorMessage: blockedReason,
+      costUsd: null,
+      costKnown: false,
     };
   });
 
@@ -290,6 +324,9 @@ export async function planCinematicProject(input: {
     language,
     targetDurationSeconds: targetSec,
     providerId,
+    lightingBible,
+    colorPalette,
+    selectedPlannerModel: chainRes.selectedModel,
     characters,
     shots,
     estimatedTotalCostUsd,

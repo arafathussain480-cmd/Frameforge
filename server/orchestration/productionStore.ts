@@ -140,7 +140,13 @@ function mapPgRow(row: PgProductionRow): ProductionRun {
     finalReport: row.final_report_json ?? null,
     blockerReason: row.blocker_reason,
     errorMessage: row.error_message,
-    estimatedCostUsd: Number(row.estimated_cost_usd ?? 0),
+    estimatedCostUsd:
+      row.assets_json?.hybridReport?.cost?.costKnown === false
+        ? null
+        : Number(row.estimated_cost_usd ?? 0),
+    actualCostUsd: row.assets_json?.hybridReport?.cost?.actualTotalUsd ?? null,
+    costKnown: row.assets_json?.hybridReport?.cost?.costKnown ?? undefined,
+    maxCostPerRunUsd: row.assets_json?.hybridReport?.cost?.maxCostPerRunUsd ?? null,
     createdAt: new Date(row.created_at).toISOString(),
     updatedAt: new Date(row.updated_at).toISOString(),
     startedAt: row.started_at ? new Date(row.started_at).toISOString() : null,
@@ -249,7 +255,7 @@ export class ProductionRunStore {
             clone.finalReport ? JSON.stringify(clone.finalReport) : null,
             clone.blockerReason,
             clone.errorMessage,
-            clone.estimatedCostUsd,
+            clone.estimatedCostUsd ?? 0,
             clone.createdAt,
             clone.updatedAt,
             clone.startedAt,

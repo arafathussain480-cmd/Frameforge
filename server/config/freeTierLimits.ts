@@ -142,3 +142,45 @@ export function getNextDailyResetUtcIso(now = new Date()): string {
 export function getNextMonthlyResetUtcIso(now = new Date()): string {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1, 0, 0, 0)).toISOString();
 }
+
+/**
+ * Google AI Studio free-tier RPD counters reset at midnight America/Los_Angeles (PT),
+ * which shifts between UTC-8 (PST) and UTC-7 (PDT).
+ */
+export function getNextDailyResetPacificIso(now = new Date()): string {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour12: false,
+  });
+  const parts = Object.fromEntries(formatter.formatToParts(now).map((p) => [p.type, p.value]));
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  const day = Number(parts.day);
+
+  // Build next calendar day in Pacific Time, then solve exact UTC instant using timezone offset.
+  const nextPtDateUtcGuess = new Date(Date.UTC(year, month - 1, day + 1, 8, 0, 0));
+  const check = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(nextPtDateUtcGuess);
+  const cp = Object.fromEntries(check.map((p) => [p.type, p.value]));
+  const hourAtGuess = Number(cp.hour) % 24;
+  // Adjust back to exact 00:00:00 PT (handles both PST UTC-8 and PDT UTC-7).
+  return new Date(nextPtDateUtcGuess.getTime() - hourAtGuess * 3_600_000).toISOString();
+}
+
+export function getNextDailyResetIsoForCategory(category: keyof typeof FREE_TIER_LIMITS, now = new Date()): string {
+  if (category === 'gemini_planning' || category === 'gemini_tts') {
+    return getNextDailyResetPacificIso(now);
+  }
+  return getNextDailyResetUtcIso(now);
+}

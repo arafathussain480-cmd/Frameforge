@@ -15,6 +15,7 @@ import {
   FREE_TIER_CRITICAL_PERCENT,
   FREE_TIER_LIMITS,
   FREE_TIER_WARN_PERCENT,
+  getNextDailyResetIsoForCategory,
   getNextDailyResetUtcIso,
   getNextMonthlyResetUtcIso,
 } from '../../config/freeTierLimits.ts';
@@ -704,7 +705,7 @@ export interface GovernanceUsageRecord {
   tokens?: number;
   unit: QuotaCategoryConfig['unit'];
   usageSource: 'provider_reported' | 'estimated_unreported';
-  status: 'reserved' | 'succeeded' | 'failed' | 'quota_blocked' | 'deduplicated';
+  status: 'reserved' | 'succeeded' | 'failed' | 'failed_refunded' | 'quota_blocked' | 'deduplicated';
   errorMessage: string | null;
   createdAt: string;
 }
@@ -949,6 +950,25 @@ export class UnifiedQuotaGovernance {
     });
   }
 
+  public async finalizeUsageEvent(
+    eventId: string,
+    status: 'succeeded' | 'failed' | 'failed_refunded',
+    errorMessage?: string | null,
+  ): Promise<boolean> {
+    return this.withMutex(async () => {
+      const state = this.loadState();
+      const idx = state.events.findIndex((e) => e.id === eventId);
+      if (idx < 0) return false;
+      state.events[idx] = {
+        ...state.events[idx],
+        status,
+        errorMessage: errorMessage !== undefined ? errorMessage : state.events[idx].errorMessage,
+      };
+      this.saveState(state);
+      return true;
+    });
+  }
+
   public async checkAndRecordUsage(input: {
     category: QuotaCategory;
     provider: string;
@@ -959,6 +979,7 @@ export class UnifiedQuotaGovernance {
     productionRunId?: string | null;
     actorUserId?: string | null;
     enforceLimit?: boolean;
+    reserveOnly?: boolean;
   }): Promise<{
     allowed: boolean;
     reason: 'ok' | 'global_paused' | 'category_paused' | 'unverified_limit' | 'daily_limit_reached' | 'monthly_limit_reached' | 'duplicate';
@@ -975,7 +996,7 @@ export class UnifiedQuotaGovernance {
       const tokens = Math.max(0, Math.round(Number(input.tokens) || 0));
       const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), month);
       const cfg = state.categories[input.category];
-      const resetsAtDaily = getNextDailyResetUtcIso(nowDate);
+      const resetsAtDaily = getNextDailyResetIsoForCategory(input.category, nowDate);
       const resetsAtMonthly = getNextMonthlyResetUtcIso(nowDate);
 
       const makeEvent = (status: GovernanceUsageRecord['status'], errorMessage: string | null): GovernanceUsageRecord => ({
@@ -996,7 +1017,10 @@ export class UnifiedQuotaGovernance {
 
       if (input.idempotencyKey) {
         const dup = state.events.find(
-          (e) => e.category === input.category && e.idempotencyKey === input.idempotencyKey && e.status === 'succeeded',
+          (e) =>
+            e.category === input.category &&
+            e.idempotencyKey === input.idempotencyKey &&
+            (e.status === 'succeeded' || e.status === 'reserved'),
         );
         if (dup) {
           return {
@@ -1072,11 +1096,11 @@ export class UnifiedQuotaGovernance {
         }
       }
 
-      const ev = makeEvent('succeeded', null);
+      const ev = makeEvent(input.reserveOnly ? 'reserved' : 'succeeded', null);
       state.events.push(ev);
       this.saveState(state);
 
-      if (this.isPg()) {
+      if (this.isPg() && !input.reserveOnly) {
         try {
           const pool = getPool();
           await pool.query(
@@ -1100,7 +1124,14 @@ export class UnifiedQuotaGovernance {
         }
       }
 
-      return { allowed: true, reason: 'ok', message: 'Usage recorded within free-tier cap.', event: ev };
+      return {
+        allowed: true,
+        reason: 'ok',
+        message: input.reserveOnly
+          ? 'Usage slot reserved pending upstream response.'
+          : 'Usage recorded within free-tier cap.',
+        event: ev,
+      };
     });
   }
 
@@ -1204,7 +1235,8 @@ export class UnifiedQuotaGovernance {
 
       if (status === 'warning' || status === 'critical' || status === 'blocked') {
         const hitDaily = percentOfDaily !== null && percentOfDaily >= peakPct;
-        const resetHint = hitDaily ? `resets ${resetsAtDaily}` : `resets ${resetsAtMonthly}`;
+        const catDailyReset = getNextDailyResetIsoForCategory(category, nowDate);
+        const resetHint = hitDaily ? `resets ${catDailyReset}` : `resets ${resetsAtMonthly}`;
         warnings.push(
           `${config.label}: ${status === 'critical' ? '90%+ CRITICAL' : status === 'warning' ? '70%+ WARNING' : 'BLOCKED'} (${monthlyUsed}/${config.monthlyLimit} ${config.unit} monthly, ${dailyUsed}/${config.dailyLimit} daily — ${resetHint}).`,
         );
@@ -1224,7 +1256,7 @@ export class UnifiedQuotaGovernance {
         failedCountMonthly,
         percentOfDaily,
         percentOfMonthly,
-        resetsAtDaily,
+        resetsAtDaily: getNextDailyResetIsoForCategory(category, nowDate),
         resetsAtMonthly,
         hasFreeTier: FREE_TIER_LIMITS[category].hasFreeTier,
         status,

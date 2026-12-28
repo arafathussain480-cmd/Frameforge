@@ -329,8 +329,28 @@ export function ProductionDetailsView({
             <span className="text-[#94A3B8]">
               {run.mode === '2d_cartoon'
                 ? '2D Cartoon (Synfig)'
-                : `Cinematic (${run.cinematicProviderId ?? 'Hosted API'})`}
+                : run.assets.hybridReport
+                  ? `Cinematic · ${run.assets.hybridReport.outputGenerationLabel}`
+                  : `Cinematic (${run.cinematicProviderId ?? 'Hosted API'})`}
             </span>
+            {run.mode === 'realistic_cinematic' && (
+              <>
+                <span>·</span>
+                <span className="text-[#CBD5E1]">
+                  {run.costKnown === false || run.estimatedCostUsd === null
+                    ? 'Cost: Unknown cost'
+                    : `Cost: $${(run.actualCostUsd ?? run.estimatedCostUsd).toFixed(2)}`}
+                </span>
+              </>
+            )}
+            {run.assets.hybridReport && run.assets.hybridReport.fallbackReasons.length > 0 && (
+              <>
+                <span>·</span>
+                <span className="text-[#FCD34D]" title={run.assets.hybridReport.fallbackReasons.join(' | ')}>
+                  Fallback ({run.assets.hybridReport.aiVideoShots} AI / {run.assets.hybridReport.stillMotionFallbackShots} Still)
+                </span>
+              </>
+            )}
             {run.ttsLanguage && (
               <>
                 <span>·</span>

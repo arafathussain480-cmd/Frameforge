@@ -463,11 +463,19 @@ export interface PublishJobRecord {
 }
 
 export type CinematicProviderId =
-  | 'gemini-omni-1.2-flash'
   | 'runway-api'
-  | 'kling-api'
+  | 'veo-3.1-fast'
   | 'luma-api'
+  | 'gemini-omni-1.2-flash'
+  | 'kling-api'
   | 'pika-api';
+
+export type CinematicImplementationStatus =
+  | 'implemented_and_live_tested'
+  | 'implemented_not_live_tested'
+  | 'credentials_missing'
+  | 'unavailable_or_unsupported'
+  | 'disabled_by_config';
 
 export interface CinematicCapabilityReport {
   providerId: CinematicProviderId;
@@ -480,10 +488,23 @@ export interface CinematicCapabilityReport {
   maxClipDurationSeconds: number;
   supportedResolutions: string[];
   supportsCharacterReference: boolean;
+  supportsImageToVideo?: boolean;
+  supportsEndKeyframe?: boolean;
   supportsAudio: boolean;
-  availability: 'not_configured' | 'paid_only_blocked' | 'ready_paid_approved';
+  availability:
+    | 'not_configured'
+    | 'paid_only_blocked'
+    | 'ready_paid_approved'
+    | 'quota_exhausted'
+    | 'auth_failed'
+    | 'unavailable'
+    | 'unsupported'
+    | 'disabled_by_config';
+  implementationStatus?: CinematicImplementationStatus;
+  priorityRank?: number | null;
   missingEnvVars: string[];
   estimatedCostPerSecondUsd: number | null;
+  costBasisNote?: string;
 }
 
 export type PipelineStageStatus =
@@ -848,6 +869,34 @@ export interface PipelineAssetsState {
     parallaxHonestyNote: string;
     sourceCameraHint: string;
   }>;
+  hybridReport?: {
+    generatedAt: string;
+    outputGenerationMode: 'ai_video' | 'hybrid_ai_and_still_motion' | 'photorealistic_still_image_motion';
+    outputGenerationLabel:
+      | 'AI Generated Video'
+      | 'Hybrid (AI Video + Photorealistic Still-Image Motion)'
+      | 'Photorealistic Still-Image Motion';
+    providerPriorityOrder: CinematicProviderId[];
+    primaryProviderId: CinematicProviderId;
+    totalShots: number;
+    completedShots: number;
+    reusedShots: number;
+    aiVideoShots: number;
+    stillMotionFallbackShots: number;
+    failedShots: number;
+    providerUsageCounts: Record<string, number>;
+    fallbackReasons: string[];
+    cost: {
+      estimatedTotalUsd: number | null;
+      actualTotalUsd: number | null;
+      unknownCostShotCount: number;
+      costKnown: boolean;
+      maxCostPerRunUsd: number | null;
+      budgetExceeded: boolean;
+      currency: 'USD';
+    };
+    warnings: string[];
+  } | null;
   qualityReport?: {
     passed: boolean;
     checkedAt: string;
@@ -970,7 +1019,10 @@ export interface ProductionRun {
   finalReport: FinalCompletionReport | null;
   blockerReason: string | null;
   errorMessage: string | null;
-  estimatedCostUsd: number;
+  estimatedCostUsd: number | null;
+  actualCostUsd?: number | null;
+  costKnown?: boolean;
+  maxCostPerRunUsd?: number | null;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;

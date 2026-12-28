@@ -626,14 +626,35 @@ export async function renderCinematicShotClip(input: {
   plan: ShotMovementPlan;
   threads?: number;
   crf?: number;
+  /** Skip re-rendering if outputMp4Path already exists and looks valid. */
+  skipIfValidExisting?: boolean;
 }): Promise<{
   ok: boolean;
   outputMp4Path: string;
   mode: ParallaxMode;
   honestyNote: string;
   sizeBytes: number;
+  reused?: boolean;
   error: string | null;
 }> {
+  if (input.skipIfValidExisting && fs.existsSync(input.outputMp4Path)) {
+    const existingSize = fs.statSync(input.outputMp4Path).size;
+    if (existingSize >= 2048) {
+      const hasLayersExisting = countValidLayerFiles(input.layers) >= 2;
+      return {
+        ok: true,
+        outputMp4Path: input.outputMp4Path,
+        mode: hasLayersExisting ? 'layered_parallax' : 'ken_burns_flat',
+        honestyNote: hasLayersExisting
+          ? 'Reused validated layered parallax clip.'
+          : FLAT_IMAGE_HONESTY_NOTE,
+        sizeBytes: existingSize,
+        reused: true,
+        error: null,
+      };
+    }
+  }
+
   const resolvedImage = path.resolve(input.imagePath);
   if (!fs.existsSync(resolvedImage)) {
     return {
@@ -765,12 +786,59 @@ export function computeExpectedAssembledDuration(
 ): number {
   let total = 0;
   for (let i = 0; i < segments.length; i += 1) {
-    total += Math.max(0.5, segments[i].durationSeconds);
-    if (i < segments.length - 1 && segments[i].transitionOut !== 'cut' && segments[i].transitionDurationSeconds > 0) {
-      total -= Math.min(segments[i].transitionDurationSeconds, segments[i].durationSeconds * 0.35);
+    const segDur = Math.max(0.5, segments[i].durationSeconds);
+    total += segDur;
+    if (i < segments.length - 1 && segments[i].transitionOut !== 'cut' && segments[i].transitionDurationSeconds >= 0.15) {
+      const nextDur = Math.max(0.5, segments[i + 1].durationSeconds);
+      total -= Math.max(0.15, Math.min(segments[i].transitionDurationSeconds, segDur * 0.35, nextDur * 0.35));
     }
   }
   return Number(Math.max(0.5, total).toFixed(3));
+}
+
+export interface SegmentTimelineOffset {
+  index: number;
+  startSeconds: number;
+  endSeconds: number;
+  durationSeconds: number;
+  overlapAfterSeconds: number;
+}
+
+/**
+ * Computes exact per-shot timeline start/end offsets matching assembleCinematicEpisode()
+ * xfade overlap math so subtitles remain locked to the final assembled MP4 timeline.
+ */
+export function computeTimelineOffsets(
+  segments: Array<{ durationSeconds: number; transitionOut: CinematicTransitionType; transitionDurationSeconds: number }>,
+): SegmentTimelineOffset[] {
+  const offsets: SegmentTimelineOffset[] = [];
+  const usesAnyXfade = segments
+    .slice(0, -1)
+    .some((s) => s.transitionOut !== 'cut' && s.transitionDurationSeconds >= 0.15);
+
+  let cursor = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const dur = Math.max(0.5, segments[i].durationSeconds);
+    let overlapAfter = 0;
+    if (usesAnyXfade && i < segments.length - 1) {
+      const nextDur = Math.max(0.5, segments[i + 1].durationSeconds);
+      overlapAfter =
+        segments[i].transitionOut === 'cut'
+          ? 0.05
+          : Math.max(0.15, Math.min(segments[i].transitionDurationSeconds, dur * 0.35, nextDur * 0.35));
+    }
+    const startSeconds = Number(cursor.toFixed(3));
+    const endSeconds = Number((cursor + dur).toFixed(3));
+    offsets.push({
+      index: i,
+      startSeconds,
+      endSeconds,
+      durationSeconds: dur,
+      overlapAfterSeconds: Number(overlapAfter.toFixed(3)),
+    });
+    cursor = Math.max(0, cursor + dur - overlapAfter);
+  }
+  return offsets;
 }
 
 /**

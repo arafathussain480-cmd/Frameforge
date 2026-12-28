@@ -52,8 +52,9 @@ export function ProductionStudioPage({
   // Composer form state
   const [mode, setMode] = useState<ProductionMode>('2d_cartoon');
   const [cinematicProviderId, setCinematicProviderId] =
-    useState<CinematicProviderId>('gemini-omni-1.2-flash');
+    useState<CinematicProviderId>('runway-api');
   const [cinematicEngine, setCinematicEngine] = useState<'still_image_cinematic' | 'paid_ai_video'>('still_image_cinematic');
+  const [maxCostPerRunUsd, setMaxCostPerRunUsd] = useState<string>('');
   const [movementIntensity, setMovementIntensity] = useState<'subtle' | 'balanced' | 'dynamic'>('balanced');
   const [cartoonLanguage, setCartoonLanguage] = useState<'bn-BD' | 'en-US'>('bn-BD');
   const [cinematicLanguage, setCinematicLanguage] = useState<'en-US' | 'bn-BD'>('en-US');
@@ -229,6 +230,10 @@ export function ProductionStudioPage({
         mode,
         cinematicProviderId: mode === 'realistic_cinematic' ? cinematicProviderId : null,
         cinematicEngine: mode === 'realistic_cinematic' ? cinematicEngine : undefined,
+        maxCostPerRunUsd:
+          mode === 'realistic_cinematic' && cinematicEngine === 'paid_ai_video' && maxCostPerRunUsd.trim() !== ''
+            ? Number(maxCostPerRunUsd)
+            : undefined,
         movementIntensity: mode === 'realistic_cinematic' ? movementIntensity : undefined,
         ttsLanguage: mode === '2d_cartoon' ? cartoonLanguage : cinematicLanguage,
         voiceProvider,
@@ -509,7 +514,7 @@ export function ProductionStudioPage({
                   className="w-full min-h-[40px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
                 >
                   <option value="still_image_cinematic">Motion Style — Free (FLUX Keyframes + Zoom/Pan, Not Real Video)</option>
-                  <option value="paid_ai_video">Paid AI Video Provider (Blocked)</option>
+                  <option value="paid_ai_video">Hybrid Paid AI Video (Runway → Veo → Luma + FLUX Fallback)</option>
                 </select>
               </div>
               <div className="space-y-1">
@@ -568,7 +573,7 @@ export function ProductionStudioPage({
                     htmlFor="cinematic-provider"
                     className="text-xs font-semibold uppercase tracking-wider text-[#C4B5FD]"
                   >
-                    Photorealistic Video Provider
+                    Primary Photorealistic Video Provider
                   </label>
                   <button
                     type="button"
@@ -578,30 +583,48 @@ export function ProductionStudioPage({
                     Review cost approval in Settings
                   </button>
                 </div>
-                <select
-                  id="cinematic-provider"
-                  value={cinematicProviderId}
-                  onChange={(e) => setCinematicProviderId(e.target.value as CinematicProviderId)}
-                  className="w-full min-h-[44px] px-3 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
-                >
-                  {(capabilities?.cinematicProviders ?? []).map((p) => (
-                    <option key={p.providerId} value={p.providerId}>
-                      {p.displayName} ({p.modelName}) —{' '}
-                      {p.availability === 'ready_paid_approved'
-                        ? 'Ready'
-                        : p.availability === 'paid_only_blocked'
-                          ? 'Paid Approval Required'
-                          : `Missing: ${p.missingEnvVars.join(', ') || 'Credentials'}`}
-                    </option>
-                  ))}
-                </select>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <select
+                    id="cinematic-provider"
+                    value={cinematicProviderId}
+                    onChange={(e) => setCinematicProviderId(e.target.value as CinematicProviderId)}
+                    className="sm:col-span-2 w-full min-h-[44px] px-3 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+                  >
+                    {(capabilities?.cinematicProviders ?? []).map((p) => (
+                      <option key={p.providerId} value={p.providerId}>
+                        {p.priorityRank ? `#${p.priorityRank} ` : ''}{p.displayName} ({p.modelName}) —{' '}
+                        {p.availability === 'ready_paid_approved'
+                          ? 'Implemented (Not Live-Tested)'
+                          : p.availability === 'paid_only_blocked'
+                            ? 'Paid Approval Required'
+                            : p.availability === 'disabled_by_config'
+                              ? 'Disabled by Configuration'
+                              : p.availability === 'unsupported'
+                                ? 'Unavailable / Enterprise Only'
+                                : `Missing: ${p.missingEnvVars.join(', ') || 'Credentials'}`}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.25"
+                    value={maxCostPerRunUsd}
+                    onChange={(e) => setMaxCostPerRunUsd(e.target.value)}
+                    placeholder="Max cap $ USD (optional)"
+                    aria-label="Maximum USD budget cap per run"
+                    className="w-full min-h-[44px] px-3 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
+                  />
+                </div>
                 {selectedCinematicCapability && selectedCinematicCapability.availability !== 'ready_paid_approved' && (
                   <div className="flex items-start gap-2 text-xs text-[#FCD34D]">
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                     <span>
                       {selectedCinematicCapability.availability === 'not_configured'
-                        ? `${selectedCinematicCapability.displayName} is missing server credentials (${selectedCinematicCapability.missingEnvVars.join(', ')}). Runs started now will run Story, Script & Storyboard planning and then block cleanly at Video Generation without fabricating footage.`
-                        : `${selectedCinematicCapability.displayName} requires explicit admin paid-credit approval in Settings before video generation executes.`}
+                        ? `${selectedCinematicCapability.displayName} is missing server credentials (${selectedCinematicCapability.missingEnvVars.join(', ')}). Hybrid dispatch will fall back to configured providers or photorealistic FLUX still-image motion.`
+                        : selectedCinematicCapability.availability === 'disabled_by_config' || selectedCinematicCapability.availability === 'unsupported'
+                          ? `${selectedCinematicCapability.displayName} is ${selectedCinematicCapability.availability === 'disabled_by_config' ? 'disabled by configuration' : 'unavailable in self-serve mode'}. Hybrid dispatch will use remaining providers or FLUX still-image motion.`
+                          : `${selectedCinematicCapability.displayName} requires explicit admin paid-credit approval in Settings before live AI video API calls execute (emergency FLUX still-image motion remains $0).`}
                     </span>
                   </div>
                 )}

@@ -53,6 +53,7 @@ export interface PipelineCapabilities {
   facebook: FacebookConnectionStatus;
   youtube?: YouTubeConnectionStatus;
   cinematicProviders: CinematicCapabilityReport[];
+  cinematicPriorityOrder?: CinematicProviderId[];
   fluxImage?: {
     config: FluxProviderConfigStatus;
     quota: ImageUsageSummary;
@@ -67,6 +68,7 @@ export interface StartProductionRunPayload {
   mode: ProductionMode;
   cinematicProviderId?: CinematicProviderId | null;
   cinematicEngine?: 'still_image_cinematic' | 'paid_ai_video';
+  maxCostPerRunUsd?: number | null;
   movementIntensity?: 'subtle' | 'balanced' | 'dynamic';
   ttsLanguage?: string;
   voiceProvider?: string;
