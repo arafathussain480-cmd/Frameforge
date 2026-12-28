@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Pool } from 'pg';
 import { getPool } from '../../db/client.ts';
 import {
   FLUX_MODEL_ID,
@@ -690,6 +691,8 @@ export interface QuotaCategoryConfig {
   warningThresholdPercent: number;
   paused: boolean;
   verified: boolean;
+  verifiedAt?: string | null;
+  verifiedBy?: string | null;
   note: string;
   updatedAt: string;
   updatedBy: string | null;
@@ -727,6 +730,7 @@ export interface QuotaCategorySummary {
   percentOfMonthly: number | null;
   resetsAtDaily: string;
   resetsAtMonthly: string;
+  resetTimezone: 'America/Los_Angeles' | 'UTC';
   hasFreeTier: boolean;
   status: 'ok' | 'warning' | 'critical' | 'blocked' | 'unverified' | 'paused';
 }
@@ -761,6 +765,8 @@ export function getDefaultGovernanceConfigs(): Record<QuotaCategory, QuotaCatego
       warningThresholdPercent: FREE_TIER_WARN_PERCENT,
       paused: false,
       verified: false,
+      verifiedAt: null,
+      verifiedBy: null,
       note: def.sourceNote,
       updatedAt: now,
       updatedBy: null,
@@ -797,13 +803,20 @@ export class UnifiedQuotaGovernance {
   private readonly imageLedger: ImageQuotaLedger;
   private readonly filePath: string;
   private readonly usePostgresOverride?: boolean;
+  private readonly poolOverride?: Pool;
   private mutexChain: Promise<unknown> = Promise.resolve();
   private pgHydratedMonth: string | null = null;
+  private pgConfigsHydrated = false;
 
-  constructor(options: { imageLedger?: ImageQuotaLedger; filePath?: string; usePostgres?: boolean } = {}) {
+  constructor(options: { imageLedger?: ImageQuotaLedger; filePath?: string; usePostgres?: boolean; poolOverride?: Pool } = {}) {
     this.imageLedger = options.imageLedger ?? defaultImageQuotaLedger;
     this.filePath = options.filePath ?? getGovernanceFilePath();
     this.usePostgresOverride = options.usePostgres;
+    this.poolOverride = options.poolOverride;
+  }
+
+  private getActivePool(): Pool {
+    return this.poolOverride ?? getPool();
   }
 
   private withMutex<T>(fn: () => Promise<T>): Promise<T> {
@@ -816,29 +829,106 @@ export class UnifiedQuotaGovernance {
     return this.usePostgresOverride ?? isPostgresEnabled();
   }
 
-  private async hydrateFromPostgresIfNeeded(state: GovernanceState, monthUtc: string): Promise<GovernanceState> {
-    if (!this.isPg() || this.pgHydratedMonth === monthUtc) return state;
+  private async persistConfigToPostgres(
+    operationKey: string,
+    payload: Record<string, unknown>,
+    actorUserId: string | null,
+    createdAt: string,
+  ): Promise<void> {
+    if (!this.isPg()) return;
     try {
-      const pool = getPool();
-      const monthStart = `${monthUtc}-01T00:00:00.000Z`;
-      const res = await pool.query<{ metadata_json: unknown }>(
-        `SELECT metadata_json FROM usage_ledger
-         WHERE operation LIKE 'governance:%' AND created_at >= $1::timestamptz
-         ORDER BY created_at ASC LIMIT 5000`,
-        [monthStart],
+      const pool = this.getActivePool();
+      await pool.query(
+        `INSERT INTO usage_ledger (
+           actor_user_id, pipeline_mode, provider, operation, units, unit_type,
+           estimated_cost_usd, is_free_tier, metadata_json, created_at
+         ) VALUES ($1, $2, $3, $4, 0, 'requests', 0, true, $5::jsonb, $6)`,
+        [
+          actorUserId,
+          'storage',
+          'governance',
+          `governance_config:${operationKey}`,
+          JSON.stringify(payload),
+          createdAt,
+        ],
       );
-      const seen = new Set(state.events.map((e) => e.id));
-      let added = false;
-      for (const row of res.rows) {
-        const meta = row.metadata_json as Partial<GovernanceUsageRecord> | null;
-        if (!meta || typeof meta.id !== 'string' || seen.has(meta.id)) continue;
-        if (typeof meta.category !== 'string' || typeof meta.createdAt !== 'string') continue;
-        seen.add(meta.id);
-        state.events.push(meta as GovernanceUsageRecord);
-        added = true;
+    } catch {
+      // Non-fatal mirror failure; local state remains persisted.
+    }
+  }
+
+  private async hydrateFromPostgresIfNeeded(state: GovernanceState, monthUtc: string): Promise<GovernanceState> {
+    if (!this.isPg()) return state;
+    const needConfigs = !this.pgConfigsHydrated;
+    const needEvents = this.pgHydratedMonth !== monthUtc;
+    if (!needConfigs && !needEvents) return state;
+
+    try {
+      const pool = this.getActivePool();
+      let changed = false;
+
+      if (needConfigs) {
+        const cfgRes = await pool.query<{ operation: string; metadata_json: unknown }>(
+          `SELECT operation, metadata_json FROM usage_ledger
+           WHERE operation LIKE 'governance_config:%'
+           ORDER BY created_at ASC, id ASC`,
+        );
+        const defaults = getDefaultGovernanceConfigs();
+        for (const row of cfgRes.rows) {
+          const key = String(row.operation ?? '').slice('governance_config:'.length);
+          const meta = row.metadata_json as Record<string, unknown> | null;
+          if (!meta || typeof meta !== 'object') continue;
+          if (key === 'global_paused' && typeof meta.globalPaused === 'boolean') {
+            state.globalPaused = meta.globalPaused;
+            changed = true;
+          } else if ((QUOTA_CATEGORIES as readonly string[]).includes(key)) {
+            const cat = key as QuotaCategory;
+            const prev = state.categories[cat] ?? defaults[cat];
+            const dailyLimit =
+              typeof meta.dailyLimit === 'number' && Number.isFinite(meta.dailyLimit)
+                ? Math.max(0, Math.floor(meta.dailyLimit))
+                : prev.dailyLimit;
+            const monthlyLimit =
+              typeof meta.monthlyLimit === 'number' && Number.isFinite(meta.monthlyLimit)
+                ? Math.max(0, Math.floor(meta.monthlyLimit))
+                : prev.monthlyLimit;
+            const verifiedRaw = typeof meta.verified === 'boolean' ? meta.verified : prev.verified;
+            state.categories[cat] = {
+              ...defaults[cat],
+              ...prev,
+              ...meta,
+              category: cat,
+              dailyLimit,
+              monthlyLimit,
+              verified: verifiedRaw && (dailyLimit > 0 || monthlyLimit > 0),
+            };
+            changed = true;
+          }
+        }
+        this.pgConfigsHydrated = true;
       }
-      this.pgHydratedMonth = monthUtc;
-      if (added) {
+
+      if (needEvents) {
+        const monthStart = `${monthUtc}-01T00:00:00.000Z`;
+        const res = await pool.query<{ metadata_json: unknown }>(
+          `SELECT metadata_json FROM usage_ledger
+           WHERE operation LIKE 'governance:%' AND created_at >= $1::timestamptz
+           ORDER BY created_at ASC LIMIT 5000`,
+          [monthStart],
+        );
+        const seen = new Set(state.events.map((e) => e.id));
+        for (const row of res.rows) {
+          const meta = row.metadata_json as Partial<GovernanceUsageRecord> | null;
+          if (!meta || typeof meta.id !== 'string' || seen.has(meta.id)) continue;
+          if (typeof meta.category !== 'string' || typeof meta.createdAt !== 'string') continue;
+          seen.add(meta.id);
+          state.events.push(meta as GovernanceUsageRecord);
+          changed = true;
+        }
+        this.pgHydratedMonth = monthUtc;
+      }
+
+      if (changed) {
         this.saveState(state);
       }
     } catch {
@@ -884,7 +974,8 @@ export class UnifiedQuotaGovernance {
 
   public async setGlobalPaused(paused: boolean, actorUserId: string): Promise<boolean> {
     return this.withMutex(async () => {
-      const state = this.loadState();
+      const now = new Date().toISOString();
+      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), utcMonthKey(now));
       state.globalPaused = Boolean(paused);
       if (!paused) {
         // Keep individual category pause flags untouched.
@@ -901,9 +992,15 @@ export class UnifiedQuotaGovernance {
         usageSource: 'provider_reported',
         status: 'succeeded',
         errorMessage: paused ? 'Global generation paused by admin.' : 'Global generation resumed by admin.',
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       });
       this.saveState(state);
+      await this.persistConfigToPostgres(
+        'global_paused',
+        { globalPaused: state.globalPaused, updatedAt: now, updatedBy: actorUserId },
+        actorUserId,
+        now,
+      );
       return state.globalPaused;
     });
   }
@@ -921,7 +1018,8 @@ export class UnifiedQuotaGovernance {
     actorUserId: string,
   ): Promise<QuotaCategoryConfig> {
     return this.withMutex(async () => {
-      const state = this.loadState();
+      const now = new Date().toISOString();
+      const state = await this.hydrateFromPostgresIfNeeded(this.loadState(), utcMonthKey(now));
       const cur = state.categories[category];
       const dailyLimit =
         patch.dailyLimit !== undefined ? Math.max(0, Math.floor(patch.dailyLimit)) : cur.dailyLimit;
@@ -930,7 +1028,8 @@ export class UnifiedQuotaGovernance {
       const verified =
         patch.verified !== undefined
           ? Boolean(patch.verified) && (dailyLimit > 0 || monthlyLimit > 0)
-          : cur.verified;
+          : cur.verified && (dailyLimit > 0 || monthlyLimit > 0);
+      const verifiedChanged = verified !== cur.verified;
 
       const updated: QuotaCategoryConfig = {
         ...cur,
@@ -942,12 +1041,15 @@ export class UnifiedQuotaGovernance {
             : cur.warningThresholdPercent,
         paused: patch.paused !== undefined ? Boolean(patch.paused) : cur.paused,
         verified,
+        verifiedAt: verified ? (verifiedChanged || !cur.verifiedAt ? now : cur.verifiedAt) : null,
+        verifiedBy: verified ? (verifiedChanged || !cur.verifiedBy ? actorUserId : cur.verifiedBy) : null,
         note: patch.note !== undefined ? patch.note.trim().slice(0, 400) : cur.note,
-        updatedAt: new Date().toISOString(),
+        updatedAt: now,
         updatedBy: actorUserId,
       };
       state.categories[category] = updated;
       this.saveState(state);
+      await this.persistConfigToPostgres(category, updated as unknown as Record<string, unknown>, actorUserId, now);
       return updated;
     });
   }
@@ -961,12 +1063,37 @@ export class UnifiedQuotaGovernance {
       const state = this.loadState();
       const idx = state.events.findIndex((e) => e.id === eventId);
       if (idx < 0) return false;
-      state.events[idx] = {
+      const updatedEvent: GovernanceUsageRecord = {
         ...state.events[idx],
         status,
         errorMessage: errorMessage !== undefined ? errorMessage : state.events[idx].errorMessage,
       };
+      state.events[idx] = updatedEvent;
       this.saveState(state);
+
+      if (this.isPg() && status === 'succeeded') {
+        try {
+          const pool = this.getActivePool();
+          await pool.query(
+            `INSERT INTO usage_ledger (
+               actor_user_id, pipeline_mode, provider, operation, units, unit_type,
+               estimated_cost_usd, is_free_tier, metadata_json, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, 0, true, $7::jsonb, $8)`,
+            [
+              updatedEvent.actorUserId,
+              'realistic_cinematic',
+              updatedEvent.provider,
+              `governance:${updatedEvent.category}`,
+              updatedEvent.units,
+              updatedEvent.unit,
+              JSON.stringify(updatedEvent),
+              updatedEvent.createdAt,
+            ],
+          );
+        } catch {
+          // Non-fatal mirror failure; local state remains persisted.
+        }
+      }
       return true;
     });
   }
@@ -1104,7 +1231,7 @@ export class UnifiedQuotaGovernance {
 
       if (this.isPg() && !input.reserveOnly) {
         try {
-          const pool = getPool();
+          const pool = this.getActivePool();
           await pool.query(
             `INSERT INTO usage_ledger (
                actor_user_id, pipeline_mode, provider, operation, units, unit_type,
@@ -1260,6 +1387,10 @@ export class UnifiedQuotaGovernance {
         percentOfMonthly,
         resetsAtDaily: getNextDailyResetIsoForCategory(category, nowDate),
         resetsAtMonthly,
+        resetTimezone:
+          category === 'gemini_planning' || category === 'gemini_tts'
+            ? 'America/Los_Angeles'
+            : 'UTC',
         hasFreeTier: FREE_TIER_LIMITS[category].hasFreeTier,
         status,
       };

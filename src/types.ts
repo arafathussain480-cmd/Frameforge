@@ -1040,6 +1040,8 @@ export interface QuotaCategorySummary {
     warningThresholdPercent: number;
     paused: boolean;
     verified: boolean;
+    verifiedAt?: string | null;
+    verifiedBy?: string | null;
     note: string;
     updatedAt: string;
     updatedBy: string | null;
@@ -1058,6 +1060,7 @@ export interface QuotaCategorySummary {
   percentOfMonthly: number | null;
   resetsAtDaily?: string;
   resetsAtMonthly?: string;
+  resetTimezone?: 'America/Los_Angeles' | 'UTC';
   hasFreeTier?: boolean;
   status: 'ok' | 'warning' | 'critical' | 'blocked' | 'unverified' | 'paused';
 }

@@ -4204,7 +4204,7 @@ export function createApp(options: CreateAppOptions = {}) {
   );
 
   // ------------------------------------------------------------------
-  // Unified 10-Category Free-Tier Quota Governance
+  // Unified Free-Tier Quota Governance (11 Categories)
   // ------------------------------------------------------------------
   app.get('/api/quota/governance', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
     const governance = defaultQuotaGovernance;
@@ -4263,17 +4263,38 @@ export function createApp(options: CreateAppOptions = {}) {
           res.status(400).json({ error: `Invalid quota category: ${cat}` });
           return;
         }
+        const dailyLimit =
+          typeof body.dailyLimit === 'number' && Number.isFinite(body.dailyLimit) ? body.dailyLimit : undefined;
+        const monthlyLimit =
+          typeof body.monthlyLimit === 'number' && Number.isFinite(body.monthlyLimit) ? body.monthlyLimit : undefined;
+        const warningThresholdPercent =
+          typeof body.warningThresholdPercent === 'number' && Number.isFinite(body.warningThresholdPercent)
+            ? body.warningThresholdPercent
+            : undefined;
+        const verified = typeof body.verified === 'boolean' ? body.verified : undefined;
+
+        if (verified === true) {
+          const currentSummary = await governance.getSummary(1);
+          const currentCfg = currentSummary.categories.find((c) => c.config.category === cat)?.config;
+          const effDaily = dailyLimit !== undefined ? Math.max(0, Math.floor(dailyLimit)) : (currentCfg?.dailyLimit ?? 0);
+          const effMonthly =
+            monthlyLimit !== undefined ? Math.max(0, Math.floor(monthlyLimit)) : (currentCfg?.monthlyLimit ?? 0);
+          if (effDaily <= 0 && effMonthly <= 0) {
+            res.status(400).json({
+              error: `Cannot verify ${cat} with both daily and monthly limits set to 0. Set a documented positive free-tier cap first.`,
+            });
+            return;
+          }
+        }
+
         await governance.updateCategoryConfig(
           cat,
           {
-            dailyLimit: typeof body.dailyLimit === 'number' && Number.isFinite(body.dailyLimit) ? body.dailyLimit : undefined,
-            monthlyLimit: typeof body.monthlyLimit === 'number' && Number.isFinite(body.monthlyLimit) ? body.monthlyLimit : undefined,
-            warningThresholdPercent:
-              typeof body.warningThresholdPercent === 'number' && Number.isFinite(body.warningThresholdPercent)
-                ? body.warningThresholdPercent
-                : undefined,
+            dailyLimit,
+            monthlyLimit,
+            warningThresholdPercent,
             paused: typeof body.paused === 'boolean' ? body.paused : undefined,
-            verified: typeof body.verified === 'boolean' ? body.verified : undefined,
+            verified,
             note: typeof body.note === 'string' ? safeString(body.note, 400) : undefined,
           },
           actorId,
@@ -4287,6 +4308,9 @@ export function createApp(options: CreateAppOptions = {}) {
         metadata: {
           globalPaused: summary.globalPaused,
           category: typeof body.category === 'string' ? safeString(body.category, 64) : null,
+          verified: typeof body.verified === 'boolean' ? body.verified : null,
+          dailyLimit: typeof body.dailyLimit === 'number' && Number.isFinite(body.dailyLimit) ? Math.floor(body.dailyLimit) : null,
+          monthlyLimit: typeof body.monthlyLimit === 'number' && Number.isFinite(body.monthlyLimit) ? Math.floor(body.monthlyLimit) : null,
         },
       });
       res.json(summary);

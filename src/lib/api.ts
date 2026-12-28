@@ -608,6 +608,22 @@ export const api = {
     }),
   getCinematicCapacity: () =>
     requestJson<import('../types').CinematicCapacityReport>('/api/capacity/cinematic'),
+  getFallbackChains: () =>
+    requestJson<{
+      chains: Array<{
+        job: string;
+        steps: Array<{
+          order: number;
+          model: string;
+          provider: string;
+          free: boolean;
+          configured: boolean;
+          note: string;
+        }>;
+        hasMultipleFreeModels: boolean;
+        paidModelsBlocked: true;
+      }>;
+    }>('/api/quota/fallback-chains'),
 
   // Voice Automation & Smart CPU/GPU Manager
   getVoiceStatus: () =>

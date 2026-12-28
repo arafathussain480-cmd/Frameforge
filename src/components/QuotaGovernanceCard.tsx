@@ -1,10 +1,26 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { api, formatBytes } from '../lib/api';
-import type { CinematicCapacityReport, QuotaGovernanceSummary } from '../types';
+import type { CinematicCapacityReport, QuotaCategorySummary, QuotaGovernanceSummary } from '../types';
 import { StatusText } from './StatusText';
 
 interface QuotaGovernanceCardProps {
   isAdmin: boolean;
+}
+
+interface FallbackChainStep {
+  order: number;
+  model: string;
+  provider: string;
+  free: boolean;
+  configured: boolean;
+  note: string;
+}
+
+interface FallbackChainInfo {
+  job: string;
+  steps: FallbackChainStep[];
+  hasMultipleFreeModels: boolean;
+  paidModelsBlocked: true;
 }
 
 function statusTone(status: string): 'success' | 'warning' | 'error' | 'muted' {
@@ -19,22 +35,37 @@ function formatUnitValue(value: number, unit: string): string {
   return value.toLocaleString();
 }
 
+function isFluxCategory(category: string): boolean {
+  return category === 'flux_scene' || category === 'flux_character_ref' || category === 'flux_thumbnail';
+}
+
 export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
   const [governance, setGovernance] = useState<QuotaGovernanceSummary | null>(null);
   const [capacity, setCapacity] = useState<CinematicCapacityReport | null>(null);
+  const [storySteps, setStorySteps] = useState<FallbackChainStep[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyCategory, setBusyCategory] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
+  // Admin inline verification editor state (never silently auto-checked).
+  const [editingCategory, setEditingCategory] = useState<string | null>(null);
+  const [editDaily, setEditDaily] = useState<string>('0');
+  const [editMonthly, setEditMonthly] = useState<string>('0');
+  const [editNote, setEditNote] = useState<string>('');
+  const [editConfirmed, setEditConfirmed] = useState<boolean>(false);
+
   const load = async () => {
     setLoading(true);
     try {
-      const [govRes, capRes] = await Promise.all([
+      const [govRes, capRes, chainRes] = await Promise.all([
         api.getQuotaGovernance(),
         api.getCinematicCapacity(),
+        api.getFallbackChains().catch(() => ({ chains: [] as FallbackChainInfo[] })),
       ]);
       setGovernance(govRes);
       setCapacity(capRes);
+      const storyChain = chainRes.chains.find((c) => c.job === 'story_script');
+      setStorySteps(storyChain?.steps ?? []);
     } catch {
       // Keep UI clean if request fails
     } finally {
@@ -45,6 +76,64 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
   useEffect(() => {
     void load();
   }, []);
+
+  const openEditor = (item: QuotaCategorySummary) => {
+    setEditingCategory(item.config.category);
+    setEditDaily(String(item.config.dailyLimit));
+    setEditMonthly(String(item.config.monthlyLimit));
+    setEditNote(item.config.note);
+    setEditConfirmed(Boolean(item.config.verified));
+    setMessage(null);
+  };
+
+  const closeEditor = () => {
+    setEditingCategory(null);
+    setEditConfirmed(false);
+  };
+
+  const saveCategoryConfig = async (
+    item: QuotaCategorySummary,
+    overrideVerified?: boolean,
+  ) => {
+    if (!isAdmin) return;
+    const category = item.config.category;
+    const dailyLimit = Math.max(0, Math.floor(Number(editDaily) || 0));
+    const monthlyLimit = Math.max(0, Math.floor(Number(editMonthly) || 0));
+    const verified = overrideVerified !== undefined ? overrideVerified : editConfirmed;
+
+    if (verified && dailyLimit <= 0 && monthlyLimit <= 0) {
+      setMessage({
+        tone: 'error',
+        text: `Cannot verify ${item.config.label} with both daily and monthly limits at 0. Enter a documented positive free-tier limit first.`,
+      });
+      return;
+    }
+
+    setBusyCategory(category);
+    setMessage(null);
+    try {
+      const next = await api.updateQuotaGovernance({
+        category,
+        dailyLimit,
+        monthlyLimit,
+        verified,
+        note: editNote.trim(),
+      });
+      setGovernance(next);
+      setEditingCategory(null);
+      setEditConfirmed(false);
+      setMessage({
+        tone: 'success',
+        text: verified
+          ? `Verified ${item.config.label} (${dailyLimit.toLocaleString()}/day, ${monthlyLimit.toLocaleString()}/mo ${item.config.unit}).`
+          : `Saved limits for ${item.config.label} (remains unverified / fail-closed).`,
+      });
+    } catch (err) {
+      setMessage({ tone: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
+    } finally {
+      setBusyCategory(null);
+    }
+  };
 
   const toggleGlobalPause = async () => {
     if (!governance || !isAdmin) return;
@@ -81,15 +170,18 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
     }
   };
 
+  const geminiSteps = storySteps.filter((s) => s.provider === 'google-gemini-api');
+  const openRouterSteps = storySteps.filter((s) => s.provider === 'openrouter-free');
+
   return (
     <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-base font-semibold text-[#F8FAFC]">
-            Unified Free-Tier Quota Governance (10 Categories)
+            Unified Free-Tier Quota Governance ({governance ? governance.categories.length : 11} Categories)
           </h3>
           <p className="text-xs text-[#94A3B8]">
-            Fail-closed tracking across FLUX, Gemini, GitHub Actions, and Cloudinary. Paid fallbacks stay disabled.
+            Fail-closed tracking across FLUX, Google Gemini, OpenRouter Free ($0/$0), GitHub Actions, and Cloudinary. Paid fallbacks stay disabled.
           </p>
         </div>
         {isAdmin && governance && (
@@ -111,6 +203,33 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
           </button>
         )}
       </div>
+
+      {storySteps.length > 0 && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div className="p-3 rounded-lg bg-[#0D1014] border border-[#202630] space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[#E2E8F0]">Gemini Story / Planning (Primary)</span>
+              <span className="text-[11px] text-[#94A3B8]">Quota: gemini_planning · PT reset</span>
+            </div>
+            <div className="text-[11px] text-[#94A3B8]">
+              Eligible models:{' '}
+              {geminiSteps.map((s) => `${s.model} (${s.configured ? 'key set' : 'key missing'})`).join(', ')}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-[#0D1014] border border-[#202630] space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[#E2E8F0]">OpenRouter Free Planning (Fallback)</span>
+              <span className="text-[11px] text-[#94A3B8]">Quota: openrouter_planning · UTC reset</span>
+            </div>
+            <div className="text-[11px] text-[#94A3B8]">
+              Verified $0/$0 models:{' '}
+              {openRouterSteps.length > 0
+                ? `${openRouterSteps.map((s) => s.model).join(', ')} (${openRouterSteps[0].configured ? 'key set' : 'key missing'})`
+                : 'None configured'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {message && (
         <p
@@ -142,7 +261,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
             <table className="w-full text-left text-xs border-collapse">
               <thead>
                 <tr className="border-b border-[#202630] text-[#94A3B8]">
-                  <th className="py-2 pr-3 font-medium">Category</th>
+                  <th className="py-2 pr-3 font-medium">Category &amp; Provider</th>
                   <th className="py-2 pr-3 font-medium">Daily</th>
                   <th className="py-2 pr-3 font-medium">Monthly</th>
                   <th className="py-2 pr-3 font-medium">Source</th>
@@ -151,84 +270,213 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1A2029]">
-                {governance.categories.map((item) => (
-                  <tr key={item.config.category}>
-                    <td className="py-2 pr-3">
-                      <div className="font-medium text-[#E2E8F0]">{item.config.label}</div>
-                      <div className="text-[11px] text-[#64748B]">
-                        {item.config.provider}
-                        {item.hasFreeTier === false ? ' · No free tier (disabled)' : ''}
-                      </div>
-                    </td>
-                    <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums">
-                      <div>
-                        {formatUnitValue(item.dailyUsed, item.config.unit)}
-                        {item.config.dailyLimit > 0
-                          ? ` / ${formatUnitValue(item.config.dailyLimit, item.config.unit)}`
-                          : ' / unset'}
-                      </div>
-                      {(item.dailyTokensUsed ?? 0) > 0 && (
-                        <div className="text-[10px] text-[#64748B]">
-                          {item.dailyTokensUsed?.toLocaleString()} tok
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums min-w-[140px]">
-                      <div>
-                        {formatUnitValue(item.monthlyUsed, item.config.unit)}
-                        {item.config.monthlyLimit > 0
-                          ? ` / ${formatUnitValue(item.config.monthlyLimit, item.config.unit)}`
-                          : ' / unset'}
-                      </div>
-                      {item.percentOfMonthly !== null && (
-                        <div className="mt-1 h-1.5 w-full rounded-full bg-[#1E293B] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              item.percentOfMonthly >= 100
-                                ? 'bg-[#EF4444]'
-                                : item.percentOfMonthly >= 90
-                                  ? 'bg-[#F97316]'
-                                  : item.percentOfMonthly >= 70
-                                    ? 'bg-[#FACC15]'
-                                    : 'bg-[#22C55E]'
-                            }`}
-                            style={{ width: `${Math.min(100, item.percentOfMonthly)}%` }}
+                {governance.categories.map((item) => {
+                  const isEditing = editingCategory === item.config.category;
+                  const managedAbove = isFluxCategory(item.config.category);
+                  const tzLabel = item.resetTimezone === 'America/Los_Angeles' ? 'PT' : 'UTC';
+                  return (
+                    <Fragment key={item.config.category}>
+                      <tr>
+                        <td className="py-2 pr-3">
+                          <div className="font-medium text-[#E2E8F0]">{item.config.label}</div>
+                          <div className="text-[11px] text-[#64748B]">
+                            {item.config.provider} · {item.config.category}
+                            {item.hasFreeTier === false ? ' · No free tier (disabled)' : ''}
+                          </div>
+                          {item.config.verified && item.config.verifiedAt && (
+                            <div className="text-[10px] text-[#6EE7B7]">
+                              Verified {item.config.verifiedAt.slice(0, 10)}
+                              {item.config.verifiedBy ? ` by ${item.config.verifiedBy}` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums">
+                          <div>
+                            {formatUnitValue(item.dailyUsed, item.config.unit)}
+                            {item.config.dailyLimit > 0
+                              ? ` / ${formatUnitValue(item.config.dailyLimit, item.config.unit)}`
+                              : ' / unset'}
+                          </div>
+                          <div className="text-[10px] text-[#64748B]">
+                            resets daily ({tzLabel})
+                            {(item.dailyTokensUsed ?? 0) > 0
+                              ? ` · ${item.dailyTokensUsed?.toLocaleString()} tok`
+                              : ''}
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3 text-[#CBD5E1] tabular-nums min-w-[140px]">
+                          <div>
+                            {formatUnitValue(item.monthlyUsed, item.config.unit)}
+                            {item.config.monthlyLimit > 0
+                              ? ` / ${formatUnitValue(item.config.monthlyLimit, item.config.unit)}`
+                              : ' / unset'}
+                          </div>
+                          {item.percentOfMonthly !== null && (
+                            <div className="mt-1 h-1.5 w-full rounded-full bg-[#1E293B] overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${
+                                  item.percentOfMonthly >= 100
+                                    ? 'bg-[#EF4444]'
+                                    : item.percentOfMonthly >= 90
+                                      ? 'bg-[#F97316]'
+                                      : item.percentOfMonthly >= 70
+                                        ? 'bg-[#FACC15]'
+                                        : 'bg-[#22C55E]'
+                                }`}
+                                style={{ width: `${Math.min(100, item.percentOfMonthly)}%` }}
+                              />
+                            </div>
+                          )}
+                          <div className="mt-0.5 text-[10px] text-[#64748B]">
+                            {item.percentOfMonthly !== null ? `${item.percentOfMonthly}%` : '—'}
+                            {(item.monthlyTokensUsed ?? 0) > 0
+                              ? ` · ${item.monthlyTokensUsed?.toLocaleString()} tok`
+                              : ''}
+                            {item.resetsAtMonthly ? ` · resets ${item.resetsAtMonthly.slice(0, 10)}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3 text-[11px] text-[#94A3B8]">
+                          {item.providerReportedMonthly > 0
+                            ? 'Provider + Est.'
+                            : 'Estimated / Tracked'}
+                        </td>
+                        <td className="py-2 pr-3">
+                          <StatusText
+                            label={item.status.toUpperCase()}
+                            tone={statusTone(item.status)}
                           />
-                        </div>
+                        </td>
+                        {isAdmin && (
+                          <td className="py-2 text-right whitespace-nowrap space-x-1.5">
+                            {managedAbove ? (
+                              <span className="text-[10px] text-[#64748B]">FLUX card above</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => (isEditing ? closeEditor() : openEditor(item))}
+                                className={`px-2 py-1 rounded text-[11px] cursor-pointer ${
+                                  item.status === 'unverified'
+                                    ? 'bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 text-[#FCD34D] border border-[#F59E0B]/40'
+                                    : 'bg-[#1E2530] hover:bg-[#273140] text-[#E2E8F0]'
+                                }`}
+                              >
+                                {isEditing ? 'Close' : item.config.verified ? 'Edit' : 'Verify'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busyCategory === item.config.category}
+                              onClick={() => void toggleCategoryPause(item.config.category, item.config.paused)}
+                              className="px-2 py-1 rounded bg-[#1E2530] hover:bg-[#273140] text-[11px] text-[#E2E8F0] cursor-pointer disabled:opacity-50"
+                            >
+                              {item.config.paused ? 'Resume' : 'Pause'}
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                      {isAdmin && isEditing && !managedAbove && (
+                        <tr className="bg-[#0D1014]">
+                          <td colSpan={6} className="p-3.5 space-y-3 border-t border-[#202630]">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div>
+                                <div className="font-medium text-[#F8FAFC]">
+                                  Verify Free-Tier Limits: {item.config.label} ({item.config.provider})
+                                </div>
+                                <div className="text-[11px] text-[#94A3B8]">{item.config.note}</div>
+                              </div>
+                              <div className="text-[11px] text-[#64748B]">
+                                Unit: {item.config.unit} · Daily reset: {tzLabel}
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                              <label className="space-y-1">
+                                <span className="block text-[11px] text-[#94A3B8]">
+                                  Daily Limit ({item.config.unit})
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  value={editDaily}
+                                  onChange={(e) => setEditDaily(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 rounded bg-[#12161B] border border-[#2D3748] text-xs text-[#F8FAFC] tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[11px] text-[#94A3B8]">
+                                  Monthly Limit ({item.config.unit})
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={1}
+                                  value={editMonthly}
+                                  onChange={(e) => setEditMonthly(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 rounded bg-[#12161B] border border-[#2D3748] text-xs text-[#F8FAFC] tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="block text-[11px] text-[#94A3B8]">
+                                  Verification Source Note
+                                </span>
+                                <input
+                                  type="text"
+                                  maxLength={400}
+                                  value={editNote}
+                                  onChange={(e) => setEditNote(e.target.value)}
+                                  placeholder="e.g. Verified live AI Studio / OpenRouter dashboard"
+                                  className="w-full px-2.5 py-1.5 rounded bg-[#12161B] border border-[#2D3748] text-xs text-[#F8FAFC]"
+                                />
+                              </label>
+                            </div>
+                            <label className="flex items-start gap-2 text-[11px] text-[#CBD5E1] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editConfirmed}
+                                onChange={(e) => setEditConfirmed(e.target.checked)}
+                                className="mt-0.5 accent-[#10B981]"
+                              />
+                              <span>
+                                I have checked the live {item.config.provider} dashboard/docs and confirm these free-tier caps are accurate. Paid models and automatic upgrades remain blocked.
+                              </span>
+                            </label>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busyCategory === item.config.category}
+                                onClick={() => void saveCategoryConfig(item)}
+                                className="px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-[#052E16] text-xs font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                {busyCategory === item.config.category
+                                  ? 'Saving...'
+                                  : editConfirmed
+                                    ? 'Save & Verify Cap'
+                                    : 'Save Limits (Keep Unverified)'}
+                              </button>
+                              {item.config.verified && (
+                                <button
+                                  type="button"
+                                  disabled={busyCategory === item.config.category}
+                                  onClick={() => void saveCategoryConfig(item, false)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#1E2530] hover:bg-[#273140] text-[#FCD34D] text-xs cursor-pointer disabled:opacity-50"
+                                >
+                                  Mark Unverified
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={closeEditor}
+                                className="px-3 py-1.5 rounded-lg bg-[#1E2530] hover:bg-[#273140] text-[#94A3B8] text-xs cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
                       )}
-                      <div className="mt-0.5 text-[10px] text-[#64748B]">
-                        {item.percentOfMonthly !== null ? `${item.percentOfMonthly}%` : '—'}
-                        {(item.monthlyTokensUsed ?? 0) > 0
-                          ? ` · ${item.monthlyTokensUsed?.toLocaleString()} tok`
-                          : ''}
-                        {item.resetsAtMonthly ? ` · resets ${item.resetsAtMonthly.slice(0, 10)}` : ''}
-                      </div>
-                    </td>
-                    <td className="py-2 pr-3 text-[11px] text-[#94A3B8]">
-                      {item.providerReportedMonthly > 0
-                        ? 'Provider + Est.'
-                        : 'Estimated / Tracked'}
-                    </td>
-                    <td className="py-2 pr-3">
-                      <StatusText
-                        label={item.status.toUpperCase()}
-                        tone={statusTone(item.status)}
-                      />
-                    </td>
-                    {isAdmin && (
-                      <td className="py-2 text-right">
-                        <button
-                          type="button"
-                          disabled={busyCategory === item.config.category}
-                          onClick={() => void toggleCategoryPause(item.config.category, item.config.paused)}
-                          className="px-2 py-1 rounded bg-[#1E2530] hover:bg-[#273140] text-[11px] text-[#E2E8F0] cursor-pointer disabled:opacity-50"
-                        >
-                          {item.config.paused ? 'Resume' : 'Pause'}
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
