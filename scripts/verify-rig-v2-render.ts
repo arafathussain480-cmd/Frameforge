@@ -22,6 +22,8 @@ import {
   createRigV2VerificationManifest,
 } from '../tests/fixtures/rig-v2-verification-manifest.ts';
 import { CartoonAssetPipeline } from '../server/engines/cartoon2d/assetPipeline.ts';
+import { CloudinaryStorageAdapter } from '../server/storage/cloudinaryAdapter.ts';
+import { defaultFluxProvider } from '../server/engines/images/fluxProvider.ts';
 
 interface CliArgs {
   outDir: string;
@@ -520,6 +522,8 @@ async function main(): Promise<void> {
 
   const pipeline = new CartoonAssetPipeline({
     cacheRootDir: path.join(outDir, 'cache'),
+    cloudinary: new CloudinaryStorageAdapter(),
+    fluxProvider: defaultFluxProvider,
     syncCloudinary: false,
     enableOptionalFlux: false,
   });

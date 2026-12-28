@@ -2121,11 +2121,15 @@ export class PipelineEngine {
           try {
             const assetPipeline = new CartoonAssetPipeline({
               cacheRootDir: assetCacheRoot,
+              cloudinary: new CloudinaryStorageAdapter(),
+              fluxProvider: this.deps.fluxProvider ?? defaultFluxProvider,
               syncCloudinary: false,
               enableOptionalFlux: false,
             });
             const resolved = await assetPipeline.prepareEpisodeAssets(manifest);
-            assetPackSummary = ` · v2 packs: ${Object.keys(resolved.characterPacks).length} chars, ${Object.keys(resolved.environmentPacks).length} envs, ${resolved.cacheHits} cache hit(s)`;
+            const characterPackCount = resolved.assets.filter((asset) => asset.type === 'character').length;
+            const environmentPackCount = resolved.assets.filter((asset) => asset.type === 'environment').length;
+            assetPackSummary = ` · v2 packs: ${characterPackCount} chars, ${environmentPackCount} envs, ${resolved.cacheHits} cache hit(s)`;
           } catch (err) {
             void err;
           }
