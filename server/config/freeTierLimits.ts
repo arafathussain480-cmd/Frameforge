@@ -91,6 +91,19 @@ export const FREE_TIER_LIMITS = {
   } satisfies FreeTierLimitDefinition,
 
   /**
+   * OpenRouter free-tier planning fallback (strictly verified $0/$0 allowlisted models only):
+   * Tracked separately from Gemini planning so Gemini quota exhaustion never blocks OpenRouter fallback.
+   * Source: OpenRouter live /api/v1/models catalogue (verified 2026-12-27; resets daily UTC).
+   */
+  openrouter_planning: {
+    dailyLimit: 50,
+    monthlyLimit: 1000,
+    unit: 'requests',
+    hasFreeTier: true,
+    sourceNote: 'OpenRouter free-tier ($0/$0 allowlisted models only; separate from Gemini quota, resets UTC).',
+  } satisfies FreeTierLimitDefinition,
+
+  /**
    * Google Gemini TTS (gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts):
    * Production voice uses Mithi-only local/GPU workers by policy; Gemini TTS is disabled by default.
    * Editable conservative cap retained if manually enabled for tests.

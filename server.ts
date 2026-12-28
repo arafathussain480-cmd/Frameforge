@@ -2281,6 +2281,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const position = body.position;
     const size = body.size;
     const opacity = body.opacity;
+    const circularCrop = body.circularCrop;
 
     const buf = Buffer.from(b64, 'base64');
     const saved = defaultMediaSettingsStore.saveLogoBuffer({
@@ -2290,6 +2291,7 @@ export function createApp(options: CreateAppOptions = {}) {
       position,
       size,
       opacity,
+      circularCrop,
     });
     if (!saved.ok) {
       res.status(400).json({ error: saved.error });
@@ -4785,6 +4787,9 @@ async function createServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Frameforge Phase 2 server listening on http://localhost:${PORT}`);
+    void defaultPipelineEngine.reconcileOrphanedRuns().catch(() => {
+      console.warn('[recovery] Startup reconciliation encountered an unexpected error (server remains healthy).');
+    });
   });
 
   const shutdown = () => {

@@ -1295,6 +1295,7 @@ export interface ChannelMediaSettings {
     position: LogoPosition;
     size: LogoSize;
     opacity: number;
+    circularCrop?: boolean;
     logo: {
       filename: string;
       originalName: string;

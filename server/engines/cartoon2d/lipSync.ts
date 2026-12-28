@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { DialogueLine, LipSyncCue, MouthViseme } from './types.ts';
 
 const VISEME_OPENNESS: Record<MouthViseme, number> = {
@@ -13,6 +14,23 @@ const VISEME_OPENNESS: Record<MouthViseme, number> = {
 
 function charPairToViseme(pair: string): MouthViseme {
   const ch = pair[0] ?? ' ';
+  // Punctuation / pauses (English & Bangla dari '।')
+  if (
+    ch === ' ' || ch === '.' || ch === ',' || ch === '!' || ch === '?' ||
+    ch === ';' || ch === ':' || ch === '।' || ch === '—' || ch === '-'
+  ) {
+    return 'closed';
+  }
+  // Bangla Unicode viseme mapping (vowels, matras, labials, sibilants)
+  if (ch === 'অ' || ch === 'আ' || ch === 'া' || ch === 'হ' || ch === 'খ' || ch === 'গ' || ch === 'ঘ') return 'ah';
+  if (ch === 'ই' || ch === 'ঈ' || ch === 'ি' || ch === 'ী' || ch === 'এ' || ch === 'ে' || ch === 'ঐ' || ch === 'ৈ' || ch === 'য' || ch === 'য়' || ch === 'শ' || ch === 'ষ' || ch === 'স' || ch === 'চ' || ch === 'ছ' || ch === 'জ' || ch === 'ঝ') return 'ee';
+  if (ch === 'ও' || ch === 'ো' || ch === 'ঔ' || ch === 'ৌ') return 'oh';
+  if (ch === 'উ' || ch === 'ঊ' || ch === 'ু' || ch === 'ূ') return 'oo';
+  if (ch === 'প' || ch === 'ব' || ch === 'ভ' || ch === 'ম') return 'mbp';
+  if (ch === 'ফ') return 'fv';
+  if (/[\u0980-\u09FF]/.test(ch)) return 'wide';
+
+  // English Latin digraphs & single letters
   if (pair === 'th' || pair === 'sh' || pair === 'ch') return 'ee';
   if (pair === 'oo' || pair === 'ou' || pair === 'ow') return 'oo';
   if (pair === 'ee' || pair === 'ea' || pair === 'ie') return 'ee';
@@ -22,9 +40,6 @@ function charPairToViseme(pair: string): MouthViseme {
   if (ch === 'o') return 'oh';
   if (ch === 'u' || ch === 'w' || ch === 'q') return 'oo';
   if (ch === 'e' || ch === 'i' || ch === 'y') return 'ee';
-  if (ch === ' ' || ch === '.' || ch === ',' || ch === '!' || ch === '?' || ch === ';' || ch === ':') {
-    return 'closed';
-  }
   return 'wide';
 }
 
@@ -162,8 +177,101 @@ export function extractWavRmsEnvelope(wavBuffer: Buffer, windowsPerSecond = 24):
     rawRms.push(count > 0 ? Math.sqrt(sumSq / count) : 0);
   }
 
-  const peak = Math.max(0.001, ...rawRms);
-  return rawRms.map((v) => Number(Math.min(1, v / peak).toFixed(3)));
+  if (rawRms.length === 0) return [];
+  const maxRaw = Math.max(...rawRms);
+  // Treat true silence / ultra-low digital noise floor as strictly silent (never amplify hiss into mouth motion).
+  if (maxRaw < 0.003) {
+    return rawRms.map(() => 0);
+  }
+  return rawRms.map((v) => Number(Math.min(1, v / maxRaw).toFixed(3)));
+}
+
+export interface WavEnvelopeExtractionResult {
+  envelope: number[];
+  ok: boolean;
+  error: string | null;
+}
+
+/**
+ * Safely reads a synthesized WAV file (e.g. Mithi output) from disk and extracts
+ * its real normalized RMS energy envelope. Never fabricates fake amplitude data on failure.
+ */
+export function extractWavRmsEnvelopeFromFile(
+  filePath: string | null | undefined,
+  windowsPerSecond = 24,
+): WavEnvelopeExtractionResult {
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) {
+    return { envelope: [], ok: false, error: 'Missing WAV file path.' };
+  }
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { envelope: [], ok: false, error: 'WAV file does not exist on disk.' };
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 44) {
+      return { envelope: [], ok: false, error: 'WAV file is empty or truncated.' };
+    }
+    const wavBuf = fs.readFileSync(filePath);
+    const envelope = extractWavRmsEnvelope(wavBuf, windowsPerSecond);
+    if (envelope.length === 0) {
+      return { envelope: [], ok: false, error: 'Invalid or unsupported WAV PCM header.' };
+    }
+    return { envelope, ok: true, error: null };
+  } catch (err) {
+    return {
+      envelope: [],
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to read WAV file.',
+    };
+  }
+}
+
+export interface DialogueRmsBatchResult {
+  envelopes: Record<string, number[]>;
+  extractedCount: number;
+  fallbackCount: number;
+  warnings: string[];
+}
+
+/**
+ * Builds a lineId -> RMS envelope map strictly from real WAV files referenced by dialogue lines
+ * (or optional voiceSegmentId -> wavPath lookup). Lines without valid WAVs are omitted so
+ * generateLipSyncCues() uses its safe neutral text-timing fallback without fake RMS data.
+ */
+export function buildRmsEnvelopesForDialogueLines(
+  lines: DialogueLine[],
+  windowsPerSecond = 24,
+  options: { segmentWavPathById?: Map<string, string> } = {},
+): DialogueRmsBatchResult {
+  const envelopes: Record<string, number[]> = {};
+  const warnings: string[] = [];
+  let extractedCount = 0;
+  let fallbackCount = 0;
+
+  for (const line of lines) {
+    if (!line.speakerId || line.speakerId === 'narrator') continue;
+    const candidatePath =
+      line.audioFilePath && fs.existsSync(line.audioFilePath)
+        ? line.audioFilePath
+        : line.voiceSegmentId && options.segmentWavPathById?.has(line.voiceSegmentId)
+          ? options.segmentWavPathById.get(line.voiceSegmentId)
+          : line.audioFilePath;
+
+    if (!candidatePath) {
+      fallbackCount += 1;
+      continue;
+    }
+    const res = extractWavRmsEnvelopeFromFile(candidatePath, windowsPerSecond);
+    if (res.ok && res.envelope.length > 0) {
+      envelopes[line.id] = res.envelope;
+      extractedCount += 1;
+    } else {
+      fallbackCount += 1;
+      warnings.push(`Line ${line.id} (${line.speakerId}): ${res.error ?? 'WAV RMS extraction failed.'}`);
+    }
+  }
+
+  return { envelopes, extractedCount, fallbackCount, warnings };
 }
 
 export function estimateDialogueDurationSeconds(text: string): number {

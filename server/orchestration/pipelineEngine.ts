@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { planCartoonEpisodeWithAi } from '../engines/cartoon2d/storyPlanner.ts';
 import { compileSceneToSynfigXml } from '../engines/cartoon2d/rigCompiler.ts';
-import { generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
+import { buildRmsEnvelopesForDialogueLines, generateLipSyncCues } from '../engines/cartoon2d/lipSync.ts';
 import { synthesizeDialogueLine, inspectWavFile } from '../engines/cartoon2d/audioEngine.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, VoiceId } from '../engines/cartoon2d/types.ts';
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
@@ -67,6 +67,7 @@ import { ARTIFACTS_DIR } from '../store.ts';
 import { probeMediaStreams, type FullMediaProbe } from '../worker/artifactProcessor.ts';
 import { defaultOrchestrationQueue, type OrchestrationQueue } from './queue.ts';
 import { ProductionRunStore, defaultProductionStore } from './productionStore.ts';
+import { reconcileOrphanedJobs, type StartupRecoveryReport } from './recovery.ts';
 import { dispatchAndAwaitRemote2dEpisodeRender } from './remoteRender.ts';
 import {
   VoiceAutomationManager,
@@ -1260,6 +1261,22 @@ export class PipelineEngine {
     const saved = await this.deps.store.save(run, 'stage_update');
     this.enqueueRun(saved.id);
     return saved;
+  }
+
+  public async reconcileOrphanedRuns(options: {
+    usePostgresLock?: boolean;
+    lockFilePath?: string;
+    logger?: (level: 'info' | 'warn' | 'error', msg: string) => void;
+  } = {}): Promise<StartupRecoveryReport> {
+    return reconcileOrphanedJobs({
+      store: this.deps.store,
+      queue: this.deps.queue,
+      repo: this.deps.repo,
+      enqueueRun: (runId) => this.enqueueRun(runId),
+      usePostgresLock: options.usePostgresLock,
+      lockFilePath: options.lockFilePath,
+      logger: options.logger,
+    });
   }
 
   public async cancelRun(id: string): Promise<ProductionRun | null> {
@@ -2735,19 +2752,56 @@ export class PipelineEngine {
       case 'lip_sync_processing': {
         const manifest = run.assets.manifest2d;
         if (!manifest) throw new StageExecutionError('Missing 2D manifest.');
+
+        const segmentWavPathById = new Map<string, string>();
+        if (run.assets.voiceJobId) {
+          try {
+            const voiceJob = await (this.deps.voiceManager ?? defaultVoiceManager).store.getJobById(run.assets.voiceJobId);
+            if (voiceJob) {
+              for (const seg of voiceJob.segments) {
+                if (seg.status === 'completed' && seg.wavPath && fs.existsSync(seg.wavPath)) {
+                  segmentWavPathById.set(seg.segmentId, seg.wavPath);
+                }
+              }
+            }
+          } catch {
+            // Non-fatal: fall back to direct line.audioFilePath lookup or neutral timing.
+          }
+        }
+
         let totalCues = 0;
+        let totalWavLines = 0;
+        let totalFallbackLines = 0;
+        const lipSyncWarnings: string[] = [];
         for (const scene of manifest.scenes) {
-          const cues = generateLipSyncCues(scene.dialogue, manifest.fps);
+          const rmsBatch = buildRmsEnvelopesForDialogueLines(scene.dialogue, manifest.fps, {
+            segmentWavPathById,
+          });
+          totalWavLines += rmsBatch.extractedCount;
+          totalFallbackLines += rmsBatch.fallbackCount;
+          lipSyncWarnings.push(...rmsBatch.warnings);
+          const cues = generateLipSyncCues(scene.dialogue, manifest.fps, rmsBatch.envelopes);
           scene.lipSyncCues = cues;
           totalCues += cues.length;
         }
+        if (lipSyncWarnings.length > 0) {
+          appendRunLog(
+            run,
+            'lip_sync_processing',
+            'warn',
+            `WAV RMS extraction fell back to neutral timing for ${totalFallbackLines} line(s): ${lipSyncWarnings.slice(0, 3).join(' | ')}`,
+          );
+        }
         run.assets.lipSyncCueCount = totalCues;
         stage.progressPercent = 100;
-        stage.progressDetail = `${totalCues} phoneme viseme cues`;
-        stage.activityMessage = `Synchronized ${totalCues} mouth animation cues @ ${manifest.fps}fps`;
+        stage.progressDetail = `${totalCues} phoneme viseme cues (${totalWavLines} WAV-driven, ${totalFallbackLines} neutral fallback)`;
+        stage.activityMessage =
+          totalWavLines > 0
+            ? `Synchronized ${totalCues} mouth cues @ ${manifest.fps}fps using ${totalWavLines} real WAV RMS envelope(s)`
+            : `Synchronized ${totalCues} mouth cues @ ${manifest.fps}fps (neutral fallback; no local WAV files available)`;
         stage.outputPreview = {
           kind: 'text',
-          summary: `${totalCues} viseme cues aligned to dialogue timing.`,
+          summary: `${totalCues} viseme cues aligned (${totalWavLines} real WAV RMS, ${totalFallbackLines} neutral fallback).`,
         };
         await this.deps.store.save(run, 'stage_update');
         return;

@@ -149,23 +149,88 @@ async function run() {
       assert.equal(synthCalls, 1);
     });
 
-    await test('prepareEpisodeAudioAssets reports honest blocker when GEMINI_API_KEY is missing', async () => {
+    await test('prepareEpisodeAudioAssets reports honest Mithi-only blocker by default and accepts pre-rendered Mithi WAVs', async () => {
       delete process.env.GEMINI_API_KEY;
       const manifest = JSON.parse(
         fs.readFileSync(path.resolve(process.cwd(), 'manifests/benchmark-10min-2d.json'), 'utf-8'),
       ) as EpisodeManifest;
 
+      // Default: Gemini TTS fallback is disabled; blocker points to Mithi pre-rendered WAVs.
       const plan = await prepareEpisodeAudioAssets(manifest, {
         cacheDir: path.join(tmpRoot, 'blocked-cache'),
         requireTts: false,
       });
 
       assert.equal(plan.ttsStatus, 'blocked_missing_credentials');
-      assert.ok(plan.blockerReason && /GEMINI_API_KEY/.test(plan.blockerReason));
+      assert.equal(plan.ttsModel, 'pre-rendered-mithi');
+      assert.equal(
+        plan.blockerReason,
+        'No pre-rendered Mithi WAV files provided. Generate voices via Mithi on the app server first (Gemini TTS fallback is disabled by default).',
+      );
       assert.equal(plan.dialogueLineCount, 80);
       assert.equal(plan.synthesizedCount, 0);
       assert.equal(plan.preservedLipSyncCueCount, 2112);
       assert.equal(plan.sfxCueCount, 15);
+
+      // Even if GEMINI_API_KEY is present, Gemini TTS MUST stay disabled by default without allowGeminiFallback: true.
+      process.env.GEMINI_API_KEY = 'fake-test-key-not-used';
+      const defaultDisabledWithKey = await prepareEpisodeAudioAssets(manifest, {
+        cacheDir: path.join(tmpRoot, 'blocked-with-key-cache'),
+        requireTts: false,
+      });
+      assert.equal(defaultDisabledWithKey.ttsStatus, 'blocked_missing_credentials');
+      assert.equal(defaultDisabledWithKey.ttsModel, 'pre-rendered-mithi');
+      assert.ok(
+        defaultDisabledWithKey.blockerReason?.includes('Gemini TTS fallback is disabled by default'),
+        'Gemini TTS fallback must stay disabled unless explicitly opted in',
+      );
+      delete process.env.GEMINI_API_KEY;
+
+      // Explicit opt-in with missing key reports the GEMINI_API_KEY blocker honestly.
+      const optInBlocked = await prepareEpisodeAudioAssets(manifest, {
+        cacheDir: path.join(tmpRoot, 'opt-in-blocked-cache'),
+        requireTts: false,
+        allowGeminiFallback: true,
+      });
+      assert.equal(optInBlocked.ttsStatus, 'blocked_missing_credentials');
+      assert.equal(
+        optInBlocked.blockerReason,
+        'No pre-rendered Mithi WAV files provided and GEMINI_API_KEY is not configured.',
+      );
+
+      // Valid pre-rendered Mithi WAVs are accepted with ttsModel='pre-rendered-mithi' and ttsStatus='ready'.
+      const mithiWavPath = path.join(tmpRoot, 'mithi_prerendered_line.wav');
+      fs.writeFileSync(mithiWavPath, makeTestWav(1.5, 0.45, 300));
+      const miniManifest: EpisodeManifest = {
+        ...manifest,
+        id: 'ep_mithi_prerendered_test',
+        scenes: [
+          {
+            ...manifest.scenes[0],
+            dialogue: [
+              {
+                ...manifest.scenes[0].dialogue[0],
+                id: 'dl_mithi_1',
+                audioFilePath: mithiWavPath,
+                estimatedDurationSeconds: 1.5,
+              },
+            ],
+            musicCues: [],
+          },
+        ],
+      };
+      const mithiPlan = await prepareEpisodeAudioAssets(miniManifest, {
+        cacheDir: path.join(tmpRoot, 'mithi-prerendered-cache'),
+        requireTts: false,
+      });
+      assert.equal(mithiPlan.ttsStatus, 'ready');
+      assert.equal(mithiPlan.ttsModel, 'pre-rendered-mithi');
+      assert.equal(mithiPlan.blockerReason, null);
+      assert.equal(mithiPlan.dialogueLineCount, 1);
+      assert.equal(mithiPlan.cacheHitCount, 1);
+      assert.equal(mithiPlan.synthesizedCount, 0);
+      assert.equal(mithiPlan.failedLineCount, 0);
+      assert.equal(mithiPlan.scenes[0].dialogueClips[0].filePath, mithiWavPath);
     });
 
     await test('mixSceneAudioTrack mixes dialogue + SFX + music with zero clipping and exact duration lock', async () => {

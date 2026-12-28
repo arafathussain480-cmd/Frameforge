@@ -546,7 +546,7 @@ async function run() {
       const quota = getYouTubeApiQuotaSummary();
       assert.equal(quota.operationsToday.videosInsert, 1);
       assert.equal(quota.dailyUsedUnits, 1600);
-      assert.equal(QUOTA_CATEGORIES.length, 10);
+      assert.equal(QUOTA_CATEGORIES.length, 11);
       assert.ok(!QUOTA_CATEGORIES.includes('youtube' as never));
       delete process.env.YOUTUBE_REFRESH_TOKEN;
     });

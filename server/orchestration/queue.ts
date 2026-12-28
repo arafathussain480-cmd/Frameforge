@@ -88,6 +88,10 @@ export class OrchestrationQueue {
     return true;
   }
 
+  public has(jobId: string): boolean {
+    return this.active.has(jobId) || this.pending.some((p) => p.jobId === jobId);
+  }
+
   private drain(): void {
     while (this.active.size < this.maxConcurrent && this.pending.length > 0) {
       const next = this.pending.shift()!;

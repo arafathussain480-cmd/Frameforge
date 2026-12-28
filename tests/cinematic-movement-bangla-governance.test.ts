@@ -274,7 +274,7 @@ async function run() {
       assert.ok(clippedCheck.metrics.clippedSamples > 0 || clippedCheck.metrics.peakAmplitude > 0.99);
     });
 
-    await test('Unified 10-category quota governance enforces fail-closed limits, pause/resume, idempotency, and zero double counting', async () => {
+    await test('Unified 11-category quota governance enforces fail-closed limits, pause/resume, idempotency, and zero double counting', async () => {
       const ledgerFile = path.join(tmpDir, 'img-ledger.json');
       const govFile = path.join(tmpDir, 'gov.json');
       const imgLedger = new ImageQuotaLedger({ filePath: ledgerFile, usePostgres: false });
@@ -282,7 +282,8 @@ async function run() {
 
       const initial = await gov.getSummary();
       assert.equal(initial.categories.length, QUOTA_CATEGORIES.length);
-      assert.equal(QUOTA_CATEGORIES.length, 10);
+      assert.equal(QUOTA_CATEGORIES.length, 11);
+      assert.ok(QUOTA_CATEGORIES.includes('openrouter_planning'));
       assert.equal(initial.paidFallbackEnabled, false);
 
       // Fail-closed before verification.

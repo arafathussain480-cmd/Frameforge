@@ -1,4 +1,5 @@
 import { defaultQuotaGovernance, type QuotaCategory } from '../images/quotaLedger.ts';
+import { isOpenRouterConfigured, resolveOpenRouterModelChain } from './openRouterClient.ts';
 
 export interface FreeChainCandidate<T> {
   id: string;
@@ -103,6 +104,18 @@ export function describeActiveFreeTierChains(): FallbackChainDefinition[] {
       note: 'Secondary Gemini model (separate per-model quota bucket per Google AI Studio docs; verify live free RPD in your project).',
     });
   }
+  const hasOpenRouter = isOpenRouterConfigured();
+  const openRouterModels = resolveOpenRouterModelChain();
+  for (const orModel of openRouterModels) {
+    geminiSteps.push({
+      order: geminiSteps.length + 1,
+      model: orModel,
+      provider: 'openrouter-free',
+      free: true,
+      configured: hasOpenRouter,
+      note: 'Verified $0/$0 OpenRouter free-tier fallback (separate openrouter_planning quota bucket; paid routing hard-blocked).',
+    });
+  }
 
   const imageSteps: FallbackChainDefinition['steps'] = [
     {
@@ -137,13 +150,13 @@ export function describeActiveFreeTierChains(): FallbackChainDefinition[] {
     {
       job: 'story_script',
       steps: geminiSteps,
-      hasMultipleFreeModels: Boolean(secondaryGemini),
+      hasMultipleFreeModels: geminiSteps.length > 1,
       paidModelsBlocked: true,
     },
     {
       job: 'thumbnail_direction',
       steps: geminiSteps,
-      hasMultipleFreeModels: Boolean(secondaryGemini),
+      hasMultipleFreeModels: geminiSteps.length > 1,
       paidModelsBlocked: true,
     },
     {
@@ -268,7 +281,7 @@ export function isDeprecatedModelError(err: unknown): boolean {
 
 export function isInvalidOutputError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(empty response|no output|malformed json|invalid json|unexpected end of json|unexpected token)\b/i.test(msg);
+  return /\b(empty response|no output|malformed json|invalid json|unexpected end of json|unexpected token|schema validation|missing required|unusable)\b/i.test(msg);
 }
 
 export function isSwitchableFreeError(err: unknown): boolean {
@@ -449,7 +462,10 @@ export async function runFreeTierChain<T>(params: {
       };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = rawMsg.replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED]').slice(0, 320);
+      const safeMsg = rawMsg
+        .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED]')
+        .replace(/\bsk-or-[0-9A-Za-z_-]{8,}\b/g, '[REDACTED]')
+        .slice(0, 320);
 
       // Refund local reservation so failed upstream requests do not burn local quota.
       if (reservedEventId) {

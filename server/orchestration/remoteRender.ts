@@ -10,7 +10,7 @@ import { probeMediaStreams, type FullMediaProbe } from '../worker/artifactProces
 import type { EpisodeProgressRecord } from '../engines/cartoon2d/episodeProgress.ts';
 import type { EpisodeManifest } from '../engines/cartoon2d/types.ts';
 import { defaultQuotaGovernance } from '../engines/images/quotaLedger.ts';
-import { defaultMediaSettingsStore } from '../settings/mediaSettings.ts';
+import { defaultMediaSettingsStore, type ChannelMediaSettings } from '../settings/mediaSettings.ts';
 import { defaultVoiceStore } from '../engines/voice/voiceStore.ts';
 
 const execFileAsync = promisify(execFile);
@@ -54,6 +54,8 @@ export async function buildManifestWithSignedAssets(params: {
   voiceJobId?: string | null;
   appUrl: string | null;
   signedToken?: string | null;
+  mediaSettingsOverride?: ChannelMediaSettings;
+  logoFilePathOverride?: string | null;
 }): Promise<EpisodeManifest> {
   const cloned = structuredClone(params.manifest);
   const baseUrl = (params.appUrl ?? '').trim().replace(/\/+$/, '');
@@ -103,9 +105,16 @@ export async function buildManifestWithSignedAssets(params: {
   }
 
   // Attach channel subtitle & logo settings so GitHub Actions matches app Settings.
-  const media = defaultMediaSettingsStore.load();
-  const logoFilePath = defaultMediaSettingsStore.getLogoFilePath();
+  const media = params.mediaSettingsOverride ?? defaultMediaSettingsStore.load();
+  const logoFilePath =
+    params.logoFilePathOverride !== undefined
+      ? params.logoFilePathOverride
+      : defaultMediaSettingsStore.getLogoFilePath();
   const hasLogoFile = Boolean(logoFilePath && fs.existsSync(logoFilePath));
+  const resolvedCircularCrop =
+    typeof media.logo.circularCrop === 'boolean'
+      ? media.logo.circularCrop
+      : Boolean(params.manifest.mediaSettings?.logo?.circularCrop);
   cloned.mediaSettings = {
     subtitles: {
       enabled: media.subtitles.enabled,
@@ -117,6 +126,7 @@ export async function buildManifestWithSignedAssets(params: {
       position: media.logo.position,
       size: media.logo.size,
       opacity: media.logo.opacity,
+      circularCrop: resolvedCircularCrop,
       filename: media.logo.logo?.filename ?? null,
       mimeType: media.logo.logo?.mimeType ?? null,
       logoUrl:

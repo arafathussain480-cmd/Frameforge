@@ -28,6 +28,7 @@ export interface LogoSettings {
   position: LogoPosition;
   size: LogoSize;
   opacity: number; // 0.15 .. 1.0
+  circularCrop?: boolean;
   logo: ChannelLogoMetadata | null;
 }
 
@@ -61,6 +62,7 @@ export function getDefaultMediaSettings(): ChannelMediaSettings {
       position: 'top_right',
       size: 'small',
       opacity: 0.75,
+      circularCrop: false,
       logo: null,
     },
     policy: {
@@ -164,6 +166,10 @@ export class ChannelMediaSettingsStore {
           position: normalizeLogoPosition(raw.logo?.position, defaults.logo.position),
           size: normalizeLogoSize(raw.logo?.size, defaults.logo.size),
           opacity: clampOpacity(raw.logo?.opacity, defaults.logo.opacity),
+          circularCrop:
+            typeof raw.logo?.circularCrop === 'boolean'
+              ? raw.logo.circularCrop
+              : defaults.logo.circularCrop,
           logo: raw.logo?.logo ?? null,
         },
         policy: {
@@ -215,6 +221,10 @@ export class ChannelMediaSettingsStore {
         size: normalizeLogoSize(patch.logo?.size, cur.logo.size),
         opacity:
           patch.logo?.opacity !== undefined ? clampOpacity(patch.logo.opacity, cur.logo.opacity) : cur.logo.opacity,
+        circularCrop:
+          typeof patch.logo?.circularCrop === 'boolean'
+            ? patch.logo.circularCrop
+            : cur.logo.circularCrop,
         logo: cur.logo.logo,
       },
       policy: {
@@ -246,6 +256,7 @@ export class ChannelMediaSettingsStore {
     position?: unknown;
     size?: unknown;
     opacity?: unknown;
+    circularCrop?: unknown;
   }): { ok: true; settings: ChannelMediaSettings; filePath: string } | { ok: false; error: string } {
     if (!input.data || input.data.length === 0) {
       return { ok: false, error: 'Uploaded file is empty. Please choose a PNG, JPEG, or WebP logo image.' };
@@ -314,6 +325,8 @@ export class ChannelMediaSettingsStore {
         position: input.position !== undefined ? normalizeLogoPosition(input.position, cur.logo.position) : cur.logo.position,
         size: input.size !== undefined ? normalizeLogoSize(input.size, cur.logo.size) : cur.logo.size,
         opacity: input.opacity !== undefined ? clampOpacity(input.opacity, cur.logo.opacity) : cur.logo.opacity,
+        circularCrop:
+          typeof input.circularCrop === 'boolean' ? input.circularCrop : cur.logo.circularCrop,
         logo: {
           filename,
           originalName: sanitizeLogoOriginalName(input.originalName),

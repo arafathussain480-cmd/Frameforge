@@ -504,6 +504,7 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
             position: ['top_right', 'top_left', 'bottom_right', 'bottom_left'].includes(mSettings.logo.position) ? mSettings.logo.position : localSettings.logo.position,
             size: ['small', 'medium', 'large'].includes(mSettings.logo.size) ? mSettings.logo.size : localSettings.logo.size,
             opacity: Number.isFinite(Number(mSettings.logo.opacity)) ? Math.max(0.15, Math.min(1.0, Number(mSettings.logo.opacity))) : localSettings.logo.opacity,
+            circularCrop: typeof mSettings.logo.circularCrop === 'boolean' ? mSettings.logo.circularCrop : Boolean(localSettings.logo.circularCrop),
             logo: localSettings.logo.logo,
           }
         : localSettings.logo,

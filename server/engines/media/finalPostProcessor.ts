@@ -89,6 +89,7 @@ function computeConfigHash(params: {
         logoPosition: params.logoSettings.position,
         logoSize: params.logoSettings.size,
         logoOpacity: params.logoSettings.opacity,
+        logoCircularCrop: Boolean(params.logoSettings.circularCrop),
       }),
     )
     .digest('hex')
@@ -215,7 +216,10 @@ export async function applyFinalSubtitlesAndLogo(params: {
     const opacity = Math.max(0.15, Math.min(1.0, params.logoSettings.opacity));
     const coords = overlayCoords(params.logoSettings.position, marginPx);
     const sep = filterComplex ? ';' : '';
-    filterComplex += `${sep}[1:v]scale=${targetLogoW}:-1,format=rgba,colorchannelmixer=aa=${opacity.toFixed(2)}[logo];${lastVideoLabel}[logo]overlay=${coords}:format=auto[vout]`;
+    const logoChain = params.logoSettings.circularCrop
+      ? `scale=${targetLogoW}:${targetLogoW}:force_original_aspect_ratio=increase,crop=${targetLogoW}:${targetLogoW},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(hypot(X-W/2,Y-H/2),min(W,H)/2),alpha(X,Y),0)',colorchannelmixer=aa=${opacity.toFixed(2)}`
+      : `scale=${targetLogoW}:-1,format=rgba,colorchannelmixer=aa=${opacity.toFixed(2)}`;
+    filterComplex += `${sep}[1:v]${logoChain}[logo];${lastVideoLabel}[logo]overlay=${coords}:format=auto[vout]`;
     lastVideoLabel = '[vout]';
   }
 

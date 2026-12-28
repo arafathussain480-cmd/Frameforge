@@ -152,6 +152,7 @@ export interface EpisodeManifest {
       position: 'top_right' | 'top_left' | 'bottom_right' | 'bottom_left';
       size: 'small' | 'medium' | 'large';
       opacity: number;
+      circularCrop?: boolean;
       logoUrl?: string | null;
       filename?: string | null;
       mimeType?: 'image/png' | 'image/jpeg' | 'image/webp' | null;

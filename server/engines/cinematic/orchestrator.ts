@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { resolveGeminiFallbackModel, runFreeTierChain } from '../fallback/freeTierChain.ts';
+import {
+  callOpenRouterChatJson,
+  normalizeOpenRouterKey,
+  parseAndValidateJsonObject,
+  redactOpenRouterSecrets,
+  resolveOpenRouterModelChain,
+} from '../fallback/openRouterClient.ts';
 import { getCinematicProvider } from './providers.ts';
 import {
   DEFAULT_CINEMATIC_LANGUAGE,
@@ -113,17 +120,32 @@ const CINEMATIC_PLAN_SCHEMA = {
  * character continuity sheets + lighting bible). Strictly separated from the 2D Synfig pipeline
  * and never triggers paid video generation calls without explicit admin approval.
  */
-export async function planCinematicProject(input: {
-  prompt: string;
-  providerId?: CinematicProviderId;
-  aspectRatio?: '16:9' | '9:16';
-  language?: SupportedVoiceLanguage;
-  targetDurationSeconds?: number;
-  settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
-}): Promise<CinematicProjectManifest> {
+export interface PlanCinematicOptions {
+  enforceQuota?: boolean;
+  openRouterFetch?: typeof fetch;
+  openRouterApiKey?: string;
+  geminiClientOverride?: Pick<GoogleGenAI, 'interactions'>;
+  timeoutMs?: number;
+}
+
+export async function planCinematicProject(
+  input: {
+    prompt: string;
+    providerId?: CinematicProviderId;
+    aspectRatio?: '16:9' | '9:16';
+    language?: SupportedVoiceLanguage;
+    targetDurationSeconds?: number;
+    settings: { paidApiCallsEnabled: boolean; freeFirstOnly: boolean };
+  },
+  options: PlanCinematicOptions = {},
+): Promise<CinematicProjectManifest> {
   const apiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  const openRouterKey = normalizeOpenRouterKey(options.openRouterApiKey ?? process.env.OPENROUTER_API_KEY);
+  const hasGemini = Boolean(apiKey || options.geminiClientOverride);
+  const hasOpenRouter = Boolean(openRouterKey);
+
+  if (!hasGemini && !hasOpenRouter) {
+    throw new Error('Neither GEMINI_API_KEY nor OPENROUTER_API_KEY is configured on the server.');
   }
 
   const providerId: CinematicProviderId = input.providerId ?? 'runway-api';
@@ -143,6 +165,7 @@ export async function planCinematicProject(input: {
 
   const primaryModel = 'gemini-helium';
   const secondaryModel = resolveGeminiFallbackModel();
+  const openRouterModels = resolveOpenRouterModelChain();
   const sysInstr = [
     'You are a live-action cinematographer and continuity supervisor planning a photorealistic video sequence (NOT cartoon, NOT anime, NOT 3D animation, NOT Blender).',
     'Return structured JSON with a film-wide lightingBible, colorPalette, realistic human character continuity anchors (exact wardrobe, age, hair, distinctive traits, lighting), camera lens specifications (e.g., 35mm, 50mm anamorphic), natural camera movement, and concise shot prompts.',
@@ -156,71 +179,101 @@ export async function planCinematicProject(input: {
     `Target duration: ${targetSec}s across ~${shotCount} shots.`,
   ].join('\n');
 
-  const parseAndValidate = (outputText: string | undefined): Record<string, unknown> => {
-    const text = outputText?.trim();
-    if (!text) {
-      throw new Error('Cinematic planner returned an empty response.');
+  const validateCinematicObject = (obj: Record<string, unknown>): Record<string, unknown> => {
+    const shots = Array.isArray(obj.shots) ? obj.shots : [];
+    const chars = Array.isArray(obj.characters) ? obj.characters : [];
+    if (shots.length === 0 || chars.length === 0) {
+      throw new Error('missing required characters or shots array.');
     }
-    const obj = JSON.parse(text) as unknown;
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-      throw new Error('Cinematic planner returned malformed JSON object.');
-    }
-    return obj as Record<string, unknown>;
+    return obj;
   };
+
+  const client = options.geminiClientOverride ?? getAiClient();
+  const geminiCandidates = [
+    {
+      id: 'gemini-primary',
+      label: `Primary Gemini (${primaryModel})`,
+      provider: 'google-gemini-api',
+      model: primaryModel,
+      requiresPaidCredits: false,
+      quotaCategory: 'gemini_planning' as const,
+      available: hasGemini,
+      unavailableReason: hasGemini ? undefined : 'GEMINI_API_KEY not configured.',
+      execute: async () => {
+        const resp = await client.interactions.create({
+          model: primaryModel,
+          system_instruction: sysInstr,
+          input: userInput,
+          response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
+          store: false,
+        });
+        return parseAndValidateJsonObject(resp.output_text, `Gemini (${primaryModel})`, validateCinematicObject);
+      },
+    },
+    ...(secondaryModel && secondaryModel !== primaryModel
+      ? [
+          {
+            id: 'gemini-secondary',
+            label: `Secondary Gemini (${secondaryModel})`,
+            provider: 'google-gemini-api',
+            model: secondaryModel,
+            requiresPaidCredits: false,
+            quotaCategory: 'gemini_planning' as const,
+            available: hasGemini,
+            unavailableReason: hasGemini ? undefined : 'GEMINI_API_KEY not configured.',
+            execute: async () => {
+              const resp = await client.interactions.create({
+                model: secondaryModel,
+                system_instruction: sysInstr,
+                input: userInput,
+                response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
+                store: false,
+              });
+              return parseAndValidateJsonObject(resp.output_text, `Gemini (${secondaryModel})`, validateCinematicObject);
+            },
+          },
+        ]
+      : []),
+  ];
+
+  const openRouterCandidates = openRouterModels.map((modelId, idx) => ({
+    id: `openrouter-${idx + 1}`,
+    label: `OpenRouter Free (${modelId})`,
+    provider: 'openrouter-free',
+    model: modelId,
+    requiresPaidCredits: false,
+    quotaCategory: 'openrouter_planning' as const,
+    available: hasOpenRouter,
+    unavailableReason: hasOpenRouter ? undefined : 'OPENROUTER_API_KEY not configured.',
+    execute: async () => {
+      const res = await callOpenRouterChatJson<Record<string, unknown>>({
+        model: modelId,
+        systemInstruction: sysInstr,
+        userPrompt: userInput,
+        schemaHint: CINEMATIC_PLAN_SCHEMA,
+        label: `OpenRouter (${modelId})`,
+        apiKey: openRouterKey,
+        timeoutMs: options.timeoutMs,
+        fetchImpl: options.openRouterFetch,
+        validator: validateCinematicObject,
+      });
+      return res.value;
+    },
+  }));
 
   const chainRes = await runFreeTierChain<Record<string, unknown>>({
     job: 'story_script',
-    candidates: [
-      {
-        id: 'gemini-primary',
-        label: `Primary Gemini (${primaryModel})`,
-        provider: 'google-gemini-api',
-        model: primaryModel,
-        requiresPaidCredits: false,
-        quotaCategory: 'gemini_planning',
-        available: Boolean(apiKey),
-        unavailableReason: apiKey ? undefined : 'GEMINI_API_KEY not configured.',
-        execute: async () => {
-          const resp = await getAiClient().interactions.create({
-            model: primaryModel,
-            system_instruction: sysInstr,
-            input: userInput,
-            response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
-            store: false,
-          });
-          return parseAndValidate(resp.output_text);
-        },
-      },
-      ...(secondaryModel
-        ? [
-            {
-              id: 'gemini-secondary',
-              label: `Secondary Gemini (${secondaryModel})`,
-              provider: 'google-gemini-api',
-              model: secondaryModel,
-              requiresPaidCredits: false,
-              quotaCategory: 'gemini_planning' as const,
-              available: Boolean(apiKey),
-              unavailableReason: apiKey ? undefined : 'GEMINI_API_KEY not configured.',
-              execute: async () => {
-                const resp = await getAiClient().interactions.create({
-                  model: secondaryModel,
-                  system_instruction: sysInstr,
-                  input: userInput,
-                  response_format: { type: 'text', mime_type: 'application/json', schema: CINEMATIC_PLAN_SCHEMA },
-                  store: false,
-                });
-                return parseAndValidate(resp.output_text);
-              },
-            },
-          ]
-        : []),
-    ],
-    enforceQuota: true,
+    candidates: [...geminiCandidates, ...openRouterCandidates],
+    enforceQuota: options.enforceQuota !== false,
   });
 
   if (!chainRes.ok || !chainRes.value) {
-    throw new Error(redactKey(chainRes.error ?? 'Cinematic planner failed across all free models.', apiKey));
+    throw new Error(
+      redactOpenRouterSecrets(
+        redactKey(chainRes.error ?? 'Cinematic planner failed across all free models.', apiKey),
+        openRouterKey,
+      ),
+    );
   }
 
   const parsed = chainRes.value;

@@ -1,5 +1,12 @@
 import { GoogleGenAI } from '@google/genai';
 import { resolveGeminiFallbackModel, runFreeTierChain } from '../fallback/freeTierChain.ts';
+import {
+  callOpenRouterChatJson,
+  normalizeOpenRouterKey,
+  parseAndValidateJsonObject,
+  redactOpenRouterSecrets,
+  resolveOpenRouterModelChain,
+} from '../fallback/openRouterClient.ts';
 import type { ThumbnailConcept, ThumbnailStyle } from './types.ts';
 
 function normalizeGeminiKey(raw?: string): string {
@@ -73,16 +80,31 @@ function sanitizeTextFreePrompt(prompt: string, style: ThumbnailStyle): string {
     : `${stylePrefix} ${combined}`.slice(0, 1800);
 }
 
-export async function planThumbnailConcept(params: {
-  title: string;
-  prompt: string;
-  synopsis?: string;
-  style?: ThumbnailStyle;
-  brandLabel?: string;
-}): Promise<ThumbnailConcept> {
+export interface PlanThumbnailOptions {
+  enforceQuota?: boolean;
+  openRouterFetch?: typeof fetch;
+  openRouterApiKey?: string;
+  geminiClientOverride?: Pick<GoogleGenAI, 'interactions'>;
+  timeoutMs?: number;
+}
+
+export async function planThumbnailConcept(
+  params: {
+    title: string;
+    prompt: string;
+    synopsis?: string;
+    style?: ThumbnailStyle;
+    brandLabel?: string;
+  },
+  options: PlanThumbnailOptions = {},
+): Promise<ThumbnailConcept> {
   const apiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  const openRouterKey = normalizeOpenRouterKey(options.openRouterApiKey ?? process.env.OPENROUTER_API_KEY);
+  const hasGemini = Boolean(apiKey || options.geminiClientOverride);
+  const hasOpenRouter = Boolean(openRouterKey);
+
+  if (!hasGemini && !hasOpenRouter) {
+    throw new Error('Neither GEMINI_API_KEY nor OPENROUTER_API_KEY is configured on the server.');
   }
 
   const style: ThumbnailStyle = params.style === '2d_cartoon' ? '2d_cartoon' : 'realistic_cinematic';
@@ -93,6 +115,7 @@ export async function planThumbnailConcept(params: {
 
   const primaryModel = 'gemini-helium';
   const secondaryModel = resolveGeminiFallbackModel();
+  const openRouterModels = resolveOpenRouterModelChain();
   const sysInstr = [
     styleInstruction,
     'Analyze the episode title and story prompt to design a 16:9 thumbnail concept with clear focal subject separation, negative space on one side for a headline overlay, expressive emotional direction, a punchy short headline, and SEO metadata.',
@@ -108,83 +131,124 @@ export async function planThumbnailConcept(params: {
     .filter(Boolean)
     .join('\n');
 
-  const chainRes = await runFreeTierChain({
-    job: 'thumbnail_direction',
-    candidates: [
-      {
-        id: 'gemini-primary',
-        label: `Primary Gemini (${primaryModel})`,
-        provider: 'google-gemini-api',
-        model: primaryModel,
-        requiresPaidCredits: false,
-        quotaCategory: 'gemini_planning',
-        available: true,
-        execute: () =>
-          getAiClient().interactions.create({
-            model: primaryModel,
-            system_instruction: sysInstr,
-            input: userInput,
-            response_format: { type: 'text', mime_type: 'application/json', schema: THUMBNAIL_CONCEPT_SCHEMA },
-            store: false,
-          }),
+  const validateConceptObject = (parsed: Record<string, unknown>): ThumbnailConcept => {
+    const rawTitle = String(parsed.title ?? '').trim();
+    const rawHeadline = String(parsed.headline ?? '').trim();
+    if (!rawTitle && !rawHeadline) {
+      throw new Error('missing required title/headline fields.');
+    }
+    const rawImagePrompt = String(
+      parsed.imagePrompt ??
+        (style === '2d_cartoon'
+          ? 'Vibrant 2D cartoon 16:9 key art scene with expressive hero on the right and clean background gradient on the left'
+          : 'Photorealistic cinematic 16:9 movie scene with dramatic rim lighting and clean negative space on the left'),
+    );
+    return {
+      title: String(parsed.title ?? params.title).slice(0, 120),
+      headline: String(parsed.headline ?? 'Watch Now').slice(0, 50),
+      subjectAndComposition: String(parsed.subjectAndComposition ?? '').slice(0, 300),
+      facialExpressionAndEmotion: String(parsed.facialExpressionAndEmotion ?? '').slice(0, 200),
+      lightingAndEnvironment: String(parsed.lightingAndEnvironment ?? '').slice(0, 250),
+      imagePrompt: sanitizeTextFreePrompt(rawImagePrompt, style),
+      seoTitle: String(parsed.seoTitle ?? params.title).slice(0, 100),
+      seoDescription: String(parsed.seoDescription ?? params.prompt).slice(0, 300),
+      keywords: Array.isArray(parsed.keywords)
+        ? parsed.keywords.map(String).slice(0, 15)
+        : style === '2d_cartoon'
+          ? ['FrameForge', '2D Animation']
+          : ['FrameForge', 'Cinematic'],
+      style,
+      brandLabel: (params.brandLabel ?? 'FRAMEFORGE').trim().slice(0, 32) || 'FRAMEFORGE',
+    };
+  };
+
+  const client = options.geminiClientOverride ?? getAiClient();
+  const geminiCandidates = [
+    {
+      id: 'gemini-primary',
+      label: `Primary Gemini (${primaryModel})`,
+      provider: 'google-gemini-api',
+      model: primaryModel,
+      requiresPaidCredits: false,
+      quotaCategory: 'gemini_planning' as const,
+      available: hasGemini,
+      unavailableReason: hasGemini ? undefined : 'GEMINI_API_KEY not configured.',
+      execute: async (): Promise<ThumbnailConcept> => {
+        const resp = await client.interactions.create({
+          model: primaryModel,
+          system_instruction: sysInstr,
+          input: userInput,
+          response_format: { type: 'text', mime_type: 'application/json', schema: THUMBNAIL_CONCEPT_SCHEMA },
+          store: false,
+        });
+        return parseAndValidateJsonObject(resp.output_text, `Gemini (${primaryModel})`, validateConceptObject);
       },
-      ...(secondaryModel
-        ? [
-            {
-              id: 'gemini-secondary',
-              label: `Secondary Gemini (${secondaryModel})`,
-              provider: 'google-gemini-api',
-              model: secondaryModel,
-              requiresPaidCredits: false,
-              quotaCategory: 'gemini_planning' as const,
-              available: true,
-              execute: () =>
-                getAiClient().interactions.create({
-                  model: secondaryModel,
-                  system_instruction: sysInstr,
-                  input: userInput,
-                  response_format: { type: 'text', mime_type: 'application/json', schema: THUMBNAIL_CONCEPT_SCHEMA },
-                  store: false,
-                }),
+    },
+    ...(secondaryModel && secondaryModel !== primaryModel
+      ? [
+          {
+            id: 'gemini-secondary',
+            label: `Secondary Gemini (${secondaryModel})`,
+            provider: 'google-gemini-api',
+            model: secondaryModel,
+            requiresPaidCredits: false,
+            quotaCategory: 'gemini_planning' as const,
+            available: hasGemini,
+            unavailableReason: hasGemini ? undefined : 'GEMINI_API_KEY not configured.',
+            execute: async (): Promise<ThumbnailConcept> => {
+              const resp = await client.interactions.create({
+                model: secondaryModel,
+                system_instruction: sysInstr,
+                input: userInput,
+                response_format: { type: 'text', mime_type: 'application/json', schema: THUMBNAIL_CONCEPT_SCHEMA },
+                store: false,
+              });
+              return parseAndValidateJsonObject(resp.output_text, `Gemini (${secondaryModel})`, validateConceptObject);
             },
-          ]
-        : []),
-    ],
-    enforceQuota: true,
+          },
+        ]
+      : []),
+  ];
+
+  const openRouterCandidates = openRouterModels.map((modelId, idx) => ({
+    id: `openrouter-${idx + 1}`,
+    label: `OpenRouter Free (${modelId})`,
+    provider: 'openrouter-free',
+    model: modelId,
+    requiresPaidCredits: false,
+    quotaCategory: 'openrouter_planning' as const,
+    available: hasOpenRouter,
+    unavailableReason: hasOpenRouter ? undefined : 'OPENROUTER_API_KEY not configured.',
+    execute: async (): Promise<ThumbnailConcept> => {
+      const res = await callOpenRouterChatJson<ThumbnailConcept>({
+        model: modelId,
+        systemInstruction: sysInstr,
+        userPrompt: userInput,
+        schemaHint: THUMBNAIL_CONCEPT_SCHEMA,
+        label: `OpenRouter (${modelId})`,
+        apiKey: openRouterKey,
+        timeoutMs: options.timeoutMs,
+        fetchImpl: options.openRouterFetch,
+        validator: validateConceptObject,
+      });
+      return res.value;
+    },
+  }));
+
+  const chainRes = await runFreeTierChain<ThumbnailConcept>({
+    job: 'thumbnail_direction',
+    candidates: [...geminiCandidates, ...openRouterCandidates],
+    enforceQuota: options.enforceQuota !== false,
   });
 
   if (!chainRes.ok || !chainRes.value) {
-    throw new Error(chainRes.error ?? 'Gemini Thumbnail Director failed across all free models.');
+    throw new Error(
+      redactOpenRouterSecrets(
+        chainRes.error ?? 'Thumbnail Director failed across all free models.',
+        openRouterKey || apiKey,
+      ),
+    );
   }
 
-  const text = chainRes.value.output_text?.trim();
-  if (!text) {
-    throw new Error('Gemini Thumbnail Director returned an empty response.');
-  }
-
-  const parsed = JSON.parse(text) as Record<string, unknown>;
-  const rawImagePrompt = String(
-    parsed.imagePrompt ??
-      (style === '2d_cartoon'
-        ? 'Vibrant 2D cartoon 16:9 key art scene with expressive hero on the right and clean background gradient on the left'
-        : 'Photorealistic cinematic 16:9 movie scene with dramatic rim lighting and clean negative space on the left'),
-  );
-
-  return {
-    title: String(parsed.title ?? params.title).slice(0, 120),
-    headline: String(parsed.headline ?? 'Watch Now').slice(0, 50),
-    subjectAndComposition: String(parsed.subjectAndComposition ?? '').slice(0, 300),
-    facialExpressionAndEmotion: String(parsed.facialExpressionAndEmotion ?? '').slice(0, 200),
-    lightingAndEnvironment: String(parsed.lightingAndEnvironment ?? '').slice(0, 250),
-    imagePrompt: sanitizeTextFreePrompt(rawImagePrompt, style),
-    seoTitle: String(parsed.seoTitle ?? params.title).slice(0, 100),
-    seoDescription: String(parsed.seoDescription ?? params.prompt).slice(0, 300),
-    keywords: Array.isArray(parsed.keywords)
-      ? parsed.keywords.map(String).slice(0, 15)
-      : style === '2d_cartoon'
-        ? ['FrameForge', '2D Animation']
-        : ['FrameForge', 'Cinematic'],
-    style,
-    brandLabel: (params.brandLabel ?? 'FRAMEFORGE').trim().slice(0, 32) || 'FRAMEFORGE',
-  };
+  return chainRes.value;
 }

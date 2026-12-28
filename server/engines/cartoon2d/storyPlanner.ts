@@ -8,6 +8,13 @@ import {
   type SupportedVoiceLanguage,
 } from '../voiceLanguage.ts';
 import { resolveGeminiFallbackModel, runFreeTierChain } from '../fallback/freeTierChain.ts';
+import {
+  callOpenRouterChatJson,
+  normalizeOpenRouterKey,
+  parseAndValidateJsonObject,
+  redactOpenRouterSecrets,
+  resolveOpenRouterModelChain,
+} from '../fallback/openRouterClient.ts';
 import type {
   BackgroundPreset,
   CameraMoveType,
@@ -379,16 +386,32 @@ function normalizeManifest(
   };
 }
 
+export interface PlanEpisodeOptions {
+  enforceQuota?: boolean;
+  openRouterFetch?: typeof fetch;
+  openRouterApiKey?: string;
+  geminiClientOverride?: Pick<GoogleGenAI, 'interactions'>;
+  timeoutMs?: number;
+}
+
 /**
- * Uses server-side Gemini (`gemini-helium`) via the Interactions API to plan a genuine
- * multi-scene 2D cartoon episode (story arc, consistent character rigs, dialogue, camera
- * moves, transitions, and music/SFX cues). Never fakes output if GEMINI_API_KEY fails.
+ * Uses server-side Gemini (`gemini-helium` -> `secondaryGemini`) as primary when configured,
+ * and falls back independently to verified $0/$0 OpenRouter free models (separate quota bucket).
+ * Never fakes output if all configured free providers fail.
  */
-export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise<EpisodeManifest> {
+export async function planCartoonEpisodeWithAi(
+  input: PlanEpisodeInput,
+  options: PlanEpisodeOptions = {},
+): Promise<EpisodeManifest> {
   const apiKey = normalizeGeminiKey(process.env.GEMINI_API_KEY);
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  const openRouterKey = normalizeOpenRouterKey(options.openRouterApiKey ?? process.env.OPENROUTER_API_KEY);
+  const hasGemini = Boolean(apiKey || options.geminiClientOverride);
+  const hasOpenRouter = Boolean(openRouterKey);
+
+  if (!hasGemini && !hasOpenRouter) {
+    throw new Error('Neither GEMINI_API_KEY nor OPENROUTER_API_KEY is configured on the server.');
   }
+
   const targetSec = Math.max(15, Math.min(1800, Math.round(input.targetDurationSeconds ?? 600)));
   const sceneCount = input.sceneCount ?? Math.max(2, Math.min(24, Math.round(targetSec / 35)));
   const language = normalizeVoiceLanguage(input.language ?? DEFAULT_CARTOON_LANGUAGE, '2d_cartoon');
@@ -418,9 +441,20 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
     'Ensure character IDs in scenes exactly match character IDs defined in the characters array.',
   ].join('\n');
 
+  const validateEpisodeObject = (parsed: Record<string, unknown>): EpisodeManifest => {
+    const manifest = normalizeManifest(parsed, input);
+    if (manifest.scenes.length === 0 || manifest.characters.length === 0) {
+      throw new Error('AI planner did not generate usable characters and scenes.');
+    }
+    return manifest;
+  };
+
+  const client = options.geminiClientOverride ?? getAiClient();
   const primaryModel = 'gemini-helium';
   const secondaryModel = resolveGeminiFallbackModel();
-  const candidates = [
+  const openRouterModels = resolveOpenRouterModelChain();
+
+  const geminiCandidates = [
     {
       id: 'gemini-primary',
       label: `Primary Gemini (${primaryModel})`,
@@ -428,9 +462,10 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
       model: primaryModel,
       requiresPaidCredits: false,
       quotaCategory: 'gemini_planning' as const,
-      available: true,
-      execute: async () =>
-        getAiClient().interactions.create({
+      available: hasGemini,
+      unavailableReason: hasGemini ? undefined : 'GEMINI_API_KEY not configured.',
+      execute: async (): Promise<EpisodeManifest> => {
+        const resp = await client.interactions.create({
           model: primaryModel,
           system_instruction: systemInstruction,
           input: userPrompt,
@@ -440,9 +475,11 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
             schema: EPISODE_PLAN_SCHEMA,
           },
           store: false,
-        }),
+        });
+        return parseAndValidateJsonObject(resp.output_text, `Gemini (${primaryModel})`, validateEpisodeObject);
+      },
     },
-    ...(secondaryModel
+    ...(secondaryModel && secondaryModel !== primaryModel
       ? [
           {
             id: 'gemini-secondary',
@@ -451,9 +488,10 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
             model: secondaryModel,
             requiresPaidCredits: false,
             quotaCategory: 'gemini_planning' as const,
-            available: true,
-            execute: async () =>
-              getAiClient().interactions.create({
+            available: hasGemini,
+            unavailableReason: hasGemini ? undefined : 'GEMINI_API_KEY not configured.',
+            execute: async (): Promise<EpisodeManifest> => {
+              const resp = await client.interactions.create({
                 model: secondaryModel,
                 system_instruction: systemInstruction,
                 input: userPrompt,
@@ -463,37 +501,53 @@ export async function planCartoonEpisodeWithAi(input: PlanEpisodeInput): Promise
                   schema: EPISODE_PLAN_SCHEMA,
                 },
                 store: false,
-              }),
+              });
+              return parseAndValidateJsonObject(resp.output_text, `Gemini (${secondaryModel})`, validateEpisodeObject);
+            },
           },
         ]
       : []),
   ];
 
-  const chainRes = await runFreeTierChain({
+  const openRouterCandidates = openRouterModels.map((modelId, idx) => ({
+    id: `openrouter-${idx + 1}`,
+    label: `OpenRouter Free (${modelId})`,
+    provider: 'openrouter-free',
+    model: modelId,
+    requiresPaidCredits: false,
+    quotaCategory: 'openrouter_planning' as const,
+    available: hasOpenRouter,
+    unavailableReason: hasOpenRouter ? undefined : 'OPENROUTER_API_KEY not configured.',
+    execute: async (): Promise<EpisodeManifest> => {
+      const res = await callOpenRouterChatJson<EpisodeManifest>({
+        model: modelId,
+        systemInstruction,
+        userPrompt,
+        schemaHint: EPISODE_PLAN_SCHEMA,
+        label: `OpenRouter (${modelId})`,
+        apiKey: openRouterKey,
+        timeoutMs: options.timeoutMs,
+        fetchImpl: options.openRouterFetch,
+        validator: validateEpisodeObject,
+      });
+      return res.value;
+    },
+  }));
+
+  const chainRes = await runFreeTierChain<EpisodeManifest>({
     job: 'story_script',
-    candidates,
-    enforceQuota: true,
+    candidates: [...geminiCandidates, ...openRouterCandidates],
+    enforceQuota: options.enforceQuota !== false,
   });
 
   if (!chainRes.ok || !chainRes.value) {
-    throw new Error(chainRes.error ?? 'AI planner failed across all free models.');
+    throw new Error(
+      redactOpenRouterSecrets(
+        chainRes.error ?? 'AI planner failed across all free models.',
+        openRouterKey || apiKey,
+      ),
+    );
   }
 
-  const text = chainRes.value.output_text?.trim();
-  if (!text) {
-    throw new Error('AI planner returned an empty response.');
-  }
-
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    throw new Error('AI planner returned malformed JSON.');
-  }
-
-  const manifest = normalizeManifest(parsed, input);
-  if (manifest.scenes.length === 0 || manifest.characters.length === 0) {
-    throw new Error('AI planner did not generate usable characters and scenes.');
-  }
-  return manifest;
+  return chainRes.value;
 }
