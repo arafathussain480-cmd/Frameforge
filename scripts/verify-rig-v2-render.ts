@@ -21,6 +21,7 @@ import {
   createRigV1CompatibilityManifest,
   createRigV2VerificationManifest,
 } from '../tests/fixtures/rig-v2-verification-manifest.ts';
+import { CartoonAssetPipeline } from '../server/engines/cartoon2d/assetPipeline.ts';
 
 interface CliArgs {
   outDir: string;
@@ -517,31 +518,43 @@ async function main(): Promise<void> {
     notes.push('Synfig CLI is not installed in this environment; only .sif generation and XML syntax validation ran.');
   }
 
-  const v2Report = args.only === 'both' || args.only === 'v2'
-    ? await runSuite({
-        suite: 'v2',
-        compilerVersion: 'synfig-rig-v2',
-        manifest: createRigV2VerificationManifest(),
-        outDir,
-        synfigAvailable: synfigProbe.available,
-        ffmpegAvailable: ffmpegProbe.available,
-        python3Available: python3Probe.available,
-        logPath,
-      })
-    : null;
+  const pipeline = new CartoonAssetPipeline({
+    cacheRootDir: path.join(outDir, 'cache'),
+    syncCloudinary: false,
+    enableOptionalFlux: false,
+  });
 
-  const v1Report = args.only === 'both' || args.only === 'v1'
-    ? await runSuite({
-        suite: 'v1',
-        compilerVersion: 'synfig-rig-v1',
-        manifest: createRigV1CompatibilityManifest(),
-        outDir,
-        synfigAvailable: synfigProbe.available,
-        ffmpegAvailable: ffmpegProbe.available,
-        python3Available: python3Probe.available,
-        logPath,
-      })
-    : null;
+  let v2Report: SuiteVerificationReport | null = null;
+  if (args.only === 'both' || args.only === 'v2') {
+    const v2Manifest = createRigV2VerificationManifest();
+    await pipeline.prepareEpisodeAssets(v2Manifest);
+    v2Report = await runSuite({
+      suite: 'v2',
+      compilerVersion: 'synfig-rig-v2',
+      manifest: v2Manifest,
+      outDir,
+      synfigAvailable: synfigProbe.available,
+      ffmpegAvailable: ffmpegProbe.available,
+      python3Available: python3Probe.available,
+      logPath,
+    });
+  }
+
+  let v1Report: SuiteVerificationReport | null = null;
+  if (args.only === 'both' || args.only === 'v1') {
+    const v1Manifest = createRigV1CompatibilityManifest();
+    await pipeline.prepareEpisodeAssets(v1Manifest);
+    v1Report = await runSuite({
+      suite: 'v1',
+      compilerVersion: 'synfig-rig-v1',
+      manifest: v1Manifest,
+      outDir,
+      synfigAvailable: synfigProbe.available,
+      ffmpegAvailable: ffmpegProbe.available,
+      python3Available: python3Probe.available,
+      logPath,
+    });
+  }
 
   const report: FullVerificationReport = {
     schemaVersion: 1,
