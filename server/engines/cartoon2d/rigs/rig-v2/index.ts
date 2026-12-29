@@ -141,8 +141,7 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
     case 'left_forearm':
     case 'right_forearm': {
       const sleeve = part.includes('upper_arm');
-      const isLeft = part.startsWith('left');
-      art = `<path d="M${isLeft ? 165 : 347} 40 Q${isLeft ? 60 : 452} 110 ${isLeft ? 130 : 382} 210 L${isLeft ? 160 : 352} 470 Q256 495 ${isLeft ? 200 : 312} 465 L${isLeft ? 205 : 307} 210 Q${isLeft ? 205 : 307} 90 ${isLeft ? 165 : 347} 40Z" fill="${sleeve ? shirt : skin}" stroke="${sleeve ? shirtShade : shadow}" stroke-width="11"/><path d="M${isLeft ? 185 : 327} 90 Q${isLeft ? 135 : 377} 220 ${isLeft ? 185 : 327} 420" fill="none" stroke="${sleeve ? shirtLight : light}" stroke-width="12" opacity=".45"/>`;
+      art = `<path d="M256 38 C190 38 166 108 184 190 L205 465 Q256 495 307 465 L328 190 C346 108 322 38 256 38Z" fill="${sleeve ? shirt : skin}" stroke="${sleeve ? shirtShade : shadow}" stroke-width="11" stroke-linejoin="round"/><path d="M216 92 Q192 220 226 420 M296 92 Q320 220 286 420" fill="none" stroke="${sleeve ? shirtLight : light}" stroke-width="12" opacity=".45"/><path d="M205 445 Q256 470 307 445" fill="none" stroke="${sleeve ? shirtShade : shadow}" stroke-width="8" opacity=".55"/>`;
       break;
     }
     case 'left_thigh':
