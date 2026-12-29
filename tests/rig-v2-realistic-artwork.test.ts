@@ -125,7 +125,7 @@ async function main() {
     const alternateFront = alternatePack.manifest.views.front as Record<string, string>;
     assert.match(fs.readFileSync(alternateFront.eyes, 'utf8'), /ellipse/);
     assert.match(fs.readFileSync(alternateFront.torso, 'utf8'), /M118 76|M226 114/, 'Hoodie torso must include its body and drawstrings');
-    assert.match(fs.readFileSync(alternateFront.left_foot, 'utf8'), /M155 70/);
+    assert.match(fs.readFileSync(alternateFront.left_foot, 'utf8'), /M128 96/, 'Boot footwear must use the tall boot silhouette');
 
     const scene = makeScene();
     const episode = {
