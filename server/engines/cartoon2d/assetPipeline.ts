@@ -4,91 +4,40 @@ import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { computeCharacterIdentityHash } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
-import { materializePropAsset } from './environments/propLibrary.ts';
 import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
-import type { EpisodeManifest } from './types.ts';
+import { materializePropAsset } from './environments/propLibrary.ts';
+import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
+import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
+import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 
-function readJson(filePath: string): any | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function isUsableAssetPath(value: unknown): value is string {
-  if (typeof value !== 'string' || !value.trim()) return false;
-  if (/^https?:\/\//i.test(value)) return true;
-  try {
-    return fs.statSync(value).isFile() && fs.statSync(value).size > 0;
-  } catch {
-    return false;
-  }
-}
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
   if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
   const sizeSuffix = width && height ? `.w${width}h${height}` : '';
-  const pngPath = assetPath.replace(/\.svg$/i, `${sizeSuffix}.png`);
+  const pngPath = assetPath.replace(/\\.svg$/i, `${sizeSuffix}.png`);
   try {
-    if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0 &&
-        fs.statSync(pngPath).mtimeMs >= fs.statSync(assetPath).mtimeMs) {
-      return pngPath;
-    }
-  } catch {
-    // Generate below when the cache entry is absent or stale.
-  }
+    if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0 && fs.statSync(pngPath).mtimeMs >= fs.statSync(assetPath).mtimeMs) return pngPath;
+  } catch { /* Regenerate a missing or stale cache entry. */ }
   try {
-    const args = width && height
-      ? ['--width', String(width), '--height', String(height), '-o', pngPath, assetPath]
-      : ['-o', pngPath, assetPath];
-    const result = spawnSync('rsvg-convert', args, {
-      encoding: 'utf8',
-      timeout: 30_000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    if (!result.error && result.status === 0 && fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0) {
-      return pngPath;
-    }
-  } catch {
-    // The app server may not have librsvg installed; the remote render worker does.
-  }
+    const args = width && height ? ['--width', String(width), '--height', String(height), '-o', pngPath, assetPath] : ['-o', pngPath, assetPath];
+    const result = spawnSync('rsvg-convert', args, { encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+    if (!result.error && result.status === 0 && fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0) return pngPath;
+  } catch { /* The remote render worker supplies librsvg. */ }
   if (required) throw new Error(`Synfig rasterization failed for ${assetPath}; install librsvg2-bin (rsvg-convert).`);
   return assetPath;
 }
-
 function rasterizeAssetMap(map: Record<string, string> | undefined, required = false, width?: number, height?: number): Record<string, string> | undefined {
   if (!map) return undefined;
   return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value, required, width, height)]));
 }
-
 function rasterizeCharacterPack(pack: any, required = false): any {
   if (!pack) return pack;
-  const views = pack.views
-    ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>, required)]))
-    : pack.views;
-  return {
-    ...pack,
-    views,
-    visemes: rasterizeAssetMap(pack.visemes, required),
-  };
+  const views = pack.views ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>, required)])) : pack.views;
+  return { ...pack, views, visemes: rasterizeAssetMap(pack.visemes, required) };
 }
-
 function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
   if (!pack?.layers) return pack;
   return { ...pack, layers: rasterizeAssetMap(pack.layers, required, width, height) };
-}
-
-function isCharacterPackReady(pack: any): boolean {
-  const views = pack?.views;
-  if (!views || !views.front || !views.three_quarter || !views.profile || !views.back) return false;
-  const paths = Object.values(views).flatMap((view: any) => Object.values(view ?? {}));
-  return paths.length >= 26 * 4 && paths.every(isUsableAssetPath);
-}
-
-function isEnvironmentPackReady(pack: any): boolean {
-  const names = ['sky', 'far', 'mid', 'ground', 'foreground'];
-  return names.every((name) => isUsableAssetPath(pack?.layers?.[name]));
 }
 
 export function validateCartoonAssetBuffer(
@@ -121,7 +70,7 @@ export function validateCartoonAssetBuffer(
       const match = svgTag.match(new RegExp(name + "=[\\\"']([0-9.]+)", 'i'));
       return match ? Number(match[1]) : undefined;
     };
-    const viewBox = svgTag.match(/viewBox=[\\\"']\\s*([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)/i);
+    const viewBox = svgTag.match(/viewBox=["']\s*([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)[ ,]+([0-9.]+)/i);
     return {
       ok: true,
       format: 'svg',
@@ -164,8 +113,8 @@ export class CartoonAssetPipeline {
 
   constructor(options: {
     cacheRootDir: string;
-    cloudinary: any;
-    fluxProvider: any;
+    cloudinary?: any;
+    fluxProvider?: any;
     syncCloudinary?: boolean;
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
@@ -200,59 +149,123 @@ export class CartoonAssetPipeline {
     let cacheHits = 0;
     const assets: any[] = [];
 
-    // Materialize or restore every character pack, then attach it to the manifest
-    // consumed by the Synfig compiler. V1 characters are deliberately left alone.
-    for (const character of episode.characters ?? []) {
-      if (character.rigVersion !== 'synfig-rig-v2' && episode.rigCompilerVersion !== 'synfig-rig-v2') continue;
-      const hash = computeCharacterIdentityHash(character);
-      const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
-      let pack = isCharacterPackReady(character.rigAssetPack) ? character.rigAssetPack : null;
-      let characterCached = Boolean(pack);
-      if (characterCached) cacheHits++;
+    const characterPacks: Record<string, any> = {};
+    const environmentLayersByScene: Record<string, Record<string, string>> = {};
+    const environmentMetaByScene: Record<string, { environmentType: any; packId: string; packHash: string; layers: Record<string, string> }> = {};
 
-      if (!pack && fs.existsSync(marker)) {
-        const cached = readJson(marker);
-        if (isCharacterPackReady(cached)) {
-          pack = cached;
-          characterCached = true;
-          cacheHits++;
+    const collectViewsForCharacter = (characterId: string, preferredView?: string): string[] => {
+      const views = new Set<string>();
+      if (preferredView) views.add(preferredView);
+      for (const scene of episode.scenes ?? []) {
+        for (const placement of scene.characters ?? []) {
+          if (placement.characterId !== characterId) continue;
+          if (placement.view) views.add(placement.view);
+          for (const beat of placement.beats ?? []) {
+            if (beat.targetView) views.add(beat.targetView);
+          }
         }
       }
+      if (views.size === 0) views.add('front');
+      return Array.from(views);
+    };
 
-      if (!pack) {
-        const materialized = materializeCharacterAssetPack({
-          design: character,
-          cacheRootDir: this.cacheRootDir,
-          activeView: 'front',
+    const readCachedPack = (markerPath: string): any | null => {
+      try {
+        return JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+      } catch {
+        return null;
+      }
+    };
+
+    for (const character of episode.characters ?? []) {
+      const hash = computeCharacterIdentityHash(character);
+      const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
+      const requestedViews = collectViewsForCharacter(character.id, character.preferredView);
+      const cachedManifest = fs.existsSync(marker) ? readCachedPack(marker) : null;
+      if (cachedManifest) {
+        cacheHits++;
+        const rasterizedCached = rasterizeCharacterPack(cachedManifest, this.requireRasterized);
+        const attachedPack = {
+          packId: cachedManifest.packId,
+          version: cachedManifest.version,
+          hash: cachedManifest.packHash ?? hash,
+          views: rasterizedCached.views,
+          expressions: cachedManifest.expressions,
+          visemes: rasterizedCached.visemes,
+        };
+        characterPacks[character.id] = attachedPack;
+        assets.push({
+          type: 'character',
+          id: character.id,
+          cached: true,
+          packHash: attachedPack.hash,
+          viewsPrepared: requestedViews,
+          rigAssetPack: attachedPack,
         });
-        pack = materialized.manifest;
-        generatedCount++;
+        continue;
       }
 
+      const pack = materializeCharacterAssetPack({
+        design: character,
+        cacheRootDir: this.cacheRootDir,
+        activeView: requestedViews[0] ?? 'front',
+      });
       fs.mkdirSync(path.dirname(marker), { recursive: true });
-      fs.writeFileSync(marker, JSON.stringify(pack));
-      character.rigAssetPack = { ...rasterizeCharacterPack(pack, this.requireRasterized), hash } as any;
-      assets.push({ type: 'character', id: character.id, cached: characterCached, packHash: hash });
+      fs.writeFileSync(marker, JSON.stringify(pack.manifest));
+      generatedCount++;
+      const rasterizedManifest = rasterizeCharacterPack(pack.manifest, this.requireRasterized);
+      const attachedPack = {
+        packId: pack.manifest.packId,
+        version: pack.manifest.version,
+        hash: pack.manifest.packHash,
+        views: rasterizedManifest.views,
+        expressions: pack.manifest.expressions,
+        visemes: rasterizedManifest.visemes,
+      };
+      characterPacks[character.id] = attachedPack;
+      assets.push({
+        type: 'character',
+        id: character.id,
+        cached: false,
+        packHash: pack.manifest.packHash,
+        viewsPrepared: requestedViews,
+        rigAssetPack: attachedPack,
+      });
     }
 
-    // Every scene receives its own correctly-hashed environment pack. This fixes the
-    // previous first-scene-only preparation and connects all five SVG layers to Synfig.
     for (const scene of episode.scenes ?? []) {
       const envType = resolveEnvironmentTypeFromScene(scene);
       const timeOfDay = scene.timeOfDay ?? 'day';
       const weather = scene.environmentSpec?.weather ?? 'none';
-      const hash = computeEnvironmentPackHash({
+      const hash = scene.environmentSpec?.packHash ?? computeEnvironmentPackHash({
         environmentType: envType,
         timeOfDay,
         weather,
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
-      let pack = fs.existsSync(marker) ? readJson(marker) : null;
-      let environmentCached = isEnvironmentPackReady(pack);
+      const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
 
-      if (!environmentCached) {
-        const generated = materializeEnvironmentPack({
+      if (cachedEnv && cachedEnv.layers) {
+        cacheHits++;
+        const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
+        environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
+        environmentMetaByScene[scene.id] = {
+          environmentType: envType,
+          packId: cachedEnv.packId ?? `${envType}-${hash}`,
+          packHash: cachedEnv.packHash ?? hash,
+          layers: rasterizedCachedEnv.layers,
+        };
+        assets.push({
+          type: 'environment',
+          sceneId: scene.id,
+          environmentType: envType,
+          cached: true,
+          packHash: cachedEnv.packHash ?? hash,
+          layerAssetUrls: rasterizedCachedEnv.layers,
+        });
+      } else {
+        const { manifest } = materializeEnvironmentPack({
           environmentType: envType,
           timeOfDay,
           weather,
@@ -260,32 +273,96 @@ export class CartoonAssetPipeline {
           lightingTintHex: scene.environmentSpec?.lightingTintHex,
           parallaxDepths: scene.environmentSpec?.parallaxDepths,
         });
-        pack = generated.manifest;
-        environmentCached = false;
         fs.mkdirSync(path.dirname(marker), { recursive: true });
-        fs.writeFileSync(marker, JSON.stringify(pack));
+        fs.writeFileSync(marker, JSON.stringify(manifest));
         generatedCount++;
+        const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
+        environmentLayersByScene[scene.id] = rasterizedManifest.layers;
+        environmentMetaByScene[scene.id] = {
+          environmentType: envType,
+          packId: manifest.packId,
+          packHash: manifest.packHash,
+          layers: rasterizedManifest.layers,
+        };
+        assets.push({
+          type: 'environment',
+          sceneId: scene.id,
+          environmentType: envType,
+          cached: false,
+          packHash: manifest.packHash,
+          layerAssetUrls: rasterizedManifest.layers,
+        });
+      }
+    }
+
+    const propAssetsByScene: Record<string, Record<string, { filePath: string; kind: string; anchor: any }>> = {};
+    let propsGeneratedCount = 0;
+    let propsCacheHits = 0;
+    for (const scene of episode.scenes ?? []) {
+      const sceneProps = scene.environmentSpec?.props ?? [];
+      if (sceneProps.length === 0) continue;
+      propAssetsByScene[scene.id] = {};
+      for (const prop of sceneProps) {
+        const expectedPath = path.join(this.cacheRootDir, 'props', `${String(prop.kind).replace(/[^a-z0-9_-]/gi, '_')}.svg`);
+        const existed = fs.existsSync(expectedPath);
+        const materialized = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
+        propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: rasterizeSvgAsset(materialized.filePath, this.requireRasterized) };
+        if (existed) propsCacheHits++;
+        else propsGeneratedCount++;
+      }
+    }
+
+    // Phase G: Materialize & cache reusable layered SVG animal asset packs (no-op when episode has no animals).
+    const animalPacks: Record<string, AnimalRigAssetPack> = {};
+    let animalsGeneratedCount = 0;
+    let animalsCacheHits = 0;
+    for (const animal of episode.animals ?? []) {
+      const hash = animal.identityHash ?? computeAnimalIdentityHash(animal);
+      const marker = path.join(this.cacheRootDir, 'animals', animal.id, hash, 'pack.json');
+      const cachedAnimal = fs.existsSync(marker) ? readCachedPack(marker) : null;
+      if (cachedAnimal && cachedAnimal.views && cachedAnimal.expressions) {
+        animalsCacheHits++;
+        const attachedPack: AnimalRigAssetPack = {
+          packId: cachedAnimal.packId ?? `${animal.id}-${hash}`,
+          version: cachedAnimal.rigVersion ?? 'animal-rig-v1',
+          hash: cachedAnimal.packHash ?? hash,
+          species: cachedAnimal.species ?? animal.species,
+          views: cachedAnimal.views,
+          expressions: cachedAnimal.expressions,
+        };
+        animalPacks[animal.id] = attachedPack;
+        assets.push({
+          type: 'animal',
+          id: animal.id,
+          species: animal.species,
+          cached: true,
+          packHash: attachedPack.hash,
+          rigAssetPack: attachedPack,
+        });
       } else {
-        cacheHits++;
+        const { manifest: animalManifest, packHash } = materializeAnimalAssetPack({
+          design: animal,
+          cacheRootDir: this.cacheRootDir,
+        });
+        animalsGeneratedCount++;
+        const attachedPack: AnimalRigAssetPack = {
+          packId: animalManifest.packId,
+          version: animalManifest.rigVersion,
+          hash: packHash,
+          species: animalManifest.species,
+          views: animalManifest.views,
+          expressions: animalManifest.expressions,
+        };
+        animalPacks[animal.id] = attachedPack;
+        assets.push({
+          type: 'animal',
+          id: animal.id,
+          species: animal.species,
+          cached: false,
+          packHash,
+          rigAssetPack: attachedPack,
+        });
       }
-
-      scene.environmentSpec = {
-        ...(scene.environmentSpec ?? {}),
-        environmentType: envType,
-        packId: pack.packId,
-        packVersion: pack.version,
-        packHash: pack.packHash,
-        templateId: pack.templateId,
-        parallaxDepths: scene.environmentSpec?.parallaxDepths ?? pack.parallaxDepths,
-        layerAssetUrls: { ...rasterizeEnvironmentPack(pack, this.requireRasterized, 1600, 900).layers },
-      };
-
-      // Props are local SVG assets: no paid image service, no remote dependency.
-      for (const prop of scene.environmentSpec.props ?? []) {
-        const materializedProp = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
-        prop.assetUrl = rasterizeSvgAsset(materializedProp.filePath, this.requireRasterized);
-      }
-      assets.push({ type: 'environment', id: scene.id, cached: environmentCached, packHash: pack.packHash });
     }
 
     const cloudinaryStatus = {
@@ -307,7 +384,16 @@ export class CartoonAssetPipeline {
       ok: true,
       generatedCount,
       cacheHits,
+      propsGeneratedCount,
+      propsCacheHits,
+      animalsGeneratedCount,
+      animalsCacheHits,
       assets,
+      characterPacks,
+      animalPacks,
+      environmentLayersByScene,
+      environmentMetaByScene,
+      propAssetsByScene,
       cloudinaryStatus,
       fluxStatus,
       // Keep legacy property names for existing callers.
