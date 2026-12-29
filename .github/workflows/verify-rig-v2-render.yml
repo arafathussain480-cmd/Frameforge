@@ -45,7 +45,7 @@ concurrency:
 jobs:
   verify-synfig-render:
     name: Real Synfig Render Verification (v2 + v1 compat)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
 
     steps:
@@ -65,7 +65,8 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends synfig librsvg2-bin ffmpeg xvfb python3 fonts-noto-core
-          synfig --version || true
+          command -v synfig
+          synfig --version
           synfig --importers || true
           rsvg-convert --version || true
           ffmpeg -version | head -n 1 || true
