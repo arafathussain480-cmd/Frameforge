@@ -194,7 +194,7 @@ export class CartoonAssetPipeline {
           visemes: rasterizedCached.visemes,
         };
         character.rigAssetPack = attachedPack;
-        characterPacks[character.id] = attachedPack;
+      characterPacks[character.id] = attachedPack;
         assets.push({
           type: 'character',
           id: character.id,
