@@ -87,6 +87,7 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
       cacheRootDir: path.join(outDir, 'v2-assets'),
       syncCloudinary: false,
       enableOptionalFlux: false,
+      requireRasterized: true,
     });
     await assetPipeline.prepareEpisodeAssets(manifest);
   }
