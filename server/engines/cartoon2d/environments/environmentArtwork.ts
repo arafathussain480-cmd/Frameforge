@@ -75,8 +75,7 @@ function villageLayer(name: string, time: TimeOfDayPreset): string {
       '<g fill="' + leaf + '" stroke="#1D5038" stroke-width="7"><path d="M640 690Q555 520 625 445Q705 500 640 690Z"/><path d="M650 690Q680 485 770 465Q790 580 650 690Z"/>' +
       '<path d="M650 690Q530 590 520 505Q615 500 650 690Z"/><path d="M820 690Q770 530 825 455Q895 510 820 690Z"/><path d="M820 690Q885 520 965 520Q950 610 820 690Z"/></g>' +
       '<g fill="none" stroke="' + leafLight + '" stroke-width="8" opacity=".75"><path d="M650 680Q600 550 625 465M650 680Q700 535 760 485M650 680Q580 590 540 520M820 680Q800 545 830 475M820 680Q880 555 945 530"/></g>' +
-      '<path d="M0 720Q180 675 370 720T760 715V900H0Z" fill="' + water + '" opacity=".82"/><path d="M0 745Q180 700 370 745T760 740" fill="none" stroke="#A6D5D2" stroke-width="8" opacity=".5"/>' +
-      '<path d="M440 710L610 710L680 745L470 745Z" fill="#956A42" stroke="#61442E" stroke-width="9"/><path d="M470 710V760M630 710V760" stroke="#60452F" stroke-width="10"/>' +
+      '<path d="M440 665L610 665L680 690L470 690Z" fill="#956A42" stroke="#61442E" stroke-width="9"/><path d="M470 660V700M630 660V700" stroke="#60452F" stroke-width="10"/>' +
       '<g fill="#FDE68A" opacity="' + (night ? '.95' : '.4') + '"><rect x="260" y="575" width="12" height="12"/><rect x="1260" y="570" width="12" height="12"/></g>',
 
     ground:
@@ -85,6 +84,8 @@ function villageLayer(name: string, time: TimeOfDayPreset): string {
       '<rect y="690" width="1600" height="210" fill="url(#groundGrass)"/><path d="M0 800Q280 720 560 790T1110 785T1600 760V900H0Z" fill="' + field + '"/>' +
       '<path d="M0 800Q280 720 560 790T1110 785T1600 760V900H0Z" fill="url(#riceTexture)" opacity=".75"/>' +
       '<path d="M-80 900Q240 735 550 785T980 900Z" fill="#A97C4E"/><path d="M-80 900Q240 735 550 785T980 900" fill="none" stroke="#D4AE78" stroke-width="18"/>' +
+      '<path d="M1070 900Q1100 785 1240 765Q1390 760 1510 850L1600 900Z" fill="' + water + '" stroke="#355E57" stroke-width="10"/><path d="M1100 850Q1240 785 1400 835" fill="none" stroke="#C3E3D3" stroke-width="9" opacity=".55"/>' +
+      '<path d="M1110 850Q1200 825 1290 840L1335 865L1140 875Z" fill="#956A42" stroke="#61442E" stroke-width="8"/>' +
       '<path d="M-40 900Q245 765 550 810" fill="none" stroke="#E5C494" stroke-width="7" opacity=".65"/>' +
       '<g fill="none" stroke="' + leaf + '" stroke-width="7" stroke-linecap="round"><path d="M80 800q-20-50-8-90m8 90q18-50 38-67M390 790q-16-44-4-82m4 82q18-40 40-54M900 810q-18-45-8-82m8 82q18-42 40-57M1450 785q-14-44-2-75m2 75q18-40 36-52"/></g>' +
       '<g fill="' + (night ? '#D9E5A5' : '#F5E7A7') + '" opacity=".65"><circle cx="160" cy="820" r="5"/><circle cx="470" cy="850" r="4"/><circle cx="1120" cy="825" r="5"/><circle cx="1510" cy="850" r="4"/></g>',
