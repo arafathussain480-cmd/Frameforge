@@ -127,6 +127,12 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
     case 'clothing':
       if (ap.clothingStyle === 'kurta_pajama') {
         art = `<path d="M215 68 L256 125 L297 68 L326 430 Q256 462 186 430Z" fill="none" stroke="${accent}" stroke-width="12"/><path d="M256 126V405" stroke="${accent}" stroke-width="8" stroke-dasharray="5 18"/><path d="M185 415 Q256 445 327 415" fill="none" stroke="${shirtLight}" stroke-width="10"/>`;
+      } else if (ap.clothingStyle === 'dress') {
+        art = `<path d="M205 68 L256 125 L307 68 L326 245 Q256 285 186 245Z" fill="${shirtLight}" stroke="${shirtShade}" stroke-width="9"/><path d="M186 235 Q256 275 326 235 L395 470 Q256 515 117 470Z" fill="url(#shirt)" stroke="${shirtShade}" stroke-width="11"/><path d="M185 285 Q256 315 327 285 M160 420 Q256 455 352 420" fill="none" stroke="${accent}" stroke-width="9"/><path d="M256 125V260" stroke="${accent}" stroke-width="7"/>`;
+      } else if (ap.clothingStyle === 'hoodie') {
+        art = `<path d="M188 130 Q160 55 256 35 Q352 55 324 130" fill="none" stroke="${shirtShade}" stroke-width="22"/><path d="M205 75 Q256 110 307 75" fill="none" stroke="${shirtLight}" stroke-width="10"/><path d="M200 125 L256 170 L312 125" fill="none" stroke="${shirtLight}" stroke-width="10"/><path d="M256 170V390" stroke="${shirtShade}" stroke-width="7"/><path d="M180 330 Q256 300 332 330 L325 390H187Z" fill="${shirtShade}" opacity=".45"/><path d="M225 175L218 260 M287 175L294 260" stroke="${accent}" stroke-width="7" stroke-linecap="round"/>`;
+      } else if (ap.clothingStyle === 'jacket_pants') {
+        art = `<path d="M205 68 L256 135 L307 68 L340 420H172Z" fill="${shirtShade}" stroke="${shirtShade}" stroke-width="9"/><path d="M205 75L256 135L230 245L190 180Z M307 75L256 135L282 245L322 180Z" fill="${shirtLight}" stroke="${shirt}" stroke-width="7"/><path d="M256 135V420" stroke="${accent}" stroke-width="8"/><path d="M178 365Q256 390 334 365" fill="none" stroke="${shirtLight}" stroke-width="9"/>`;
       } else if (ap.clothingStyle === 'school_uniform') {
         art = `<path d="M205 65 L256 135 L307 65" fill="none" stroke="#F8FAFC" stroke-width="18"/><path d="M256 132 L235 220 L256 250 L277 220Z" fill="${accent}" stroke="${shirtShade}" stroke-width="6"/><path d="M170 390H342" stroke="${shirtLight}" stroke-width="9" opacity=".6"/>`;
       } else {
@@ -158,7 +164,15 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
       break;
     case 'left_foot':
     case 'right_foot':
-      art = `<path d="M115 180 Q220 210 360 150 L425 260 Q440 330 360 360 L110 360 Q55 320 80 260Z" fill="${shoe}" stroke="#1F2937" stroke-width="12"/><path d="M115 275 Q245 310 410 260" fill="none" stroke="#F8FAFC" stroke-width="16"/><path d="M185 210L250 285 M245 190L300 270" stroke="#F8FAFC" stroke-width="10" opacity=".8"/>`;
+      if (ap.shoeStyle === 'sandals') {
+        art = `<path d="M120 170Q245 190 360 145L420 265Q425 330 350 355H125Q65 320 80 255Z" fill="${shoe}" stroke="#382F28" stroke-width="12"/><path d="M160 175L220 290L275 175 M250 180L305 290L350 180" fill="none" stroke="#C49A6C" stroke-width="24" stroke-linecap="round"/><path d="M110 315Q245 350 390 305" fill="none" stroke="#E8D8C5" stroke-width="12"/>`;
+      } else if (ap.shoeStyle === 'boots') {
+        art = `<path d="M155 70H340L365 255Q430 270 420 340Q410 375 340 375H120Q70 345 100 285L150 250Z" fill="${shoe}" stroke="#18212A" stroke-width="13"/><path d="M155 90H340" stroke="#D6C5A5" stroke-width="15"/><path d="M210 160L285 255M285 160L210 255" stroke="#E5E7EB" stroke-width="10"/><path d="M110 330Q255 360 420 325" fill="none" stroke="#111827" stroke-width="18"/>`;
+      } else if (ap.shoeStyle === 'loafers') {
+        art = `<path d="M115 190Q220 205 360 150L425 260Q435 330 355 355H115Q55 320 80 255Z" fill="${shoe}" stroke="#242B32" stroke-width="12"/><path d="M170 225Q250 250 335 215" fill="none" stroke="#B9A58D" stroke-width="12"/><path d="M105 315Q245 345 410 305" fill="none" stroke="#111827" stroke-width="15"/>`;
+      } else {
+        art = `<path d="M115 180 Q220 210 360 150 L425 260 Q440 330 360 360 L110 360 Q55 320 80 260Z" fill="${shoe}" stroke="#1F2937" stroke-width="12"/><path d="M115 275 Q245 310 410 260" fill="none" stroke="#F8FAFC" stroke-width="16"/><path d="M185 210L250 285 M245 190L300 270" stroke="#F8FAFC" stroke-width="10" opacity=".8"/>`;
+      }
       break;
     case 'accessories': {
       const items = ap.accessories ?? [];
