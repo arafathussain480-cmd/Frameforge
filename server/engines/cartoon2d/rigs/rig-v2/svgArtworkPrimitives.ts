@@ -395,17 +395,16 @@ export function buildCharacterPartSvg(
     }
     case 'left_upper_arm':
     case 'right_upper_arm': {
-      const defs = linearGrad(`${gBase}_ua`, p.shirtLight, p.shirtShade, '0%', '0%', '100%', '100%');
-      const body = `<path d="M256 38 C190 38 160 70 166 132 L190 348 C194 394 220 444 256 474 C292 444 318 394 322 348 L346 132 C352 70 322 38 256 38 Z" fill="url(#${gBase}_ua)" ${stroke}/><path d="M204 118 C198 176 212 282 226 360" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round" opacity="0.20"/><path d="M302 116 C314 208 306 320 286 394" fill="none" stroke="${p.shirtShade}" stroke-width="12" stroke-linecap="round" opacity="0.28"/>`;
+      const defs = linearGrad(\`\${gBase}_ua\`, p.shirtLight, p.shirtShade, '0%', '0%', '100%', '100%');
+      // Curved shoulder-to-elbow silhouette; avoids the old capsule placeholder.
+      const body = \`<path d="M256 38 C190 38 150 82 158 150 C164 206 184 270 196 326 Q256 354 316 326 C328 270 348 206 354 150 C362 82 322 38 256 38 Z" fill="url(#\${gBase}_ua)" \${stroke}/><path d="M184 116 Q198 190 218 278" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.20"/><path d="M196 326 Q256 348 316 326" fill="none" stroke="\${p.shirtShade}" stroke-width="9" stroke-linecap="round" opacity="0.75"/>\`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_forearm':
     case 'right_forearm': {
-      const isShortSleeve = appearance.clothingStyle === 'tshirt_jeans' || appearance.clothingStyle === 'dress';
-      const c1 = isShortSleeve ? p.skinLight : p.shirtLight;
-      const c2 = isShortSleeve ? p.skinShade : p.shirtShade;
-      const defs = linearGrad(`${gBase}_fa`, c1, c2, '0%', '0%', '100%', '100%');
-      const body = `<path d="M256 38 C190 38 160 70 166 132 L190 348 C194 394 220 444 256 474 C292 444 318 394 322 348 L346 132 C352 70 322 38 256 38 Z" fill="url(#${gBase}_fa)" ${stroke}/><path d="M204 118 C198 176 212 282 226 360" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.22"/><path d="M302 116 C314 208 306 320 286 394" fill="none" stroke="${c2}" stroke-width="11" stroke-linecap="round" opacity="0.30"/>`;
+      const defs = linearGrad(\`\${gBase}_fa\`, p.skinLight, p.skinShade, '0%', '0%', '100%', '100%');
+      // Exposed forearm skin is separate from the shirt sleeve.
+      const body = \`<path d="M256 38 C190 38 158 76 166 142 C174 210 198 292 210 424 Q256 454 302 424 C314 292 338 210 346 142 C354 76 322 38 256 38 Z" fill="url(#\${gBase}_fa)" \${stroke}/><path d="M190 130 Q204 226 226 362" fill="none" stroke="\${p.skinLight}" stroke-width="9" stroke-linecap="round" opacity="0.34"/><path d="M210 424 Q256 442 302 424" fill="none" stroke="\${p.skinDeep}" stroke-width="7" stroke-linecap="round" opacity="0.55"/>\`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_hand':
