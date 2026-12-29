@@ -35,3 +35,5 @@ GITHUB_BRANCH = "main"
 # - Cloudflare Queues (retriable job dispatch queue)
 # Uncomment only after explicit admin approval and plan review.
 # ------------------------------------------------------------------
+
+[previews]
