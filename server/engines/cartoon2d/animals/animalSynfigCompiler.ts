@@ -6,6 +6,7 @@ import type {
 import { DEFAULT_GROUND_Y, clamp } from '../motionSolver.ts';
 import { ANIMAL_SPECIES_CATALOG } from './animalSpeciesCatalog.ts';
 import { solveAnimalMotion, type SolvedAnimalMotion } from './animalMotionSolver.ts';
+import { resolveImportableAssetPath } from '../svgRasterizer.ts';
 
 function xmlEscape(text: string): string {
   return String(text ?? '')
@@ -83,8 +84,9 @@ function animatedPartGroup(
   pivotY = 0,
 ): string {
   const rgb = hexToRgb(fallbackHex);
-  const content = filename
-    ? `<layer type="import" active="true" version="0.1" desc="${xmlEscape(`${desc}_Img`)}"><param name="filename"><string>${xmlEscape(filename)}</string></param><param name="use_cairo"><bool value="false"/></param></layer>`
+  const resolvedFile = filename ? resolveImportableAssetPath(filename) : undefined;
+  const content = resolvedFile
+    ? `<layer type="import" active="true" version="0.1" desc="${xmlEscape(`${desc}_Img`)}"><param name="tl"><vector><x>-1.000</x><y>1.000</y></vector></param><param name="br"><vector><x>1.000</x><y>-1.000</y></vector></param><param name="c"><integer value="1"/></param><param name="filename"><string>${xmlEscape(resolvedFile)}</string></param><param name="time_offset"><time value="0s"/></param><param name="use_cairo"><bool value="false"/></param></layer>`
     : `<layer type="circle" active="true" version="0.2" desc="${xmlEscape(`${desc}_Shape`)}"><param name="color"><color><r>${rgb.r}</r><g>${rgb.g}</g><b>${rgb.b}</b><a>1.000</a></color></param><param name="radius"><real value="0.180"/></param><param name="origin"><vector><x>0.000</x><y>0.000</y></vector></param></layer>`;
   return `<layer type="group" active="true" version="0.1" desc="${xmlEscape(desc)}">
     <param name="transformation"><composite type="transformation">
@@ -217,7 +219,7 @@ export function compileAnimalLayerV2(input: {
       <skew_angle><angle value="0.0"/></skew_angle>
       <scale><animated type="vector">${blinkWp.join('')}</animated></scale>
     </composite></param>
-    <param name="canvas"><canvas>${eyeUrl ? `<layer type="import" active="true" version="0.1" desc="${xmlEscape(`Animal_${design.id}_Eyes_Img`)}"><param name="filename"><string>${xmlEscape(eyeUrl)}</string></param><param name="use_cairo"><bool value="false"/></param></layer>` : ''}</canvas></param>
+    <param name="canvas"><canvas>${eyeUrl ? `<layer type="import" active="true" version="0.1" desc="${xmlEscape(`Animal_${design.id}_Eyes_Img`)}"><param name="tl"><vector><x>-1.000</x><y>1.000</y></vector></param><param name="br"><vector><x>1.000</x><y>-1.000</y></vector></param><param name="c"><integer value="1"/></param><param name="filename"><string>${xmlEscape(resolveImportableAssetPath(eyeUrl))}</string></param><param name="time_offset"><time value="0s"/></param><param name="use_cairo"><bool value="false"/></param></layer>` : ''}</canvas></param>
   </layer>`);
   if (lidUrl) {
     layers.push(animatedPartGroup(`Animal_${design.id}_Eyelids`, lidUrl, design.palette.markingHex, 0.85, headWp.join('')));

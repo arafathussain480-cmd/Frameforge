@@ -3,7 +3,7 @@ import path from 'node:path';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { computeCharacterIdentityHash } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
-import { computeEnvironmentPackHash } from './environments/environmentSchema.ts';
+import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
 import { materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
@@ -198,7 +198,7 @@ export class CartoonAssetPipeline {
     }
 
     for (const scene of episode.scenes ?? []) {
-      const envType = scene.environmentSpec?.environmentType ?? 'village';
+      const envType = resolveEnvironmentTypeFromScene(scene);
       const timeOfDay = scene.timeOfDay ?? 'day';
       const weather = scene.environmentSpec?.weather ?? 'none';
       const hash = scene.environmentSpec?.packHash ?? computeEnvironmentPackHash({

@@ -24,6 +24,10 @@ import {
   createRigV2VerificationManifest,
 } from '../tests/fixtures/rig-v2-verification-manifest.ts';
 import { CartoonAssetPipeline } from '../server/engines/cartoon2d/assetPipeline.ts';
+import {
+  detectSvgRasterizerTool,
+  rasterizeManifestAssetsToPng,
+} from '../server/engines/cartoon2d/svgRasterizer.ts';
 
 type SuiteSelection = 'v2' | 'v1' | 'v2-bn' | 'v2-en' | 'both';
 
@@ -162,6 +166,15 @@ function attachPreparedAssetsToManifest(
         if (!prop.assetUrl && propMap[prop.id]?.filePath) {
           prop.assetUrl = propMap[prop.id].filePath;
         }
+      }
+    }
+  }
+  if (Array.isArray(manifest.animals)) {
+    for (const animal of manifest.animals) {
+      const aPack = prepared.animalPacks?.[animal.id];
+      if (aPack) {
+        animal.rigAssetPack = aPack;
+        animal.identityHash = aPack.hash;
       }
     }
   }
@@ -324,6 +337,7 @@ async function runSuite(params: {
       height: manifest.height,
       fps: manifest.fps,
       rigCompilerVersion: compilerVersion,
+      animals: manifest.animals,
     });
 
     const sceneDir = path.join(suiteDir, 'scenes', scene.id);
@@ -365,9 +379,16 @@ async function runSuite(params: {
       error: null,
     };
 
+    const importFilenames = Array.from(
+      xml.matchAll(/<param name="filename"><string>([^<]+)<\/string><\/param>/g),
+      (m) => m[1],
+    );
+    const importPngCount = importFilenames.filter((f) => /\.png$/i.test(f)).length;
+    const importSvgCount = importFilenames.filter((f) => /\.svg$/i.test(f)).length;
+
     logLine(
       logPath,
-      `[${suite}/${scene.id}] Compiled .sif (${sceneReport.sifBytes}B, resolved=${resolvedCompiler}, xmlValid=${xmlCheck.valid}, planes=${sceneReport.staticChecks.parallaxPlaneCount}, visemes=${sceneReport.staticChecks.presentVisemeNames.length}/8)`,
+      `[${suite}/${scene.id}] Compiled .sif (${sceneReport.sifBytes}B, resolved=${resolvedCompiler}, xmlValid=${xmlCheck.valid}, planes=${sceneReport.staticChecks.parallaxPlaneCount}, visemes=${sceneReport.staticChecks.presentVisemeNames.length}/8, imports=png:${importPngCount}/svg:${importSvgCount})`,
     );
 
     if (resolvedCompiler !== compilerVersion) {
@@ -576,9 +597,10 @@ async function main(): Promise<void> {
   const ffmpegProbe = probeTool('ffmpeg', ['-version']);
   const ffprobeProbe = probeTool('ffprobe', ['-version']);
   const python3Probe = probeTool('python3', ['--version']);
+  const rasterizerTool = detectSvgRasterizerTool();
 
   logLine(logPath, `Starting isolated Synfig rig verification (only=${args.only}, requireSynfig=${args.requireSynfig})`);
-  logLine(logPath, `Tools: synfig=${synfigProbe.available ? synfigProbe.version : 'MISSING'}, ffmpeg=${ffmpegProbe.available ? ffmpegProbe.version : 'MISSING'}, ffprobe=${ffprobeProbe.available}, python3=${python3Probe.available}`);
+  logLine(logPath, `Tools: synfig=${synfigProbe.available ? synfigProbe.version : 'MISSING'}, rasterizer=${rasterizerTool ?? 'MISSING'}, ffmpeg=${ffmpegProbe.available ? ffmpegProbe.version : 'MISSING'}, ffprobe=${ffprobeProbe.available}, python3=${python3Probe.available}`);
 
   const notes: string[] = [
     'This diagnostic runner does not modify production defaults, database state, Cloudinary, or AI provider quota.',
@@ -607,6 +629,8 @@ async function main(): Promise<void> {
     const v2Manifest = createRigV2VerificationManifest();
     const prepared = await pipeline.prepareEpisodeAssets(v2Manifest);
     attachPreparedAssetsToManifest(v2Manifest, prepared);
+    const rasterStats = rasterizeManifestAssetsToPng(v2Manifest, { tool: rasterizerTool });
+    logLine(logPath, `[v2] SVG->PNG rasterizer=${rasterStats.tool ?? 'NONE'} total=${rasterStats.totalUniqueSvgs} converted=${rasterStats.converted} cached=${rasterStats.cached} failed=${rasterStats.failed}${rasterStats.errors[0] ? ` err="${rasterStats.errors[0]}"` : ''}`);
     const suiteName: 'v2' | 'v2-en' = args.only === 'v2-en' ? 'v2-en' : 'v2';
     const r = await runSuite({
       suite: suiteName,
@@ -626,6 +650,8 @@ async function main(): Promise<void> {
     const v2BnManifest = createRigV2BanglaVerificationManifest();
     const preparedBn = await pipeline.prepareEpisodeAssets(v2BnManifest);
     attachPreparedAssetsToManifest(v2BnManifest, preparedBn);
+    const rasterStatsBn = rasterizeManifestAssetsToPng(v2BnManifest, { tool: rasterizerTool });
+    logLine(logPath, `[v2-bn] SVG->PNG rasterizer=${rasterStatsBn.tool ?? 'NONE'} total=${rasterStatsBn.totalUniqueSvgs} converted=${rasterStatsBn.converted} cached=${rasterStatsBn.cached} failed=${rasterStatsBn.failed}${rasterStatsBn.errors[0] ? ` err="${rasterStatsBn.errors[0]}"` : ''}`);
     v2BnReport = await runSuite({
       suite: 'v2-bn',
       compilerVersion: 'synfig-rig-v2',

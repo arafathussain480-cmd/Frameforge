@@ -25,6 +25,7 @@ import {
 import { getPropAnchor, resolveCharacterPropInteraction } from './environments/propLibrary.ts';
 import { buildWeatherEffectsXml } from './environments/environmentArtwork.ts';
 import { compileSceneAnimalsForSynfigV2 } from './animals/animalSynfigCompiler.ts';
+import { resolveImportableAssetPath } from './svgRasterizer.ts';
 import type {
   AnimalDesign,
   BackgroundPreset,
@@ -108,8 +109,18 @@ function circleLayer(
   return `<layer type="circle" active="true" version="0.2" desc="${xmlEscape(desc)}"><param name="color">${colorXml(hex, alpha)}</param><param name="radius"><real value="${radius.toFixed(3)}"/></param><param name="origin"><vector><x>${x.toFixed(3)}</x><y>${y.toFixed(3)}</y></vector></param></layer>`;
 }
 
-function importImageLayer(desc: string, filename: string, scale = 1, x = 0, y = 0): string {
-  return `<layer type="group" active="true" version="0.1" desc="${xmlEscape(desc)}"><param name="transformation"><composite type="transformation"><offset><vector><x>${x.toFixed(3)}</x><y>${y.toFixed(3)}</y></vector></offset><angle><angle value="0.0"/></angle><skew_angle><angle value="0.0"/></skew_angle><scale><vector><x>${scale.toFixed(3)}</x><y>${scale.toFixed(3)}</y></vector></scale></composite></param><param name="canvas"><canvas><layer type="import" active="true" version="0.1" desc="${xmlEscape(`${desc}_Img`)}"><param name="filename"><string>${xmlEscape(filename)}</string></param><param name="use_cairo"><bool value="false"/></param></layer></canvas></param></layer>`;
+const ENV_LAYER_BOUNDS = { tlX: -4.48, tlY: 2.52, brX: 4.48, brY: -2.52 } as const;
+
+function importImageLayer(
+  desc: string,
+  filename: string,
+  scale = 1,
+  x = 0,
+  y = 0,
+  bounds: { tlX: number; tlY: number; brX: number; brY: number } = { tlX: -1, tlY: 1, brX: 1, brY: -1 },
+): string {
+  const resolved = resolveImportableAssetPath(filename);
+  return `<layer type="group" active="true" version="0.1" desc="${xmlEscape(desc)}"><param name="transformation"><composite type="transformation"><offset><vector><x>${x.toFixed(3)}</x><y>${y.toFixed(3)}</y></vector></offset><angle><angle value="0.0"/></angle><skew_angle><angle value="0.0"/></skew_angle><scale><vector><x>${scale.toFixed(3)}</x><y>${scale.toFixed(3)}</y></vector></scale></composite></param><param name="canvas"><canvas><layer type="import" active="true" version="0.1" desc="${xmlEscape(`${desc}_Img`)}"><param name="tl"><vector><x>${bounds.tlX.toFixed(3)}</x><y>${bounds.tlY.toFixed(3)}</y></vector></param><param name="br"><vector><x>${bounds.brX.toFixed(3)}</x><y>${bounds.brY.toFixed(3)}</y></vector></param><param name="c"><integer value="1"/></param><param name="filename"><string>${xmlEscape(resolved)}</string></param><param name="time_offset"><time value="0s"/></param><param name="use_cairo"><bool value="false"/></param></layer></canvas></param></layer>`;
 }
 
 /**
@@ -1303,7 +1314,7 @@ function compileCharacterRigLayerV2(
     </canvas></param>
   </layer>`;
 
-  // Root transform tracks world X/Y + lateral pelvis weight shift + squash/stretch + non-zero facing flip.
+  // Root transform tracks world X/Y + lateral pelvis weight shift + Phase H pelvis roll/spine twist + squash/stretch + non-zero facing flip.
   const rootOffsets = sampled.map((p) => ({
     frame: p.frame,
     x: p.rootWorld.x + p.pelvisShiftX,
@@ -1316,11 +1327,16 @@ function compileCharacterRigLayerV2(
   }));
   const rootAngles = sampled.map((p) => ({
     frame: p.frame,
-    deg: p.torsoTiltDeg,
+    deg: p.torsoTiltDeg + (p.pelvisRollDeg ?? 0) * 0.45 + (p.spineTwistDeg ?? 0) * 0.18,
+  }));
+  const headOffsets = sampled.map((p) => ({
+    frame: p.frame,
+    x: 0,
+    y: dims.headOffsetY + (p.headStabilizedY ?? 0),
   }));
   const headAngles = sampled.map((p) => ({
     frame: p.frame,
-    deg: p.headTiltDeg,
+    deg: p.headTiltDeg - (p.pelvisRollDeg ?? 0) * 0.25,
   }));
   const hairAngles = sampled.map((p) => ({
     frame: p.frame,
@@ -1445,7 +1461,7 @@ function compileCharacterRigLayerV2(
     endPart: 'left_hand',
     canvasWidth: canvasSize.width,
     canvasHeight: canvasSize.height,
-    upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftArmIk.upperAngleDeg })),
+    upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftArmIk.upperAngleDeg + (p.shoulderTiltDeg ?? 0) * 0.65 })),
     lowerAngles: sampled.map((p) => ({ frame: p.frame, deg: p.leftArmIk.lowerAngleDeg })),
     upperPartUrl: partUrl('left_upper_arm'),
     lowerPartUrl: partUrl('left_forearm'),
@@ -1469,7 +1485,7 @@ function compileCharacterRigLayerV2(
     endPart: 'right_hand',
     canvasWidth: canvasSize.width,
     canvasHeight: canvasSize.height,
-    upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightArmIk.upperAngleDeg })),
+    upperAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightArmIk.upperAngleDeg - (p.shoulderTiltDeg ?? 0) * 0.65 })),
     lowerAngles: sampled.map((p) => ({ frame: p.frame, deg: p.rightArmIk.lowerAngleDeg })),
     upperPartUrl: partUrl('right_upper_arm'),
     lowerPartUrl: partUrl('right_forearm'),
@@ -1658,7 +1674,7 @@ function compileCharacterRigLayerV2(
       <!-- Articulated Head (ZERO mouthTilt leakage onto head angle!) -->
       <layer type="group" active="true" version="0.1" desc="${desc}_Head">
         <param name="transformation"><composite type="transformation">
-          <offset><vector><x>0.0</x><y>${dims.headOffsetY.toFixed(3)}</y></vector></offset>
+          <offset><animated type="vector">${vectorWaypointsXml(headOffsets)}</animated></offset>
           <angle><animated type="angle">${angleWaypointsXml(headAngles)}</animated></angle>
           <skew_angle><angle value="0.0"/></skew_angle>
           <scale><vector><x>1.0</x><y>1.0</y></vector></scale>
@@ -1830,15 +1846,15 @@ function buildEnvironmentPlanesV2(
     const pal = indoorPalettes[envType] ?? indoorPalettes.house;
 
     const skyXml = urls.sky
-      ? importImageLayer('IndoorWindowSkyAsset', urls.sky)
+      ? importImageLayer('IndoorWindowSkyAsset', urls.sky, 1, 0, 0, ENV_LAYER_BOUNDS)
       : `${rectLayer('RoomBackdrop', pal.wallTop, -hw, hh + 0.3, hw, -hh - 0.3)}${rectLayer('RoomWallLower', pal.wallBot, -hw, 0.3, hw, groundY)}`;
 
     const farXml = urls.far
-      ? importImageLayer('IndoorFarAsset', urls.far)
+      ? importImageLayer('IndoorFarAsset', urls.far, 1, 0, 0, ENV_LAYER_BOUNDS)
       : `${rectLayer('RoomCeiling', pal.trim, -hw, hh, hw, 1.85)}${rectLayer('RoomBaseboard', pal.trim, -hw, groundY + 0.14, hw, groundY)}${rectLayer('WindowFrameOuter', '#334155', -2.65, 1.48, -0.75, -0.18)}${rectLayer('WindowSkyPane', tod.windowLightHex, -2.53, 1.36, -0.87, -0.06)}${rectLayer('WindowMullionV', '#334155', -1.73, 1.36, -1.67, -0.06)}${rectLayer('WindowMullionH', '#334155', -2.53, 0.68, -0.87, 0.62)}`;
 
     const midXml = urls.mid
-      ? importImageLayer('IndoorMidAsset', urls.mid)
+      ? importImageLayer('IndoorMidAsset', urls.mid, 1, 0, 0, ENV_LAYER_BOUNDS)
       : envType === 'classroom'
         ? `${rectLayer('ChalkboardFrame', '#78350F', 0.25, 1.32, 3.05, -0.10)}${rectLayer('ChalkboardSurface', '#14532D', 0.36, 1.21, 2.94, 0.01)}${rectLayer('ChalkTray', '#78350F', 0.22, 0.01, 3.08, -0.10)}`
         : envType === 'bedroom'
@@ -1850,11 +1866,11 @@ function buildEnvironmentPlanesV2(
               : `${rectLayer('BookshelfFrame', '#3E2723', 0.85, 1.25, 2.55, groundY)}${rectLayer('Shelf1', '#5D4037', 0.94, 0.72, 2.46, 0.66)}${rectLayer('Shelf2', '#5D4037', 0.94, 0.14, 2.46, 0.08)}${rectLayer('BookA', '#2563EB', 1.04, 1.08, 1.18, 0.72)}${rectLayer('SofaBack', '#B45309', -2.85, -0.22, -0.55, -0.78)}${rectLayer('SofaSeat', '#D97706', -2.92, -0.72, -0.48, -0.96)}`;
 
     const actorGroundXml = urls.ground
-      ? importImageLayer('IndoorGroundAsset', urls.ground)
+      ? importImageLayer('IndoorGroundAsset', urls.ground, 1, 0, 0, ENV_LAYER_BOUNDS)
       : `${rectLayer('IndoorFloor', pal.floor, -hw, groundY + 0.06, hw, -hh)}${rectLayer('FloorPlankLine1', pal.trim, -hw, groundY - 0.18, hw, groundY - 0.21, 0.40)}${rectLayer('FloorPlankLine2', pal.trim, -hw, groundY - 0.52, hw, groundY - 0.56, 0.40)}`;
 
     const fgXml = urls.foreground
-      ? importImageLayer('IndoorFgAsset', urls.foreground)
+      ? importImageLayer('IndoorFgAsset', urls.foreground, 1, 0, 0, ENV_LAYER_BOUNDS)
       : `${rectLayer('CurtainL', '#7F1D1D', -4.7, 2.35, -3.95, -2.35, 0.78)}${rectLayer('CurtainR', '#7F1D1D', 3.95, 2.35, 4.7, -2.35, 0.78)}`;
 
     const gradeXml = `${tod.overlayAlpha > 0 ? rectLayer('IndoorTimeGrade', tod.overlayHex, -hw, hh, hw, -hh, tod.overlayAlpha * 0.42) : ''}${vignetteXml}`;
@@ -1887,11 +1903,11 @@ function buildEnvironmentPlanesV2(
     : '';
 
   const skyXml = urls.sky
-    ? importImageLayer('OutdoorSkyAsset', urls.sky)
+    ? importImageLayer('OutdoorSkyAsset', urls.sky, 1, 0, 0, ENV_LAYER_BOUNDS)
     : `${rectLayer('SkyTop', tod.skyTop, -hw, hh, hw, -0.6)}${rectLayer('SkyHorizon', tod.skyBottom, -hw, 0.65, hw, -1.25)}${skyStars}${circleLayer('CelestialBody', tod.celestialHex, tod.celestialX, tod.celestialY, 0.42, 0.90)}${cloudAnim}`;
 
   const farXml = urls.far
-    ? importImageLayer('OutdoorFarAsset', urls.far)
+    ? importImageLayer('OutdoorFarAsset', urls.far, 1, 0, 0, ENV_LAYER_BOUNDS)
     : (envType === 'city' || envType === 'street' || envType === 'market')
       ? `${rectLayer('SkylineBldg1', '#0F172A', -4.8, 0.85, -3.1, groundY)}${rectLayer('SkylineBldg2', pal.ridge, -2.9, 1.35, -1.2, groundY)}${rectLayer('SkylineBldg3', '#0F172A', -0.8, 0.65, 0.9, groundY)}${rectLayer('SkylineBldg4', pal.ridge, 1.4, 1.48, 3.2, groundY)}${rectLayer('BldgWin1', tod.windowLightHex, -2.55, 0.85, -2.25, 0.55, 0.85)}${rectLayer('BldgWin2', tod.windowLightHex, 1.85, 1.05, 2.15, 0.75, 0.85)}`
       : envType === 'mountain' || envType === 'camp'
@@ -1900,22 +1916,66 @@ function buildEnvironmentPlanesV2(
           ? `${rectLayer('HorizonWater', pal.path, -hw, -0.35, hw, groundY)}${circleLayer('FarShore', pal.ridge, -2.4, -1.7, 2.2, 0.75)}`
           : `${circleLayer('FarRidge1', pal.ridge, -2.6, -2.3, 2.6, 0.85)}${circleLayer('FarRidge2', pal.ridge, 2.2, -2.6, 3.1, 0.90)}`;
 
+  const villageHouse = (
+    prefix: string,
+    x1: number,
+    w: number,
+    h: number,
+    wallHex: string,
+    roofHex: string,
+  ): string => {
+    const x2 = x1 + w;
+    const baseY = groundY + 0.04;
+    const topY = baseY + h;
+    const doorX1 = x1 + w * 0.42;
+    const doorX2 = x1 + w * 0.58;
+    const winL1 = x1 + w * 0.12;
+    const winL2 = x1 + w * 0.29;
+    const winR1 = x1 + w * 0.71;
+    const winR2 = x1 + w * 0.88;
+    const winBot = baseY + h * 0.34;
+    const winTop = baseY + h * 0.64;
+    const winMidX = (winL1 + winL2) * 0.5;
+    const winRMidX = (winR1 + winR2) * 0.5;
+    const winMidY = (winBot + winTop) * 0.5;
+    return [
+      rectLayer(`${prefix}_Wall`, wallHex, x1, topY, x2, baseY),
+      rectLayer(`${prefix}_Plinth`, '#B59B78', x1 - 0.04, baseY + 0.12, x2 + 0.04, baseY),
+      rectLayer(`${prefix}_VerandaBeam`, '#5D4037', x1 - 0.08, baseY + h * 0.70, x2 + 0.08, baseY + h * 0.65),
+      rectLayer(`${prefix}_PostL`, '#5D4037', x1 + 0.06, baseY + h * 0.65, x1 + 0.11, baseY),
+      rectLayer(`${prefix}_PostR`, '#5D4037', x2 - 0.11, baseY + h * 0.65, x2 - 0.06, baseY),
+      rectLayer(`${prefix}_RoofLower`, roofHex, x1 - 0.18, topY + 0.14, x2 + 0.18, topY - 0.02),
+      rectLayer(`${prefix}_RoofMid`, deriveShadeHex(roofHex, 0.88), x1 - 0.06, topY + 0.29, x2 + 0.06, topY + 0.12),
+      rectLayer(`${prefix}_RoofPeak`, deriveHighlightHex(roofHex, 1.18), x1 + 0.16, topY + 0.36, x2 - 0.16, topY + 0.27),
+      rectLayer(`${prefix}_DoorFrame`, '#3E2723', doorX1 - 0.02, baseY + h * 0.62, doorX2 + 0.02, baseY),
+      rectLayer(`${prefix}_DoorLeaf`, '#6D4C41', doorX1, baseY + h * 0.59, doorX2, baseY + 0.02),
+      rectLayer(`${prefix}_WinLFrame`, '#4E342E', winL1 - 0.02, winTop + 0.02, winL2 + 0.02, winBot - 0.02),
+      rectLayer(`${prefix}_WinLGlass`, tod.windowLightHex, winL1, winTop, winL2, winBot, 0.90),
+      rectLayer(`${prefix}_WinLMulV`, '#4E342E', winMidX - 0.01, winTop, winMidX + 0.01, winBot),
+      rectLayer(`${prefix}_WinLMulH`, '#4E342E', winL1, winMidY + 0.01, winL2, winMidY - 0.01),
+      rectLayer(`${prefix}_WinRFrame`, '#4E342E', winR1 - 0.02, winTop + 0.02, winR2 + 0.02, winBot - 0.02),
+      rectLayer(`${prefix}_WinRGlass`, tod.windowLightHex, winR1, winTop, winR2, winBot, 0.90),
+      rectLayer(`${prefix}_WinRMulV`, '#4E342E', winRMidX - 0.01, winTop, winRMidX + 0.01, winBot),
+      rectLayer(`${prefix}_WinRMulH`, '#4E342E', winR1, winMidY + 0.01, winR2, winMidY - 0.01),
+    ].join('');
+  };
+
   const midXml = urls.mid
-    ? importImageLayer('OutdoorMidAsset', urls.mid)
+    ? importImageLayer('OutdoorMidAsset', urls.mid, 1, 0, 0, ENV_LAYER_BOUNDS)
     : (envType === 'street' || envType === 'city')
       ? `${rectLayer('LampPostL', '#334155', -2.45, 0.45, -2.35, groundY)}${circleLayer('LampGlowL', '#FDE68A', -2.40, 0.52, 0.24, 0.42)}${rectLayer('LampPostR', '#334155', 2.25, 0.45, 2.35, groundY)}${circleLayer('LampGlowR', '#FDE68A', 2.30, 0.52, 0.24, 0.42)}`
       : envType === 'school'
         ? `${rectLayer('SchoolHall', '#F3E5D0', -2.4, 0.65, 2.4, groundY)}${rectLayer('SchoolRoof', '#991B1B', -2.55, 0.80, 2.55, 0.60)}`
         : envType === 'village'
-          ? `${rectLayer('CottageWall', '#E9D5B8', -2.8, -0.05, -1.1, groundY)}${rectLayer('CottageRoof', '#A14834', -2.95, 0.28, -0.95, -0.05)}${rectLayer('TreeTrunkR', '#5D4037', 2.75, -0.25, 2.98, groundY)}${circleLayer('TreeCanopyR', '#2F7D3E', 2.86, 0.14, 0.58)}`
+          ? `${villageHouse('CottageLeft', -3.05, 1.85, 1.12, '#E9D5B8', '#A14834')}${villageHouse('CottageRight', 1.15, 1.95, 1.24, '#DFCCB0', '#7C5840')}${rectLayer('TreeTrunkC', '#5D4037', -0.45, 0.15, -0.27, groundY)}${circleLayer('TreeCanopyCL', '#256634', -0.64, 0.22, 0.36)}${circleLayer('TreeCanopyCR', '#256634', -0.08, 0.20, 0.34)}${circleLayer('TreeCanopyCTop', '#3E9149', -0.36, 0.48, 0.44)}${rectLayer('TreeTrunkR', '#5D4037', 3.25, 0.08, 3.42, groundY)}${circleLayer('TreeCanopyR', '#2F7D3E', 3.34, 0.38, 0.52)}${circleLayer('BushL', '#2E7D32', -1.05, groundY + 0.14, 0.26)}${circleLayer('BushR', '#33691E', 0.92, groundY + 0.12, 0.24)}`
           : `${rectLayer('TreeTrunkL', '#5D4037', -3.05, -0.15, -2.80, groundY)}${circleLayer('TreeCanopyL', envType === 'studio_dusk' ? '#1E3A5F' : '#15803D', -2.92, 0.25, 0.62)}${rectLayer('TreeTrunkR', '#5D4037', 2.85, -0.25, 3.08, groundY)}${circleLayer('TreeCanopyR', envType === 'studio_dusk' ? '#1E3A5F' : '#166534', 2.96, 0.12, 0.56)}`;
 
   const actorGroundXml = urls.ground
-    ? importImageLayer('OutdoorGroundAsset', urls.ground)
-    : `${rectLayer('GroundPlane', pal.ground, -hw, groundY + 0.08, hw, -hh)}${rectLayer('WalkPath', pal.path, -hw, groundY + 0.04, hw, groundY - 0.36, 0.55)}`;
+    ? importImageLayer('OutdoorGroundAsset', urls.ground, 1, 0, 0, ENV_LAYER_BOUNDS)
+    : `${rectLayer('GroundPlane', pal.ground, -hw, groundY + 0.08, hw, -hh)}${rectLayer('WalkPath', pal.path, -hw, groundY + 0.04, hw, groundY - 0.36, 0.62)}${envType === 'village' ? rectLayer('VillageLaneEdge', '#9A7243', -hw, groundY - 0.34, hw, groundY - 0.40, 0.55) : ''}`;
 
   const fgXml = urls.foreground
-    ? importImageLayer('OutdoorFgAsset', urls.foreground)
+    ? importImageLayer('OutdoorFgAsset', urls.foreground, 1, 0, 0, ENV_LAYER_BOUNDS)
     : `${circleLayer('FgFoliageL', '#064E3B', -4.35, -1.65, 0.82, 0.72)}${circleLayer('FgFoliageR', '#064E3B', 4.35, -1.72, 0.78, 0.72)}`;
 
   const gradeXml = `${tod.overlayAlpha > 0 ? rectLayer('OutdoorTimeGrade', tod.overlayHex, -hw, hh, hw, -hh, tod.overlayAlpha * 0.45) : ''}${vignetteXml}`;

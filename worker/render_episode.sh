@@ -74,6 +74,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { validateAndRepairEpisodeContinuity } from './server/engines/cartoon2d/continuityValidator.ts';
 import { CartoonAssetPipeline } from './server/engines/cartoon2d/assetPipeline.ts';
+import { planEpisodeAnimalInteractions } from './server/engines/cartoon2d/animals/sceneActionPlanner.ts';
+import { rasterizeManifestAssetsToPng } from './server/engines/cartoon2d/svgRasterizer.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
 (async () => {
   const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
@@ -84,6 +86,14 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
     manifest.scenes.some((s) => s.rigCompilerVersion === 'synfig-rig-v2');
   const outDir = process.argv[2];
   if (usesV2) {
+    if (!Array.isArray(manifest.animals) || manifest.animals.length === 0) {
+      const animalPlan = planEpisodeAnimalInteractions(manifest);
+      if (animalPlan.animals.length > 0) {
+        manifest.animals = animalPlan.animals;
+        manifest.scenes = animalPlan.scenes;
+        console.log('Phase G planned ' + animalPlan.animals.length + ' animal(s) for v2 episode.');
+      }
+    }
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
       syncCloudinary: false,
@@ -131,6 +141,8 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
         }
       }
     }
+    const rasterStats = rasterizeManifestAssetsToPng(manifest);
+    console.log('SVG->PNG rasterizer=' + (rasterStats.tool || 'NONE') + ' total=' + rasterStats.totalUniqueSvgs + ' converted=' + rasterStats.converted + ' cached=' + rasterStats.cached + ' failed=' + rasterStats.failed);
   }
   fs.writeFileSync(path.join(outDir, 'manifest.resolved.json'), JSON.stringify(manifest, null, 2), 'utf-8');
   let totalLipSync = 0;
