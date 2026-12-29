@@ -14,7 +14,7 @@ import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
   if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
   const sizeSuffix = width && height ? `.w${width}h${height}` : '';
-  const pngPath = assetPath.replace(/\\.svg$/i, `${sizeSuffix}.png`);
+  const pngPath = assetPath.replace(/\.svg$/i, `${sizeSuffix}.png`);
   try {
     if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0 && fs.statSync(pngPath).mtimeMs >= fs.statSync(assetPath).mtimeMs) return pngPath;
   } catch { /* Regenerate a missing or stale cache entry. */ }
