@@ -565,6 +565,39 @@ export async function generateProceduralSfx(
     dur = 1.8;
     filter = 'bandpass=f=1800:width_type=h:w=1600';
   }
+  else if (tag === 'birds') {
+    expr = '0.18*sin(2*PI*(1900+420*sin(2*PI*3*t))*t)*exp(-1.1*mod(t,0.42))';
+    dur = 1.7;
+    filter = 'highpass=f=900';
+  } else if (tag === 'water' || tag === 'rain') {
+    expr = '0.22*(2*random(0)-1)*(0.65+0.35*sin(2*PI*5*t))';
+    dur = tag === 'rain' ? 2.4 : 1.8;
+    filter = tag === 'rain' ? 'bandpass=f=1500:width_type=h:w=2400' : 'lowpass=f=1100';
+  } else if (tag === 'crowd') {
+    expr = '0.16*(2*random(0)-1)*(0.5+0.5*sin(2*PI*2*t))';
+    dur = 2.2;
+    filter = 'bandpass=f=700:width_type=h:w=1100';
+  } else if (tag === 'crickets') {
+    expr = '0.18*sin(2*PI*4200*t)*pow(abs(sin(2*PI*7*t)),8)';
+    dur = 2.0;
+    filter = 'highpass=f=2500';
+  } else if (tag === 'door') {
+    expr = '0.35*sin(2*PI*(95-35*t)*t)*exp(-8*t)';
+    dur = 0.65;
+    filter = 'lowpass=f=500';
+  } else if (tag === 'splash') {
+    expr = '0.32*(2*random(0)-1)*exp(-3*t)*abs(sin(2*PI*18*t))';
+    dur = 0.8;
+    filter = 'bandpass=f=900:width_type=h:w=1500';
+  } else if (tag === 'fire_crackle') {
+    expr = '0.24*(2*random(0)-1)*pow(abs(sin(2*PI*9*t)),7)';
+    dur = 1.8;
+    filter = 'highpass=f=450';
+  } else if (tag === 'wind') {
+    expr = '0.22*(2*random(0)-1)*sin(PI*t/2)';
+    dur = 2.0;
+    filter = 'lowpass=f=700';
+  }
 
   await execFileAsync(
     'ffmpeg',
