@@ -112,6 +112,21 @@ async function main() {
       assert.equal(check.ok, true, `Invalid generated SVG: ${file}`);
     }
 
+    const alternate = makeCharacter();
+    alternate.id = 'raihan';
+    alternate.appearance = {
+      ...alternate.appearance!,
+      hairStyle: 'short_spiky',
+      eyeShape: 'round',
+      clothingStyle: 'hoodie',
+      shoeStyle: 'boots',
+    };
+    const alternatePack = materializeCharacterAssetPack({ design: alternate, cacheRootDir: tmp });
+    const alternateFront = alternatePack.manifest.views.front as Record<string, string>;
+    assert.match(fs.readFileSync(alternateFront.eyes, 'utf8'), /ellipse/);
+    assert.match(fs.readFileSync(alternateFront.clothing, 'utf8'), /M188 130/);
+    assert.match(fs.readFileSync(alternateFront.left_foot, 'utf8'), /M155 70/);
+
     const scene = makeScene();
     const episode = {
       schemaVersion: 1,
