@@ -94,9 +94,9 @@ async function main() {
     assert.match(fs.readFileSync(front.left_upper_arm, 'utf8'), /M256 38 C190 38/);
     assert.match(fs.readFileSync(front.right_forearm, 'utf8'), /M256 38 C190 38/);
     assert.match(hair, /long_wavy|Q|C/);
-    assert.match(hair, /url\\(#hair\\)/);
-    assert.match(thigh, /url\\(#pants\\)/);
-    assert.match(fs.readFileSync(front.left_upper_arm, 'utf8'), /url\\(#skin\\)/);
+    assert.match(hair, /url\(#hair\)/);
+    assert.match(thigh, /url\(#pants\)/);
+    assert.match(fs.readFileSync(front.left_upper_arm, 'utf8'), /url\(#skin\)/);
     assert.notEqual(
       fs.readFileSync(directPack.manifest.views.profile.face, 'utf8'),
       face,
