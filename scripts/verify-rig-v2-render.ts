@@ -45,6 +45,8 @@ interface SceneVerificationReport {
   xmlError: string | null;
   staticChecks: {
     parallaxPlaneCount: number;
+    svgImportCount: number;
+    pngImportCount: number;
     hasMouthVisemeSwitch: boolean;
     presentVisemeNames: string[];
     hasLeftAndRightArticulatedArms: boolean;
@@ -224,6 +226,8 @@ function inspectStaticXmlMetrics(xml: string): SceneVerificationReport['staticCh
   const presentVisemeNames = ALL_VISEMES.filter((v) => xml.includes(`desc="viseme_${v}"`));
   return {
     parallaxPlaneCount: new Set(planeMatches).size,
+    svgImportCount: (xml.match(/<string>[^<]+\.svg<\/string>/gi) ?? []).length,
+    pngImportCount: (xml.match(/<string>[^<]+\.png<\/string>/gi) ?? []).length,
     hasMouthVisemeSwitch: xml.includes('type="switch"') && xml.includes('desc="MouthVisemeSwitch"'),
     presentVisemeNames,
     hasLeftAndRightArticulatedArms:
@@ -311,6 +315,14 @@ async function runSuite(params: {
       `[${suite}/${scene.id}] Compiled .sif (${sceneReport.sifBytes}B, resolved=${resolvedCompiler}, xmlValid=${xmlCheck.valid}, planes=${sceneReport.staticChecks.parallaxPlaneCount}, visemes=${sceneReport.staticChecks.presentVisemeNames.length}/8)`,
     );
 
+    if (sceneReport.staticChecks.svgImportCount > 0) {
+      sceneReport.error = `Synfig cannot import SVG artwork as bitmap assets (${sceneReport.staticChecks.svgImportCount} SVG imports remain); rasterize all artwork to PNG first.`;
+      allSynfigParsedAndRendered = false;
+      sceneReports.push(sceneReport);
+      logLine(logPath, `[${suite}/${scene.id}] ERROR: ${sceneReport.error}`);
+      continue;
+    }
+
     if (resolvedCompiler !== compilerVersion) {
       sceneReport.error = `Expected resolvedCompiler=${compilerVersion}, got ${resolvedCompiler}`;
       allSynfigParsedAndRendered = false;
@@ -358,6 +370,9 @@ async function runSuite(params: {
     );
     const elapsedMs = Date.now() - t0;
     const combinedOutput = `${synfigRes.stdout ?? ''}\n${synfigRes.stderr ?? ''}`;
+    const assetImportErrors = combinedOutput.split(/\r?\n/).filter((line) =>
+      /Unable to get frame from|rejected value for parameter 'filename'|Magick\+\+ importer: error occurred/i.test(line),
+    );
     fs.writeFileSync(synfigLogPath, combinedOutput, 'utf-8');
 
     sceneReport.synfigExecuted = true;
@@ -371,13 +386,15 @@ async function runSuite(params: {
       .map((f) => path.join(framesDir, f));
     sceneReport.renderedFrameCount = frameFiles.length;
 
-    if (synfigRes.error || synfigRes.status !== 0 || frameFiles.length === 0) {
+    if (synfigRes.error || synfigRes.status !== 0 || frameFiles.length === 0 || assetImportErrors.length > 0) {
       allSynfigParsedAndRendered = false;
       const errTail = combinedOutput.trim().split(/\r?\n/).slice(-25).join('\n');
-      sceneReport.synfigErrorTail = errTail || synfigRes.error?.message || `Exit code ${synfigRes.status}`;
-      sceneReport.error = synfigRes.error
-        ? `Synfig spawn error: ${synfigRes.error.message}`
-        : `Synfig failed (exit=${synfigRes.status}, frames=${frameFiles.length})`;
+      sceneReport.synfigErrorTail = assetImportErrors.slice(-25).join('\n') || errTail || synfigRes.error?.message || `Exit code ${synfigRes.status}`;
+      sceneReport.error = assetImportErrors.length > 0
+        ? `Synfig rejected ${assetImportErrors.length} imported image asset(s)`
+        : synfigRes.error
+          ? `Synfig spawn error: ${synfigRes.error.message}`
+          : `Synfig failed (exit=${synfigRes.status}, frames=${frameFiles.length})`;
       logLine(logPath, `[${suite}/${scene.id}] ERROR: ${sceneReport.error}`);
       sceneReports.push(sceneReport);
       continue;
