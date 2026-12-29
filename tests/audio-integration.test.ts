@@ -13,6 +13,7 @@ import {
   type SynthesizedLineResult,
 } from '../server/engines/cartoon2d/audioEngine.ts';
 import { extractWavRmsEnvelope } from '../server/engines/cartoon2d/lipSync.ts';
+import { buildSceneAudioCues } from '../server/engines/cartoon2d/sceneAudioDirector.ts';
 import type { CharacterDesign, DialogueLine, EpisodeManifest, MusicCue } from '../server/engines/cartoon2d/types.ts';
 
 let passed = 0;
@@ -258,6 +259,69 @@ async function run() {
       assert.equal(metrics.clippedSamples, 0, `expected zero clipped samples, got ${metrics.clippedSamples}`);
       assert.ok(metrics.peakAmplitude <= 0.99, `peak exceeded safe ceiling: ${metrics.peakAmplitude}`);
       assert.ok(metrics.rmsAmplitude > 0.05, 'mixed track appears too quiet');
+    });
+
+
+    await test('story-directed scene cues flow through cached SFX preparation into the real FFmpeg scene mix', async () => {
+      const cues = buildSceneAudioCues({
+        durationSeconds: 6,
+        mood: 'tense',
+        backgroundDescription: 'A rainy Bangladeshi village beside a river at night',
+        actionSummary: 'A character runs along the wet path and jumps into the river',
+        environmentType: 'village',
+        weather: 'rain',
+        timeOfDay: 'night',
+        actions: ['run', 'jump into river'],
+      });
+      assert.ok(cues.some((cue) => cue.sfxTag === 'rain'));
+      assert.ok(cues.some((cue) => cue.sfxTag === 'water' || cue.sfxTag === 'splash'));
+      assert.ok(cues.some((cue) => cue.sfxTag === 'whoosh' || cue.sfxTag === 'footsteps'));
+
+      const manifest = {
+        id: 'story-audio-integration',
+        title: 'Rainy village test',
+        synopsis: 'A story-aware sound mix test',
+        language: 'bn-BD',
+        totalPlannedDurationSeconds: 6,
+        fps: 24,
+        width: 640,
+        height: 360,
+        characters: [],
+        scenes: [{
+          id: 'rainy-village',
+          title: 'River crossing',
+          durationSeconds: 6,
+          backgroundPreset: 'sunny_park',
+          backgroundDescription: 'Rainy village riverbank',
+          timeOfDay: 'night',
+          musicCues: cues,
+          dialogue: [],
+          characters: [],
+          transitionOut: 'cut',
+          transitionDurationSeconds: 0,
+        }],
+      } as unknown as EpisodeManifest;
+      const plan = await prepareEpisodeAudioAssets(manifest, {
+        cacheDir: path.join(tmpRoot, 'story-sfx-cache'),
+      });
+      assert.ok(plan.scenes[0].sfxCues.length >= 3);
+      const output = path.join(tmpRoot, 'story-directed-mix.wav');
+      const metrics = await mixSceneAudioTrack({
+        workDir: path.join(tmpRoot, 'story-directed-work'),
+        outputWavPath: output,
+        sceneDurationSeconds: 6,
+        musicMood: plan.scenes[0].musicMood,
+        sfxCues: plan.scenes[0].sfxCues,
+        dialogueClips: [],
+        environmentAmbience: {
+          envSpec: { kind: 'outdoor', environmentType: 'village', weather: 'rain', weatherIntensity: 0.8 },
+          timeOfDay: 'night',
+        },
+      });
+      assert.equal(metrics.sampleRate, 48000);
+      assert.equal(metrics.clippedSamples, 0);
+      assert.ok(Math.abs(metrics.durationSeconds - 6) <= 0.02);
+      assert.ok(metrics.rmsAmplitude > 0.005);
     });
 
     await test('10-minute benchmark manifest preserves voices, 2,112 lipSyncCues, 15 SFX, and reuses all 80 cached TTS lines', async () => {
