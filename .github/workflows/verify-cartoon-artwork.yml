@@ -1,0 +1,58 @@
+name: Verify Rig V2 Cartoon Artwork
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/rig-v2-realistic-artwork.test.ts"
+      - "tests/phase2-character-system.test.ts"
+      - "tests/phase3-environment-engine.test.ts"
+      - "scripts/verify-rig-v2-render.ts"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/verify-cartoon-artwork.yml"
+  push:
+    branches: [fix/phase3-environment-engine]
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/rig-v2-realistic-artwork.test.ts"
+      - "tests/phase2-character-system.test.ts"
+      - "tests/phase3-environment-engine.test.ts"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/verify-cartoon-artwork.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-cartoon-artwork-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  artwork-and-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.15.1"
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install SVG rasterizer
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
+      - name: TypeScript check
+        run: npm run lint
+      - name: Rig V2 detailed artwork and renderer integration
+        run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
+      - name: Phase 2 character regression
+        run: node --import tsx tests/phase2-character-system.test.ts
+      - name: Phase 3 environment and prop regression
+        run: node --import tsx tests/phase3-environment-engine.test.ts
