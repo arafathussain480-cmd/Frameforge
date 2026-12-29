@@ -154,9 +154,9 @@ async function main() {
       assert.equal(environmentPng.width, episode.width, `${layer} PNG width must match the episode`);
       assert.equal(environmentPng.height, episode.height, `${layer} PNG height must match the episode`);
     }
-    const midSvgPath = scene.environmentSpec!.layerAssetUrls!.mid!.replace(/\\.w\\d+h\\d+\\.png$/i, '.svg');
-    const farSvgPath = scene.environmentSpec!.layerAssetUrls!.far!.replace(/\\.w\\d+h\\d+\\.png$/i, '.svg');
-    const groundSvgPath = scene.environmentSpec!.layerAssetUrls!.ground!.replace(/\\.w\\d+h\\d+\\.png$/i, '.svg');
+    const midSvgPath = scene.environmentSpec!.layerAssetUrls!.mid!.replace(/\.w\d+h\d+\.png$/i, '.svg');
+    const farSvgPath = scene.environmentSpec!.layerAssetUrls!.far!.replace(/\.w\d+h\d+\.png$/i, '.svg');
+    const groundSvgPath = scene.environmentSpec!.layerAssetUrls!.ground!.replace(/\.w\d+h\d+\.png$/i, '.svg');
     assert.match(fs.readFileSync(midSvgPath, 'utf8'), /tinRibs|tinRoof/, 'Village houses must use detailed tin-roof artwork');
     assert.match(fs.readFileSync(farSvgPath, 'utf8'), /farRiceRows/, 'Village distance plane must include paddy-field texture');
     assert.match(fs.readFileSync(groundSvgPath, 'utf8'), /riceTexture/, 'Village ground plane must include rice and grass detail');
