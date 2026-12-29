@@ -7,6 +7,13 @@ run-name: "Frameforge Rig v2 Verify · ${{ inputs.only }}"
 # - Makes ZERO Gemini/OpenRouter/TTS API calls.
 
 on:
+  push:
+    branches: [fix/phase3-environment-engine]
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/fixtures/rig-v2-verification-manifest.ts"
+      - "scripts/verify-rig-v2-render.ts"
+      - ".github/workflows/verify-rig-v2-render.yml"
   pull_request:
     branches: [main]
     paths:
