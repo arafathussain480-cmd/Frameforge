@@ -141,13 +141,16 @@ async function main() {
 
     assert.equal(result.generatedCount, 2, 'One character pack and one environment pack should be generated');
     assert.ok(character.rigAssetPack?.views?.three_quarter?.face);
+    assert.match(character.rigAssetPack!.views!.three_quarter!.face!, /\\.png$/i, 'Synfig must receive rasterized character PNGs');
     assert.ok(fs.existsSync(character.rigAssetPack!.views!.three_quarter!.face!));
     for (const layer of ['sky', 'far', 'mid', 'ground', 'foreground'] as const) {
       const asset = scene.environmentSpec?.layerAssetUrls?.[layer];
       assert.ok(asset && fs.existsSync(asset), `Scene is missing connected ${layer} environment asset`);
+      assert.match(asset!, /\\.png$/i, `Synfig must receive rasterized ${layer} environment PNG`);
     }
     for (const prop of scene.environmentSpec?.props ?? []) {
-      assert.ok(prop.assetUrl && fs.existsSync(prop.assetUrl), `Prop ${prop.id} is missing its SVG asset`);
+      assert.ok(prop.assetUrl && fs.existsSync(prop.assetUrl), `Prop ${prop.id} is missing its rasterized asset`);
+      assert.match(prop.assetUrl!, /\\.png$/i, `Synfig must receive rasterized prop PNG for ${prop.id}`);
     }
 
     const xml = compileSceneToSynfigXmlV2(scene, [character], { width: 1280, height: 720, fps: 24 });
