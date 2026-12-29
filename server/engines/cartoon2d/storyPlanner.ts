@@ -259,7 +259,8 @@ function normalizeManifest(
         pantsHex: sanitizeHex(pal.pantsHex, '#334155'),
         accentHex: sanitizeHex(pal.accentHex, '#F59E0B'),
       },
-      rigVersion: 'synfig-rig-v1',
+      // New AI-planned cartoons use the detailed illustrated v2 rig; existing saved v1 manifests remain unchanged.
+      rigVersion: 'synfig-rig-v2',
       ...(typeof obj.characterProfileId === 'string' && obj.characterProfileId.trim()
         ? { characterProfileId: obj.characterProfileId.trim().slice(0, 64) }
         : {}),
@@ -377,6 +378,7 @@ function normalizeManifest(
         },
       ],
       actionSummary: String(obj.actionSummary ?? '').slice(0, 320),
+      rigCompilerVersion: 'synfig-rig-v2',
       ...(obj.environmentSpec && typeof obj.environmentSpec === 'object'
         ? { environmentSpec: obj.environmentSpec as SceneSpec['environmentSpec'] }
         : {}),
@@ -477,7 +479,10 @@ export async function planCartoonEpisodeWithAi(
     'Allowed voiceId values: Puck, Charon, Kore, Fenrir, Zephyr.',
     'Allowed musicMood values: upbeat, calm, mysterious, dramatic, comedic, resolution.',
     'Allowed sfxTag values: whoosh, pop, ding, footsteps, applause, chime, thunder, or empty string.',
-    'Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame, place every speaker on stage in their scene, keep character IDs consistent across scenes, and maintain logical facing/spatial continuity from scene to scene.',
+    'VISUAL QUALITY REQUIREMENT: design premium hand-crafted cinematic 2D characters, never primitive stick figures or flat rectangles. Give every recurring character a distinctive, age-appropriate face shape, expressive large eyes, shaped brows, nose, ears, detailed hairstyle, layered clothing with collars/seams/folds/patterns, natural skin/hair/fabric colors, properly proportioned torso, shoulders, elbows, wrists, hands, hips, knees, ankles and shoes. Keep the same face, outfit, palette, body proportions and accessories in every scene.',
+    'ENVIRONMENT DIRECTION: every scene must describe a specific story-relevant place with foreground, midground and distant background details, natural light, atmospheric depth, ground contact, local architecture, vegetation, weather and meaningful props. For Bangladeshi village stories prefer authentic homesteads, tin/bamboo/mud houses, courtyards, ponds, paddy fields, bamboo groves, banana/palm trees, fences, paths, boats and village market details only when relevant to the scene; do not repeat one generic backdrop.',
+    'Include animals and small environmental life only when the story location and action call for them (for example cows, goats, chickens, ducks, dogs, cats, birds, butterflies or fish); give each a clear story purpose, correct scale, placement and interaction, and do not add random decorative animals.',
+    'Stage scenes like a professional animated film: varied wide/medium/close framing, clear silhouettes, believable character-to-prop interaction, grounded feet, readable expressions and action continuity. Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame, place every speaker on stage in their scene, keep character IDs consistent across scenes, and maintain logical facing/spatial continuity from scene to scene.',
   ].join(' ');
 
   const userPrompt = [
