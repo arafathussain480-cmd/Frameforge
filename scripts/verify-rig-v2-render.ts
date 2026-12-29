@@ -192,6 +192,22 @@ function probeTool(cmd: string, args: string[]): { available: boolean; version: 
   return { available: true, version: firstLine ?? 'available' };
 }
 
+function probeSynfigTool(): { available: boolean; version: string | null } {
+  // Synfig 1.5.x prints its version but may return exit code 3 for --version.
+  // Detect the executable independently; the real render invocation below is
+  // the authoritative functional check.
+  const located = spawnSync('which', ['synfig'], { encoding: 'utf-8', timeout: 10_000 });
+  if (located.error || located.status !== 0) {
+    return { available: false, version: null };
+  }
+  const versionResult = spawnSync('synfig', ['--version'], { encoding: 'utf-8', timeout: 10_000 });
+  const firstLine = `${versionResult.stdout ?? ''}\n${versionResult.stderr ?? ''}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  return { available: true, version: firstLine ?? 'synfig executable found' };
+}
+
 function validateXmlWithPython(xmlPath: string): { valid: boolean; error: string | null } {
   const res = spawnSync(
     'python3',
@@ -593,7 +609,7 @@ async function main(): Promise<void> {
   const logPath = path.join(outDir, 'verify.log');
   fs.writeFileSync(logPath, '', 'utf-8');
 
-  const synfigProbe = probeTool('synfig', ['--version']);
+  const synfigProbe = probeSynfigTool();
   const ffmpegProbe = probeTool('ffmpeg', ['-version']);
   const ffprobeProbe = probeTool('ffprobe', ['-version']);
   const python3Probe = probeTool('python3', ['--version']);
