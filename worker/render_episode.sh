@@ -88,10 +88,10 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
   if (usesV2) {
     if (!Array.isArray(manifest.animals) || manifest.animals.length === 0) {
       const animalPlan = planEpisodeAnimalInteractions(manifest);
-      if (animalPlan.animals.length > 0) {
-        manifest.animals = animalPlan.animals;
-        manifest.scenes = animalPlan.scenes;
-        console.log('Phase G planned ' + animalPlan.animals.length + ' animal(s) for v2 episode.');
+      if (Number(animalPlan.animalCount || 0) > 0) {
+        manifest.animals = animalPlan.manifest.animals || [];
+        manifest.scenes = animalPlan.manifest.scenes || manifest.scenes;
+        console.log('Phase G planned ' + animalPlan.animalCount + ' animal(s) for v2 episode.');
       }
     }
     const assetPipeline = new CartoonAssetPipeline({
