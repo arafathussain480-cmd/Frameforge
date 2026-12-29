@@ -411,7 +411,8 @@ export function buildCharacterPartSvg(
     case 'right_hand': {
       const flip = part === 'left_hand' ? -1 : 1;
       const defs = radialGrad(`${gBase}_hn`, p.skinLight, p.skinShade, '40%', '35%', '70%');
-      const body = `<ellipse cx="256" cy="248" rx="92" ry="118" fill="url(#${gBase}_hn)" ${stroke}/><ellipse cx="${256 + flip * 78}" cy="212" rx="34" ry="52" transform="rotate(${flip * 26} ${256 + flip * 78} 212)" fill="${p.skin}" ${stroke}/><path d="M220 302 V352 M256 308 V364 M292 302 V352" stroke="${p.skinShade}" stroke-width="5" stroke-linecap="round"/>`;
+      const thumbPath = part === 'left_hand' ? 'M190 260 Q128 242 112 190 Q104 160 126 150 Q150 142 164 174 L218 230' : 'M322 260 Q384 242 400 190 Q408 160 386 150 Q362 142 348 174 L294 230';
+      const body = `<path d="M178 238 Q168 276 184 328 Q204 390 256 398 Q308 390 328 328 Q344 276 334 238 Q320 196 286 190 H226 Q192 196 178 238Z" fill="url(#${gBase}_hn)" ${stroke}/><path d="${thumbPath}" fill="url(#${gBase}_hn)" ${stroke}/><path d="M202 242 Q190 198 190 92 M232 220 Q223 160 226 66 M264 216 Q264 146 266 58 M294 228 Q306 164 306 78" fill="none" stroke="${p.ink}" stroke-width="29" stroke-linecap="round"/><path d="M202 242 Q190 198 190 92 M232 220 Q223 160 226 66 M264 216 Q264 146 266 58 M294 228 Q306 164 306 78" fill="none" stroke="${p.skin}" stroke-width="23" stroke-linecap="round"/><path d="M206 302 Q256 326 306 302 M220 344 Q256 360 292 344 M224 260 Q256 274 288 260" fill="none" stroke="${p.skinDeep}" stroke-width="5" stroke-linecap="round" opacity="0.48"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_thigh':
