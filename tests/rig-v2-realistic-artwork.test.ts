@@ -91,6 +91,8 @@ async function main() {
     assert.match(face, /E98B83|ellipse/);
     assert.match(torso, /stroke-dasharray|stroke-width/);
     assert.notEqual(torso, thigh, 'Torso and leg must not reuse the same placeholder silhouette');
+    assert.match(fs.readFileSync(front.left_upper_arm, 'utf8'), /M256 38 C190 38/);
+    assert.match(fs.readFileSync(front.right_forearm, 'utf8'), /M256 38 C190 38/);
     assert.match(hair, /long_wavy|Q|C/);
     assert.notEqual(
       fs.readFileSync(directPack.manifest.views.profile.face, 'utf8'),
@@ -156,6 +158,9 @@ async function main() {
 
     const xml = compileSceneToSynfigXmlV2(scene, [character], { width: 1280, height: 720, fps: 24 });
     assert.ok(xml.includes('OutdoorSkyAsset'));
+    const skyLayerStart = xml.indexOf('desc="OutdoorSkyAsset"');
+    assert.ok(skyLayerStart >= 0);
+    assert.ok(xml.slice(skyLayerStart, skyLayerStart + 1200).includes('<x>8.000</x>'), 'Environment artwork must be scaled to fill the scene');
     assert.ok(xml.includes(scene.environmentSpec!.layerAssetUrls!.sky!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.face!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.torso!));
