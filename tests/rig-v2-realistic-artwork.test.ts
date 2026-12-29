@@ -186,6 +186,11 @@ async function main() {
     }
 
     const xml = compileSceneToSynfigXmlV2(scene, [character], { width: 1280, height: 720, fps: 24 });
+    assert.ok(xml.includes('Char_amina_Amina_LeftLeg_HipConnector'), 'Leg rig must overlap the hip/pelvis seam');
+    assert.ok(xml.includes('Char_amina_Amina_LeftLeg_KneeConnector'), 'Leg rig must bridge the knee seam');
+    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_ShoulderConnector'), 'Arm rig must overlap the shoulder seam');
+    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_ElbowConnector'), 'Arm rig must bridge the elbow seam');
+    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_WristConnector'), 'Arm rig must overlap the wrist/hand seam');
     assert.ok(xml.includes('OutdoorSkyAsset'));
     const skyLayerStart = xml.indexOf('desc="OutdoorSkyAsset"');
     assert.ok(skyLayerStart >= 0);
