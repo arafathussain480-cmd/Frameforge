@@ -189,7 +189,14 @@ async function main() {
     assert.ok(xml.includes('OutdoorSkyAsset'));
     const skyLayerStart = xml.indexOf('desc="OutdoorSkyAsset"');
     assert.ok(skyLayerStart >= 0);
-    assert.ok(xml.slice(skyLayerStart, skyLayerStart + 1200).includes('<x>8.000</x>'), 'Environment artwork must be scaled to fill the scene');
+    const skyLayerXml = xml.slice(skyLayerStart, skyLayerStart + 1200);
+    assert.ok(
+      skyLayerXml.includes('<x>-4.480</x>') &&
+      skyLayerXml.includes('<x>4.480</x>') &&
+      skyLayerXml.includes('<y>2.520</y>') &&
+      skyLayerXml.includes('<y>-2.520</y>'),
+      'Environment artwork must use full-frame 16:9 import bounds',
+    );
     assert.ok(xml.includes(scene.environmentSpec!.layerAssetUrls!.sky!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.face!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.torso!));
