@@ -79,7 +79,6 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
   const hairShape = hairPaths(ap.hairStyle, view);
   const side = view === 'profile';
   const back = view === 'back';
-  const flip = view === 'three_quarter' ? 1 : 0;
   let art = '';
 
   switch (part) {
