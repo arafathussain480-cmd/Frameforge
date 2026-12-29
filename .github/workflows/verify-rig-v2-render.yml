@@ -31,6 +31,8 @@ on:
         options:
           - both
           - v2
+          - v2-bn
+          - v2-en
           - v1
 
 permissions:
@@ -87,7 +89,7 @@ jobs:
               console.log('Synfig:', r.environment.synfigAvailable, r.environment.synfigVersion);
               console.log('Actual render executed:', r.actualRenderExecuted);
               console.log('Visual inspection:', r.visualInspectionStatus);
-              for (const k of ['v2', 'v1']) {
+              for (const k of ['v2', 'v2-bn', 'v2-en', 'v1']) {
                 const s = r.suites[k];
                 if (!s) continue;
                 console.log('--- SUITE', k, 'xmlValid=' + s.allXmlValid, 'synfigOK=' + s.allSynfigParsedAndRendered, 'err=' + s.error);
