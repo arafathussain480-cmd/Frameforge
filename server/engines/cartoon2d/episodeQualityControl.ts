@@ -5,7 +5,12 @@ import { probeMediaStreams, type FullMediaProbe } from '../../worker/artifactPro
 import { detectBlackFrames, type BlackFrameSegment } from '../cinematic/qualityControl.ts';
 import { inspectEpisodeAudioQuality, inspectWavFile } from './audioEngine.ts';
 import { computeSceneTimeline } from './episodeAssembler.ts';
-import { compileSceneToSynfigXml } from './rigCompiler.ts';
+import {
+  compileSceneToSynfigXml,
+  evaluateSceneOverscanSafety,
+  resolveRigCompilerVersion,
+} from './rigCompiler.ts';
+import { detectAvailableBengaliFont, hasBengaliScript } from '../media/subtitleEngine.ts';
 import { normalizeVoiceLanguage } from '../voiceLanguage.ts';
 import type { EpisodeManifest } from './types.ts';
 
@@ -402,6 +407,66 @@ export async function runEpisodeQualityControl(input: {
       });
     }
 
+    // Advisory v2 checks: camera overscan margins & same-location lighting jump continuity
+    const v2Scenes = m.scenes.filter(
+      (sc) => resolveRigCompilerVersion(sc, m.characters, { rigCompilerVersion: m.rigCompilerVersion }) === 'synfig-rig-v2',
+    );
+    if (v2Scenes.length > 0) {
+      let minMarginX = Infinity;
+      let minMarginY = Infinity;
+      const unsafeScenes: string[] = [];
+      for (const sc of v2Scenes) {
+        const metrics = evaluateSceneOverscanSafety(sc, m.characters, { fps: m.fps });
+        for (const pm of metrics) {
+          if (pm.marginX < minMarginX) minMarginX = pm.marginX;
+          if (pm.marginY < minMarginY) minMarginY = pm.marginY;
+          if (!pm.safe && !unsafeScenes.includes(sc.id)) unsafeScenes.push(sc.id);
+        }
+      }
+      pushCheck({
+        category: 'video',
+        name: 'Camera Overscan Safety Margin (v2)',
+        passed: unsafeScenes.length === 0,
+        severity: unsafeScenes.length === 0 ? 'info' : 'warning',
+        detail:
+          unsafeScenes.length === 0
+            ? `All ${v2Scenes.length} v2 scene(s) preserve positive overscan margin (min X=${minMarginX.toFixed(2)}, Y=${minMarginY.toFixed(2)}).`
+            : `Tight/unsafe overscan detected on scene(s): ${unsafeScenes.join(', ')}.`,
+      });
+
+      const todOrder = new Map<string, number>([
+        ['morning', 0],
+        ['day', 1],
+        ['afternoon', 2],
+        ['sunset', 3],
+        ['dusk', 4],
+        ['night', 5],
+      ]);
+      const lightingJumps: string[] = [];
+      for (let i = 1; i < m.scenes.length; i += 1) {
+        const prev = m.scenes[i - 1];
+        const cur = m.scenes[i];
+        const prevEnv = prev.environmentSpec?.environmentType ?? prev.backgroundPreset;
+        const curEnv = cur.environmentSpec?.environmentType ?? cur.backgroundPreset;
+        if (prevEnv === curEnv && cur.transitionOut === 'cut') {
+          const d = Math.abs((todOrder.get(cur.timeOfDay) ?? 1) - (todOrder.get(prev.timeOfDay) ?? 1));
+          if (d >= 3) {
+            lightingJumps.push(`${prev.id}(${prev.timeOfDay})->${cur.id}(${cur.timeOfDay})`);
+          }
+        }
+      }
+      pushCheck({
+        category: 'manifest',
+        name: 'Scene-to-Scene Lighting Continuity (v2)',
+        passed: lightingJumps.length === 0,
+        severity: 'warning',
+        detail:
+          lightingJumps.length === 0
+            ? 'No abrupt same-location lighting jumps detected across scene cuts.'
+            : `Advisory: abrupt lighting jump across cut: ${lightingJumps.join('; ')}.`,
+      });
+    }
+
     void compiledOk;
   }
 
@@ -605,6 +670,19 @@ export async function runEpisodeQualityControl(input: {
           ? 'Subtitle SRT cue ordering and timestamps valid within episode duration.'
           : `${subtitleIssues.length} subtitle timing issue(s): ${subtitleIssues[0].message}`,
     });
+
+    if (hasBengaliScript(input.srtContent)) {
+      const bnFont = detectAvailableBengaliFont();
+      pushCheck({
+        category: 'subtitles',
+        name: 'Bangla Subtitle Font Availability',
+        passed: bnFont.installed,
+        severity: 'warning',
+        detail: bnFont.installed
+          ? `Bangla font ready for shaping/burn-in (${bnFont.fontFamily}).`
+          : 'No Bangla font detected via fc-list; keep clean sidecar SRT/WebVTT fallback to prevent tofu boxes.',
+      });
+    }
   }
 
   const automatedChecksPassed = errors.length === 0;

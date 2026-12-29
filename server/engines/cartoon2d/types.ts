@@ -55,6 +55,7 @@ export type WeatherEffectType =
   | 'none'
   | 'clouds'
   | 'rain'
+  | 'snow'
   | 'fog'
   | 'wind'
   | 'falling_leaves'
@@ -90,6 +91,13 @@ export type PropInteractionKind =
 
 export type CameraMoveType = 'static' | 'pan_left' | 'pan_right' | 'zoom_in' | 'zoom_out' | 'shake';
 
+export type CameraFramingPreset =
+  | 'wide_establishing'
+  | 'medium'
+  | 'close_up'
+  | 'over_the_shoulder'
+  | 'rule_of_thirds';
+
 export type SceneTransitionType = 'cut' | 'fade' | 'wipeleft' | 'wiperight' | 'dissolve';
 
 export type VoiceId = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
@@ -99,6 +107,15 @@ export type RigCompilerVersion = 'synfig-rig-v1' | 'synfig-rig-v2';
 export type CharacterViewAngle = 'front' | 'three_quarter' | 'profile' | 'back';
 
 export type LocomotionGait = 'stand' | 'walk' | 'run' | 'jump';
+
+export type WalkStyle =
+  | 'normal'
+  | 'child_energetic'
+  | 'elder_cautious'
+  | 'confident'
+  | 'tired'
+  | 'stealth'
+  | 'hurried';
 
 export type CharacterFaceShape = 'oval' | 'round' | 'square' | 'heart' | 'long';
 export type CharacterHairStyle =
@@ -290,6 +307,8 @@ export interface SceneCharacterPlacement {
   view?: CharacterViewAngle;
   endPositionX?: number;
   gait?: LocomotionGait;
+  /** Optional Phase H walk personality style (ignored by synfig-rig-v1). */
+  walkStyle?: WalkStyle;
   gaze?: GazeTarget;
   beats?: CharacterActionBeat[];
   interaction?: CharacterPropInteraction;
@@ -326,7 +345,12 @@ export interface SceneSpec {
   assetPackHash?: string;
   cameraTargetCharacterId?: string;
   cameraShakeIntensity?: number; // 0.0 - 1.0
+  cameraFraming?: CameraFramingPreset;
+  cameraHandheldDrift?: number; // 0.0 - 1.0 subtle organic drift
   environmentSpec?: EnvironmentSpec;
+  /** Optional Phase G animal placements and coordinated human–animal interactions. */
+  animals?: SceneAnimalPlacement[];
+  interactions?: SceneInteractionEvent[];
 }
 
 export interface EpisodeManifest {
@@ -343,6 +367,8 @@ export interface EpisodeManifest {
   targetDurationSeconds: number;
   totalPlannedDurationSeconds: number;
   characters: CharacterDesign[];
+  /** Optional Phase G episode-level animal designs for cross-scene identity consistency. */
+  animals?: AnimalDesign[];
   scenes: SceneSpec[];
   storyArc: {
     hook: string;
@@ -399,3 +425,193 @@ export interface QualityValidationReport {
   errors: string[];
   warnings: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Phase G: Intelligent Animal & Human–Animal Interaction Types (Optional)
+// ---------------------------------------------------------------------------
+
+export type AnimalCategory = 'domestic' | 'wild' | 'bird' | 'aquatic' | 'insect';
+
+export type AnimalArchetype = 'quadruped' | 'biped_bird' | 'aquatic' | 'insect';
+
+export type AnimalSpecies =
+  // Domestic (7)
+  | 'dog'
+  | 'cat'
+  | 'cow'
+  | 'goat'
+  | 'sheep'
+  | 'chicken'
+  | 'horse'
+  // Wild (7)
+  | 'tiger'
+  | 'lion'
+  | 'elephant'
+  | 'deer'
+  | 'monkey'
+  | 'bear'
+  | 'fox'
+  // Birds (5)
+  | 'parrot'
+  | 'crow'
+  | 'eagle'
+  | 'duck'
+  | 'peacock'
+  // Aquatic (4)
+  | 'fish'
+  | 'turtle'
+  | 'dolphin'
+  | 'whale'
+  // Insects & others (3)
+  | 'butterfly'
+  | 'bee'
+  | 'rabbit';
+
+export type AnimalRole =
+  | 'companion'
+  | 'livestock'
+  | 'wild_predator'
+  | 'wild_prey'
+  | 'wildlife'
+  | 'ambient';
+
+export type AnimalExpression =
+  | 'neutral'
+  | 'alert'
+  | 'happy'
+  | 'afraid'
+  | 'aggressive'
+  | 'eating'
+  | 'sleeping';
+
+export type AnimalAction =
+  | 'idle'
+  | 'stand'
+  | 'walk'
+  | 'run'
+  | 'jump'
+  | 'turn'
+  | 'stop'
+  | 'sit'
+  | 'lie_down'
+  | 'sleep'
+  | 'look_around'
+  | 'graze'
+  | 'drink'
+  | 'eat'
+  | 'approach'
+  | 'retreat'
+  | 'flee'
+  | 'react'
+  | 'fly'
+  | 'land'
+  | 'hop'
+  | 'perch'
+  | 'swim'
+  | 'dive'
+  | 'pounce';
+
+export type AnimalCoatPattern =
+  | 'solid'
+  | 'spotted'
+  | 'striped'
+  | 'patched'
+  | 'iridescent'
+  | 'feathered'
+  | 'scaled'
+  | 'woolly';
+
+export interface AnimalPalette {
+  primaryHex: string;
+  secondaryHex: string;
+  markingHex: string;
+  accentHex: string;
+  eyeHex: string;
+}
+
+export interface AnimalRigAssetPack {
+  packId: string;
+  version: string;
+  hash: string;
+  species: AnimalSpecies;
+  views: Partial<Record<CharacterViewAngle, Record<string, string>>>;
+  expressions: Partial<Record<AnimalExpression, Record<string, string>>>;
+}
+
+export interface AnimalDesign {
+  id: string;
+  species: AnimalSpecies;
+  name: string;
+  role: AnimalRole;
+  description: string;
+  /** Consistent visual identity height ratio relative to a standard human (e.g. cow ~0.88, dog ~0.34, tiger ~0.62). */
+  heightScale: number;
+  buildScale: number;
+  pattern: AnimalCoatPattern;
+  palette: AnimalPalette;
+  preferredView?: CharacterViewAngle;
+  identityHash?: string;
+  rigAssetPack?: AnimalRigAssetPack;
+}
+
+export interface AnimalActionBeat {
+  id?: string;
+  startOffsetSeconds: number;
+  durationSeconds: number;
+  action: AnimalAction;
+  targetX?: number;
+  targetY?: number;
+  targetFacing?: 'left' | 'right';
+  targetView?: CharacterViewAngle;
+  expression?: AnimalExpression;
+  gazeTargetId?: string;
+  /** Optional safe fallback record when an anatomically invalid action was normalized. */
+  normalizedFromAction?: AnimalAction;
+}
+
+export interface SceneAnimalPlacement {
+  animalId: string;
+  species: AnimalSpecies;
+  positionX: number;
+  /** Offset relative to scene groundY (0 = grounded; >0 = airborne/perched; <0 = underwater). */
+  positionYOffset?: number;
+  endPositionX?: number;
+  endPositionYOffset?: number;
+  facing: 'left' | 'right';
+  view?: CharacterViewAngle;
+  expression: AnimalExpression;
+  action: AnimalAction;
+  targetId?: string;
+  beats?: AnimalActionBeat[];
+  plane?: 'mid' | 'actors' | 'foreground';
+  assetPackHash?: string;
+}
+
+export type HumanAnimalInteractionKind =
+  | 'call_and_approach'
+  | 'offer_food_and_feed'
+  | 'farmer_approach_livestock'
+  | 'walk_beside_companion'
+  | 'startle_and_flee'
+  | 'predator_prey_tension'
+  | 'gentle_pet'
+  | 'frightened_reaction'
+  | 'flock_land_perch'
+  | 'observe_wildlife';
+
+export interface SceneInteractionEvent {
+  id: string;
+  kind: HumanAnimalInteractionKind;
+  initiatorType: 'human' | 'animal';
+  initiatorId: string;
+  responderType: 'human' | 'animal';
+  responderId: string;
+  startOffsetSeconds: number;
+  responseDelaySeconds: number;
+  durationSeconds: number;
+  targetX?: number;
+  targetYOffset?: number;
+  description: string;
+  safetyValidated: boolean;
+}
+

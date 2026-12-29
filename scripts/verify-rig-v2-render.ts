@@ -10,6 +10,7 @@ import {
 import {
   ALL_VISEMES,
   compileSceneToSynfigXml,
+  evaluateSceneOverscanSafety,
   resolveRigCompilerVersion,
 } from '../server/engines/cartoon2d/rigCompiler.ts';
 import type {
@@ -19,16 +20,17 @@ import type {
 } from '../server/engines/cartoon2d/types.ts';
 import {
   createRigV1CompatibilityManifest,
+  createRigV2BanglaVerificationManifest,
   createRigV2VerificationManifest,
 } from '../tests/fixtures/rig-v2-verification-manifest.ts';
 import { CartoonAssetPipeline } from '../server/engines/cartoon2d/assetPipeline.ts';
-import { CloudinaryStorageAdapter } from '../server/storage/cloudinaryAdapter.ts';
-import { defaultFluxProvider } from '../server/engines/images/fluxProvider.ts';
+
+type SuiteSelection = 'v2' | 'v1' | 'v2-bn' | 'v2-en' | 'both';
 
 interface CliArgs {
   outDir: string;
   requireSynfig: boolean;
-  only: 'v2' | 'v1' | 'both';
+  only: SuiteSelection;
 }
 
 interface SceneVerificationReport {
@@ -49,6 +51,9 @@ interface SceneVerificationReport {
     presentVisemeNames: string[];
     hasLeftAndRightArticulatedArms: boolean;
     hasShadowSibling: boolean;
+    overscanAllSafe: boolean;
+    overscanMinMarginX: number;
+    overscanMinMarginY: number;
   };
   synfigExecuted: boolean;
   synfigExitCode: number | null;
@@ -63,8 +68,10 @@ interface SceneVerificationReport {
 }
 
 interface SuiteVerificationReport {
-  suite: 'v2' | 'v1';
+  suite: 'v2' | 'v2-bn' | 'v2-en' | 'v1';
   compilerVersion: RigCompilerVersion;
+  language: string;
+  qualityProfile: 'standard' | 'v2_cinematic';
   manifestId: string;
   manifestPath: string;
   sceneCount: number;
@@ -77,7 +84,7 @@ interface SuiteVerificationReport {
 }
 
 interface FullVerificationReport {
-  schemaVersion: 1;
+  schemaVersion: 2;
   generatedAt: string;
   environment: {
     platform: string;
@@ -90,11 +97,14 @@ interface FullVerificationReport {
     ffprobeAvailable: boolean;
     python3Available: boolean;
   };
+  paidFallbackEnabled: false;
   actualRenderExecuted: boolean;
   visualInspectionStatus: 'not_inspected_automatically_requires_human_frame_review';
   notes: string[];
   suites: {
     v2: SuiteVerificationReport | null;
+    'v2-bn': SuiteVerificationReport | null;
+    'v2-en': SuiteVerificationReport | null;
     v1: SuiteVerificationReport | null;
   };
 }
@@ -102,7 +112,8 @@ interface FullVerificationReport {
 function parseArgs(argv: string[]): CliArgs {
   let outDir = 'out/rig-v2-verify';
   let requireSynfig = false;
-  let only: 'v2' | 'v1' | 'both' = 'both';
+  let only: SuiteSelection = 'both';
+  const validSelections = new Set<SuiteSelection>(['v2', 'v1', 'v2-bn', 'v2-en', 'both']);
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--out-dir' && argv[i + 1]) {
@@ -110,12 +121,50 @@ function parseArgs(argv: string[]): CliArgs {
       i += 1;
     } else if (a === '--require-synfig') {
       requireSynfig = true;
-    } else if (a === '--only' && (argv[i + 1] === 'v2' || argv[i + 1] === 'v1' || argv[i + 1] === 'both')) {
-      only = argv[i + 1] as 'v2' | 'v1' | 'both';
+    } else if (a === '--only' && validSelections.has(argv[i + 1] as SuiteSelection)) {
+      only = argv[i + 1] as SuiteSelection;
       i += 1;
     }
   }
   return { outDir, requireSynfig, only };
+}
+
+function attachPreparedAssetsToManifest(
+  manifest: EpisodeManifest,
+  prepared: Awaited<ReturnType<CartoonAssetPipeline['prepareEpisodeAssets']>>,
+): void {
+  for (const character of manifest.characters) {
+    const pack = prepared.characterPacks?.[character.id];
+    if (pack && character.rigVersion === 'synfig-rig-v2') {
+      character.rigAssetPack = {
+        ...(character.rigAssetPack ?? {}),
+        ...pack,
+      };
+    }
+  }
+  for (const scene of manifest.scenes) {
+    const meta = prepared.environmentMetaByScene?.[scene.id];
+    if (meta && (scene.rigCompilerVersion === 'synfig-rig-v2' || manifest.rigCompilerVersion === 'synfig-rig-v2')) {
+      scene.environmentSpec = {
+        ...(scene.environmentSpec ?? {}),
+        environmentType: scene.environmentSpec?.environmentType ?? meta.environmentType,
+        packId: meta.packId,
+        packHash: meta.packHash,
+        layerAssetUrls: {
+          ...(scene.environmentSpec?.layerAssetUrls ?? {}),
+          ...meta.layers,
+        },
+      };
+    }
+    const propMap = prepared.propAssetsByScene?.[scene.id];
+    if (propMap && Array.isArray(scene.environmentSpec?.props)) {
+      for (const prop of scene.environmentSpec.props) {
+        if (!prop.assetUrl && propMap[prop.id]?.filePath) {
+          prop.assetUrl = propMap[prop.id].filePath;
+        }
+      }
+    }
+  }
 }
 
 function probeTool(cmd: string, args: string[]): { available: boolean; version: string | null } {
@@ -216,9 +265,15 @@ function logLine(logPath: string, message: string): void {
   fs.appendFileSync(logPath, `${line}\n`, 'utf-8');
 }
 
-function inspectStaticXmlMetrics(xml: string): SceneVerificationReport['staticChecks'] {
+function inspectStaticXmlMetrics(
+  xml: string,
+  overscan: ReturnType<typeof evaluateSceneOverscanSafety>,
+): SceneVerificationReport['staticChecks'] {
   const planeMatches = xml.match(/desc="Plane_[0-4]_[A-Za-z]+"/g) ?? [];
   const presentVisemeNames = ALL_VISEMES.filter((v) => xml.includes(`desc="viseme_${v}"`));
+  const overscanAllSafe = overscan.every((p) => p.safe);
+  const overscanMinMarginX = overscan.length > 0 ? Math.min(...overscan.map((p) => p.marginX)) : 0;
+  const overscanMinMarginY = overscan.length > 0 ? Math.min(...overscan.map((p) => p.marginY)) : 0;
   return {
     parallaxPlaneCount: new Set(planeMatches).size,
     hasMouthVisemeSwitch: xml.includes('type="switch"') && xml.includes('desc="MouthVisemeSwitch"'),
@@ -226,11 +281,14 @@ function inspectStaticXmlMetrics(xml: string): SceneVerificationReport['staticCh
     hasLeftAndRightArticulatedArms:
       xml.includes('_LeftArmPivot_Upper"') && xml.includes('_RightArmPivot_Upper"'),
     hasShadowSibling: xml.includes('_Shadow"'),
+    overscanAllSafe,
+    overscanMinMarginX: Number(overscanMinMarginX.toFixed(3)),
+    overscanMinMarginY: Number(overscanMinMarginY.toFixed(3)),
   };
 }
 
 async function runSuite(params: {
-  suite: 'v2' | 'v1';
+  suite: 'v2' | 'v2-bn' | 'v2-en' | 'v1';
   compilerVersion: RigCompilerVersion;
   manifest: EpisodeManifest;
   outDir: string;
@@ -278,6 +336,10 @@ async function runSuite(params: {
       : { valid: true, error: 'python3 not available; skipped ET.parse' };
     if (!xmlCheck.valid) allXmlValid = false;
 
+    const overscan = compilerVersion === 'synfig-rig-v2'
+      ? evaluateSceneOverscanSafety(scene, manifest.characters, { fps: manifest.fps })
+      : [];
+
     const sceneReport: SceneVerificationReport = {
       sceneId: scene.id,
       title: scene.title,
@@ -290,7 +352,7 @@ async function runSuite(params: {
       sifSha256: sha256File(sifPath),
       xmlValid: xmlCheck.valid,
       xmlError: xmlCheck.error,
-      staticChecks: inspectStaticXmlMetrics(xml),
+      staticChecks: inspectStaticXmlMetrics(xml, overscan),
       synfigExecuted: false,
       synfigExitCode: null,
       synfigElapsedMs: null,
@@ -451,20 +513,25 @@ async function runSuite(params: {
   let episodeQuality: QualityValidationReport | null = null;
   let suiteError: string | null = null;
 
+  const qualityProfile: 'standard' | 'v2_cinematic' =
+    compilerVersion === 'synfig-rig-v2' ? 'v2_cinematic' : 'standard';
+
   if (synfigAvailable && ffmpegAvailable && segments.length === manifest.scenes.length) {
     try {
       episodeMp4Path = path.join(suiteDir, 'episode.mp4');
-      logLine(logPath, `[${suite}] Assembling ${segments.length} scene(s) into ${episodeMp4Path}...`);
+      logLine(logPath, `[${suite}] Assembling ${segments.length} scene(s) into ${episodeMp4Path} (profile=${qualityProfile})...`);
       await assembleEpisodeMp4({
         segments,
         outputMp4Path: episodeMp4Path,
         width: manifest.width,
         height: manifest.height,
         fps: manifest.fps,
+        qualityProfile,
       });
       episodeQuality = await validateFinalEpisodeQuality(episodeMp4Path, {
         requireAudio: true,
         expectedMinDurationSeconds: Math.max(1, manifest.targetDurationSeconds * 0.65),
+        maxAvDriftSeconds: 0.15,
       });
       logLine(
         logPath,
@@ -484,6 +551,8 @@ async function runSuite(params: {
   return {
     suite,
     compilerVersion,
+    language: manifest.language ?? 'bn-BD',
+    qualityProfile,
     manifestId: manifest.id,
     manifestPath,
     sceneCount: manifest.scenes.length,
@@ -522,20 +591,45 @@ async function main(): Promise<void> {
 
   const pipeline = new CartoonAssetPipeline({
     cacheRootDir: path.join(outDir, 'cache'),
-    cloudinary: new CloudinaryStorageAdapter(),
-    fluxProvider: defaultFluxProvider,
     syncCloudinary: false,
     enableOptionalFlux: false,
   });
+  const pipelineStatus = pipeline.getServiceStatus();
+  if (pipelineStatus.paidFallbackEnabled !== false) {
+    throw new Error('Safety violation: paidFallbackEnabled must remain false.');
+  }
 
   let v2Report: SuiteVerificationReport | null = null;
-  if (args.only === 'both' || args.only === 'v2') {
+  let v2BnReport: SuiteVerificationReport | null = null;
+  let v2EnReport: SuiteVerificationReport | null = null;
+
+  if (args.only === 'both' || args.only === 'v2' || args.only === 'v2-en') {
     const v2Manifest = createRigV2VerificationManifest();
-    await pipeline.prepareEpisodeAssets(v2Manifest);
-    v2Report = await runSuite({
-      suite: 'v2',
+    const prepared = await pipeline.prepareEpisodeAssets(v2Manifest);
+    attachPreparedAssetsToManifest(v2Manifest, prepared);
+    const suiteName: 'v2' | 'v2-en' = args.only === 'v2-en' ? 'v2-en' : 'v2';
+    const r = await runSuite({
+      suite: suiteName,
       compilerVersion: 'synfig-rig-v2',
       manifest: v2Manifest,
+      outDir,
+      synfigAvailable: synfigProbe.available,
+      ffmpegAvailable: ffmpegProbe.available,
+      python3Available: python3Probe.available,
+      logPath,
+    });
+    if (suiteName === 'v2-en') v2EnReport = r;
+    else v2Report = r;
+  }
+
+  if (args.only === 'both' || args.only === 'v2' || args.only === 'v2-bn') {
+    const v2BnManifest = createRigV2BanglaVerificationManifest();
+    const preparedBn = await pipeline.prepareEpisodeAssets(v2BnManifest);
+    attachPreparedAssetsToManifest(v2BnManifest, preparedBn);
+    v2BnReport = await runSuite({
+      suite: 'v2-bn',
+      compilerVersion: 'synfig-rig-v2',
+      manifest: v2BnManifest,
       outDir,
       synfigAvailable: synfigProbe.available,
       ffmpegAvailable: ffmpegProbe.available,
@@ -547,7 +641,6 @@ async function main(): Promise<void> {
   let v1Report: SuiteVerificationReport | null = null;
   if (args.only === 'both' || args.only === 'v1') {
     const v1Manifest = createRigV1CompatibilityManifest();
-    await pipeline.prepareEpisodeAssets(v1Manifest);
     v1Report = await runSuite({
       suite: 'v1',
       compilerVersion: 'synfig-rig-v1',
@@ -560,8 +653,12 @@ async function main(): Promise<void> {
     });
   }
 
+  const allSuites = [v2Report, v2BnReport, v2EnReport, v1Report].filter(
+    (s): s is SuiteVerificationReport => Boolean(s),
+  );
+
   const report: FullVerificationReport = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt: new Date().toISOString(),
     environment: {
       platform: process.platform,
@@ -574,15 +671,16 @@ async function main(): Promise<void> {
       ffprobeAvailable: ffprobeProbe.available,
       python3Available: python3Probe.available,
     },
+    paidFallbackEnabled: false,
     actualRenderExecuted: Boolean(
-      synfigProbe.available &&
-      ((v2Report && v2Report.scenes.some((s) => s.synfigExecuted)) ||
-        (v1Report && v1Report.scenes.some((s) => s.synfigExecuted))),
+      synfigProbe.available && allSuites.some((s) => s.scenes.some((sc) => sc.synfigExecuted)),
     ),
     visualInspectionStatus: 'not_inspected_automatically_requires_human_frame_review',
     notes,
     suites: {
       v2: v2Report,
+      'v2-bn': v2BnReport,
+      'v2-en': v2EnReport,
       v1: v1Report,
     },
   };
@@ -591,7 +689,7 @@ async function main(): Promise<void> {
   fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf-8');
   logLine(logPath, `Wrote verification report: ${reportPath}`);
 
-  const xmlFailed = Boolean((v2Report && !v2Report.allXmlValid) || (v1Report && !v1Report.allXmlValid));
+  const xmlFailed = allSuites.some((s) => !s.allXmlValid);
   if (xmlFailed) {
     process.exitCode = 1;
     return;
@@ -602,10 +700,7 @@ async function main(): Promise<void> {
     return;
   }
   if (synfigProbe.available) {
-    const renderFailed = Boolean(
-      (v2Report && (!v2Report.allSynfigParsedAndRendered || Boolean(v2Report.error))) ||
-      (v1Report && (!v1Report.allSynfigParsedAndRendered || Boolean(v1Report.error))),
-    );
+    const renderFailed = allSuites.some((s) => !s.allSynfigParsedAndRendered || Boolean(s.error));
     if (renderFailed) {
       process.exitCode = 1;
     }

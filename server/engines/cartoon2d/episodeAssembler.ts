@@ -27,6 +27,35 @@ export interface SceneTimelineEntry {
   effectiveDurationSeconds: number;
 }
 
+export type VideoEncodeQualityProfile = 'standard' | 'v2_cinematic';
+
+interface ResolvedEncodeProfile {
+  profile: VideoEncodeQualityProfile;
+  crf: string;
+  preset: string;
+  audioBitrate: string;
+  videoFilterExtra: string[];
+}
+
+export function resolveVideoEncodeProfile(profile: VideoEncodeQualityProfile = 'standard'): ResolvedEncodeProfile {
+  if (profile === 'v2_cinematic') {
+    return {
+      profile: 'v2_cinematic',
+      crf: '19',
+      preset: 'medium',
+      audioBitrate: '160k',
+      videoFilterExtra: ['gradfun=strength=1.2:radius=8'],
+    };
+  }
+  return {
+    profile: 'standard',
+    crf: '22',
+    preset: 'medium',
+    audioBitrate: '128k',
+    videoFilterExtra: [],
+  };
+}
+
 const MAX_XFADE_BATCH_INPUTS = 8;
 const MIN_SCENE_DURATION_FOR_XFADE = 0.15;
 const MIN_MEANINGFUL_XFADE_SECONDS = 0.05;
@@ -130,8 +159,9 @@ async function renderXfadeBatch(params: {
   clips: WorkingClip[];
   outputPath: string;
   fps: number;
+  encodeProfile: ResolvedEncodeProfile;
 }): Promise<WorkingClip> {
-  const { clips, outputPath, fps } = params;
+  const { clips, outputPath, fps, encodeProfile } = params;
   if (clips.length === 1) {
     fs.copyFileSync(clips[0].path, outputPath);
     return { ...clips[0], path: outputPath };
@@ -190,13 +220,13 @@ async function renderXfadeBatch(params: {
       '-pix_fmt',
       'yuv420p',
       '-crf',
-      '22',
+      encodeProfile.crf,
       '-preset',
-      'medium',
+      encodeProfile.preset,
       '-c:a',
       'aac',
       '-b:a',
-      '128k',
+      encodeProfile.audioBitrate,
       '-ar',
       '48000',
       '-ac',
@@ -228,6 +258,7 @@ export async function assembleEpisodeMp4(params: {
   width?: number;
   height?: number;
   fps?: number;
+  qualityProfile?: VideoEncodeQualityProfile;
 }): Promise<void> {
   if (params.segments.length === 0) {
     throw new Error('Cannot assemble episode: zero scene segments provided.');
@@ -235,6 +266,7 @@ export async function assembleEpisodeMp4(params: {
   const width = params.width ?? 1280;
   const height = params.height ?? 720;
   const fps = params.fps ?? 24;
+  const encodeProfile = resolveVideoEncodeProfile(params.qualityProfile ?? 'standard');
 
   const tempPaths: string[] = [];
   const tmpSuffix = crypto.randomBytes(3).toString('hex');
@@ -268,6 +300,7 @@ export async function assembleEpisodeMp4(params: {
           : []),
         `trim=duration=${targetDur.toFixed(3)}`,
         'setpts=PTS-STARTPTS',
+        ...encodeProfile.videoFilterExtra,
         'format=yuv420p',
       ];
       const afParts = [
@@ -295,13 +328,13 @@ export async function assembleEpisodeMp4(params: {
         '-c:v',
         'libx264',
         '-preset',
-        'medium',
+        encodeProfile.preset,
         '-crf',
-        '22',
+        encodeProfile.crf,
         '-c:a',
         'aac',
         '-b:a',
-        '128k',
+        encodeProfile.audioBitrate,
         '-ar',
         '48000',
         '-ac',
@@ -366,6 +399,7 @@ export async function assembleEpisodeMp4(params: {
           clips: batch,
           outputPath: batchOutPath,
           fps,
+          encodeProfile,
         });
         activeRun = [merged, ...rest];
       }

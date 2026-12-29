@@ -15,7 +15,9 @@ import {
   INDOOR_ENVIRONMENT_TYPES,
   resolveEnvironmentTypeFromScene,
 } from './environments/environmentSchema.ts';
-import { sanitizeHexColor } from './rigs/rig-v2/characterRigSchema.ts';
+import { computeCharacterIdentityHash, sanitizeHexColor } from './rigs/rig-v2/characterRigSchema.ts';
+import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
+import { normalizeSpeciesAction } from './animals/animalSpeciesCatalog.ts';
 
 export interface ContinuityIssue {
   code:
@@ -35,7 +37,12 @@ export interface ContinuityIssue {
     | 'environment_spec_synced'
     | 'orphan_camera_target'
     | 'dialogue_timing_clamped'
-    | 'transition_clamped';
+    | 'transition_clamped'
+    | 'lipsync_cue_clamped'
+    | 'identity_hash_mismatch'
+    | 'animal_identity_hash_mismatch'
+    | 'orphan_animal_placement'
+    | 'unsafe_animal_behavior_repaired';
   sceneId: string | null;
   severity: 'error' | 'warning' | 'repaired';
   message: string;
@@ -568,6 +575,47 @@ export function validateAndRepairEpisodeContinuity(
       }
     }
 
+    // 7b. Validate v2 lip-sync cue frame bounds & character identity hash consistency
+    const sceneEndFrame = Math.max(12, Math.round(scene.durationSeconds * (manifest.fps || 24)) - 1);
+    if (Array.isArray(scene.lipSyncCues) && scene.lipSyncCues.length > 0) {
+      let clampedCount = 0;
+      for (const cue of scene.lipSyncCues) {
+        if (cue.startFrame < 0 || cue.endFrame > sceneEndFrame + 1 || cue.endFrame < cue.startFrame) {
+          clampedCount += 1;
+          if (applyRepairs) {
+            cue.startFrame = Math.max(0, Math.min(sceneEndFrame, Math.round(cue.startFrame)));
+            cue.endFrame = Math.max(cue.startFrame, Math.min(sceneEndFrame + 1, Math.round(cue.endFrame)));
+          }
+        }
+      }
+      if (clampedCount > 0) {
+        pushIssue({
+          code: 'lipsync_cue_clamped',
+          sceneId: scene.id,
+          severity: applyRepairs ? 'repaired' : 'warning',
+          message: `Clamped ${clampedCount} out-of-range lipSyncCue(s) to 0..${sceneEndFrame + 1} in ${scene.id}.`,
+        });
+      }
+    }
+
+    for (const p of cleanPlacements) {
+      const design = manifest.characters.find((c) => c.id === p.characterId);
+      if (design && p.assetPackHash && p.rigVersion === 'synfig-rig-v2') {
+        const expectedHash = design.rigAssetPack?.hash ?? computeCharacterIdentityHash(design);
+        if (expectedHash && p.assetPackHash !== expectedHash) {
+          pushIssue({
+            code: 'identity_hash_mismatch',
+            sceneId: scene.id,
+            severity: applyRepairs ? 'repaired' : 'warning',
+            message: `Synced assetPackHash for "${p.characterId}" in ${scene.id} to canonical identity hash.`,
+          });
+          if (applyRepairs) {
+            p.assetPackHash = expectedHash;
+          }
+        }
+      }
+    }
+
     // Record outgoing scene character states for Scene N+1 continuity
     for (const p of cleanPlacements) {
       const endX =
@@ -590,6 +638,61 @@ export function validateAndRepairEpisodeContinuity(
         exitedSide,
         locationKey: curLocKey,
         heldProp: heldProp ? structuredClone(heldProp) : null,
+      });
+    }
+
+    // Phase G: Optional animal placement, identity hash, and species-safety validation.
+    if (Array.isArray(scene.animals) && scene.animals.length > 0) {
+      const animalById = new Map((manifest.animals ?? []).map((a) => [a.id, a]));
+      scene.animals = scene.animals.filter((ap) => {
+        const design = animalById.get(ap.animalId);
+        if (!design) {
+          pushIssue({
+            code: 'orphan_animal_placement',
+            sceneId: scene.id,
+            severity: applyRepairs ? 'repaired' : 'warning',
+            message: `Removed orphan animal placement "${ap.animalId}" in ${scene.id}.`,
+          });
+          return !applyRepairs;
+        }
+        const expectedHash = design.rigAssetPack?.hash ?? design.identityHash ?? computeAnimalIdentityHash(design);
+        if (ap.assetPackHash && ap.assetPackHash !== expectedHash) {
+          pushIssue({
+            code: 'animal_identity_hash_mismatch',
+            sceneId: scene.id,
+            severity: applyRepairs ? 'repaired' : 'warning',
+            message: `Synced assetPackHash for animal "${ap.animalId}" in ${scene.id}.`,
+          });
+          if (applyRepairs) ap.assetPackHash = expectedHash;
+        }
+        const normBase = normalizeSpeciesAction(design.species, ap.action);
+        if (normBase.adjusted) {
+          pushIssue({
+            code: 'unsafe_animal_behavior_repaired',
+            sceneId: scene.id,
+            severity: applyRepairs ? 'repaired' : 'warning',
+            message: normBase.reason ?? `Normalized unsafe action "${ap.action}" for "${design.species}".`,
+          });
+          if (applyRepairs) ap.action = normBase.action;
+        }
+        if (Array.isArray(ap.beats)) {
+          for (const beat of ap.beats) {
+            const normBeat = normalizeSpeciesAction(design.species, beat.action);
+            if (normBeat.adjusted) {
+              pushIssue({
+                code: 'unsafe_animal_behavior_repaired',
+                sceneId: scene.id,
+                severity: applyRepairs ? 'repaired' : 'warning',
+                message: normBeat.reason ?? `Normalized unsafe beat action "${beat.action}" for "${design.species}".`,
+              });
+              if (applyRepairs) {
+                beat.normalizedFromAction = beat.action;
+                beat.action = normBeat.action;
+              }
+            }
+          }
+        }
+        return true;
       });
     }
   }

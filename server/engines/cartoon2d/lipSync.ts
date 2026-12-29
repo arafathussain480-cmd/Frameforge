@@ -15,6 +15,7 @@ const VISEME_OPENNESS: Record<MouthViseme, number> = {
 
 function charPairToViseme(pair: string): MouthViseme {
   const ch = pair[0] ?? ' ';
+  const next = pair[1] ?? '';
   // Punctuation / pauses (English & Bangla dari '।')
   if (
     ch === ' ' || ch === '.' || ch === ',' || ch === '!' || ch === '?' ||
@@ -22,7 +23,10 @@ function charPairToViseme(pair: string): MouthViseme {
   ) {
     return 'closed';
   }
-  // Bangla Unicode viseme mapping (vowels, matras, labials, sibilants)
+  // Bangla Unicode conjuncts, modifiers & viseme mapping (vowels, matras, labials, sibilants)
+  if (pair === '্র' || pair === '্য' || ch === 'ৃ') return 'ee';
+  if (ch === '্') return 'wide'; // Hasanta conjunct linker (short transitional consonant cluster)
+  if (ch === 'ং' || ch === 'ঁ') return 'oo'; // Anusvara / chandrabindu nasal rounding
   if (ch === 'অ' || ch === 'আ' || ch === 'া' || ch === 'হ' || ch === 'খ' || ch === 'গ' || ch === 'ঘ') return 'ah';
   if (ch === 'ই' || ch === 'ঈ' || ch === 'ি' || ch === 'ী' || ch === 'এ' || ch === 'ে' || ch === 'ঐ' || ch === 'ৈ' || ch === 'য' || ch === 'য়' || ch === 'শ' || ch === 'ষ' || ch === 'স' || ch === 'চ' || ch === 'ছ' || ch === 'জ' || ch === 'ঝ') return 'ee';
   if (ch === 'ও' || ch === 'ো' || ch === 'ঔ' || ch === 'ৌ') return 'oh';
@@ -32,9 +36,14 @@ function charPairToViseme(pair: string): MouthViseme {
   if (/[\u0980-\u09FF]/.test(ch)) return 'wide';
 
   // English Latin digraphs & single letters
+  if (pair === 'ph') return 'fv';
+  if (pair === 'qu') return 'oo';
   if (pair === 'th' || pair === 'sh' || pair === 'ch') return 'ee';
   if (pair === 'oo' || pair === 'ou' || pair === 'ow') return 'oo';
   if (pair === 'ee' || pair === 'ea' || pair === 'ie') return 'ee';
+  if (pair === 'ng') return 'wide';
+  // Silent word-final 'e' before space or punctuation closes gently into neutral mouth.
+  if (ch === 'e' && (next === '' || next === ' ' || /[.,!?;:—-]/.test(next))) return 'closed';
   if (ch === 'm' || ch === 'b' || ch === 'p') return 'mbp';
   if (ch === 'f' || ch === 'v') return 'fv';
   if (ch === 'a' || ch === 'h') return 'ah';
@@ -66,6 +75,7 @@ export function generateLipSyncCues(
     typeof options?.maxSceneFrames === 'number' && options.maxSceneFrames > 0
       ? Math.round(options.maxSceneFrames)
       : null;
+  const maxCoarticGapFrames = Math.max(1, Math.round(fps * 0.08));
 
   for (const line of lines) {
     if (!line.speakerId || line.speakerId === 'narrator') continue;
@@ -140,8 +150,14 @@ export function generateLipSyncCues(
 
     while (cursorFrame < activeEndFrame && charIdx < chars.length) {
       const pair = text.slice(charIdx, charIdx + 2);
-      const step = pair === 'th' || pair === 'sh' || pair === 'ch' || pair === 'oo' || pair === 'ee' ? 2 : 1;
+      const isTwoCharUnit =
+        pair === 'ph' || pair === 'qu' || pair === 'th' || pair === 'sh' ||
+        pair === 'ch' || pair === 'oo' || pair === 'ee' || pair === 'ea' ||
+        pair === 'ie' || pair === 'ou' || pair === 'ow' || pair === 'ng' ||
+        pair === '্র' || pair === '্য';
+      const step = isTwoCharUnit ? 2 : 1;
       let viseme = charPairToViseme(pair);
+      const isHardPause = /[.,!?;:।—-]/.test(pair[0] ?? '');
       const nextFrame = Math.min(activeEndFrame, cursorFrame + framesPerViseme);
 
       // Modulate openness with actual TTS WAV RMS envelope when available.
@@ -169,7 +185,8 @@ export function generateLipSyncCues(
           endFrame: nextFrame,
           viseme,
           openness: Number(openness.toFixed(3)),
-        });
+          ...(isHardPause ? { hardPause: true } : {}),
+        } as LipSyncCue);
       }
 
       cursorFrame = nextFrame;
@@ -197,9 +214,9 @@ export function generateLipSyncCues(
   }
 
   // Resolve any overlapping frames independently per speaker while preserving multi-character concurrency.
-  const bySpeaker = new Map<string, LipSyncCue[]>();
+  const bySpeaker = new Map<string, Array<LipSyncCue & { hardPause?: boolean }>>();
   const speakerOrder: string[] = [];
-  for (const cue of rawCues) {
+  for (const cue of rawCues as Array<LipSyncCue & { hardPause?: boolean }>) {
     if (cue.endFrame <= cue.startFrame) continue;
     if (!bySpeaker.has(cue.speakerId)) {
       bySpeaker.set(cue.speakerId, []);
@@ -213,7 +230,7 @@ export function generateLipSyncCues(
     const sorted = bySpeaker
       .get(speakerId)!
       .sort((a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame);
-    const cleaned: LipSyncCue[] = [];
+    const cleaned: Array<LipSyncCue & { hardPause?: boolean }> = [];
     for (const cue of sorted) {
       while (cleaned.length > 0 && cleaned[cleaned.length - 1].endFrame > cue.startFrame) {
         const prev = cleaned[cleaned.length - 1];
@@ -234,11 +251,43 @@ export function generateLipSyncCues(
       if (last && last.viseme === cue.viseme && last.endFrame === cue.startFrame) {
         last.endFrame = cue.endFrame;
         last.openness = Math.max(last.openness, cue.openness);
+        last.hardPause = Boolean(last.hardPause || cue.hardPause);
       } else {
         cleaned.push(cue);
       }
     }
-    resolved.push(...cleaned);
+
+    // Co-articulate ultra-short (< ~80ms) non-punctuation closed gaps between open vowels/consonants
+    // so rapid speech flows naturally without blurring deliberate mbp/fv closures or punctuation pauses.
+    const coarticulated: LipSyncCue[] = [];
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const cur = cleaned[i];
+      const prev = coarticulated[coarticulated.length - 1];
+      const next = cleaned[i + 1];
+      const curDur = cur.endFrame - cur.startFrame;
+      if (
+        cur.viseme === 'closed' &&
+        !cur.hardPause &&
+        curDur < maxCoarticGapFrames &&
+        prev &&
+        next &&
+        prev.viseme !== 'closed' &&
+        next.viseme !== 'closed' &&
+        prev.viseme !== 'mbp' &&
+        prev.viseme !== 'fv' &&
+        next.viseme !== 'mbp' &&
+        next.viseme !== 'fv' &&
+        prev.endFrame === cur.startFrame &&
+        cur.endFrame === next.startFrame
+      ) {
+        prev.endFrame = cur.endFrame;
+        continue;
+      }
+      const { hardPause: _hp, ...cleanCue } = cur;
+      coarticulated.push(cleanCue);
+    }
+
+    resolved.push(...coarticulated);
   }
 
   return resolved;

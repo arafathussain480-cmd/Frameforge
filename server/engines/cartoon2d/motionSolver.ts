@@ -3,10 +3,66 @@ import type {
   CharacterActionBeat,
   CharacterDesign,
   CharacterExpression,
+  CharacterViewAngle,
   GazeTarget,
   LocomotionGait,
   SceneCharacterPlacement,
+  WalkStyle,
 } from './types.ts';
+
+export type FootGaitPhase =
+  | 'stance_heel_strike'
+  | 'stance_mid_plant'
+  | 'stance_toe_off'
+  | 'swing'
+  | 'airborne'
+  | 'planted_idle';
+
+export interface WalkStyleModifiers {
+  strideMultiplier: number;
+  stepLiftMultiplier: number;
+  bobMultiplier: number;
+  armSwingMultiplier: number;
+  forwardLeanDeg: number;
+  headStabilizeFactor: number;
+}
+
+export function resolveWalkStyleModifiers(
+  style: WalkStyle | undefined,
+  expression: CharacterExpression,
+  heightScale: number,
+): WalkStyleModifiers {
+  const effective: WalkStyle =
+    style ??
+    (heightScale < 0.84
+      ? 'child_energetic'
+      : expression === 'sad'
+        ? 'tired'
+        : expression === 'afraid'
+          ? 'stealth'
+          : expression === 'excited' || expression === 'angry'
+            ? 'hurried'
+            : expression === 'happy'
+              ? 'confident'
+              : 'normal');
+  switch (effective) {
+    case 'child_energetic':
+      return { strideMultiplier: 1.04, stepLiftMultiplier: 1.24, bobMultiplier: 1.32, armSwingMultiplier: 1.22, forwardLeanDeg: 1.8, headStabilizeFactor: 0.7 };
+    case 'elder_cautious':
+      return { strideMultiplier: 0.78, stepLiftMultiplier: 0.72, bobMultiplier: 0.65, armSwingMultiplier: 0.62, forwardLeanDeg: 3.4, headStabilizeFactor: 0.86 };
+    case 'confident':
+      return { strideMultiplier: 1.08, stepLiftMultiplier: 1.08, bobMultiplier: 1.06, armSwingMultiplier: 1.15, forwardLeanDeg: -0.6, headStabilizeFactor: 0.84 };
+    case 'tired':
+      return { strideMultiplier: 0.84, stepLiftMultiplier: 0.68, bobMultiplier: 0.78, armSwingMultiplier: 0.58, forwardLeanDeg: 4.2, headStabilizeFactor: 0.62 };
+    case 'stealth':
+      return { strideMultiplier: 0.82, stepLiftMultiplier: 0.9, bobMultiplier: 0.48, armSwingMultiplier: 0.5, forwardLeanDeg: 5.2, headStabilizeFactor: 0.94 };
+    case 'hurried':
+      return { strideMultiplier: 1.12, stepLiftMultiplier: 1.18, bobMultiplier: 1.2, armSwingMultiplier: 1.28, forwardLeanDeg: 4.0, headStabilizeFactor: 0.76 };
+    case 'normal':
+    default:
+      return { strideMultiplier: 1.0, stepLiftMultiplier: 1.0, bobMultiplier: 1.0, armSwingMultiplier: 1.0, forwardLeanDeg: 0, headStabilizeFactor: 0.8 };
+  }
+}
 
 export interface Vec2 {
   x: number;
@@ -98,15 +154,27 @@ export interface CharacterFramePose {
   /** Secondary motion & breathing channels. */
   torsoOffsetY: number;
   torsoTiltDeg: number;
+  pelvisShiftX: number;
   squashScaleX: number;
   squashScaleY: number;
   headTiltDeg: number;
   hairSwayDeg: number;
+  hairSwayTipDeg: number;
   garmentSwayDeg: number;
+  garmentSwayTipDeg: number;
+  activeView: CharacterViewAngle;
   /** Pupil offset inside eye bounds (clamped). */
   gazeOffset: Vec2;
   /** 1.0 = open, 0.08 = closed blink. */
   eyeOpenScaleY: number;
+  /** Optional Phase H natural biomechanics telemetry & secondary rotation channels. */
+  leftGaitPhase?: FootGaitPhase;
+  rightGaitPhase?: FootGaitPhase;
+  pelvisRollDeg?: number;
+  spineTwistDeg?: number;
+  shoulderTiltDeg?: number;
+  headStabilizedY?: number;
+  walkStyleApplied?: WalkStyle;
 }
 
 export interface SolvedCharacterMotion {
@@ -234,6 +302,7 @@ interface TrajectorySample {
   action: CharacterAction | LocomotionGait | 'turn' | 'sit' | 'react' | 'interact';
   expression: CharacterExpression;
   gaze: GazeTarget | undefined;
+  activeView: CharacterViewAngle;
   jumpProgress: number | null; // 0..1 when jumping
   sitWeight: number;
   segmentProgress: number; // 0..1 within active segment
@@ -250,6 +319,7 @@ interface NormalizedSegment {
   action: CharacterAction | LocomotionGait | 'turn' | 'sit' | 'react' | 'interact';
   expression: CharacterExpression;
   gaze: GazeTarget | undefined;
+  view: CharacterViewAngle;
 }
 
 function defaultGaitForAction(
@@ -287,6 +357,7 @@ function buildSegments(
     let curFacing: 'left' | 'right' = placement.facing;
     let curExpr: CharacterExpression = placement.expression;
     let curGaze: GazeTarget | undefined = placement.gaze;
+    let curView: CharacterViewAngle = placement.view ?? 'three_quarter';
 
     // Fill leading idle gap if first beat starts after t=0.
     if (sorted[0].startOffsetSeconds > 0.01) {
@@ -302,6 +373,7 @@ function buildSegments(
         action: 'idle',
         expression: curExpr,
         gaze: curGaze,
+        view: curView,
       });
     }
 
@@ -324,6 +396,7 @@ function buildSegments(
           action: 'idle',
           expression: curExpr,
           gaze: curGaze,
+          view: curView,
         });
       }
 
@@ -348,6 +421,7 @@ function buildSegments(
       );
       curExpr = beat.expression ?? curExpr;
       curGaze = beat.gaze ?? curGaze;
+      curView = beat.targetView ?? curView;
 
       segments.push({
         startSec,
@@ -360,6 +434,7 @@ function buildSegments(
         action: beat.action,
         expression: curExpr,
         gaze: curGaze,
+        view: curView,
       });
 
       curX = targetX;
@@ -379,6 +454,7 @@ function buildSegments(
         action: 'idle',
         expression: curExpr,
         gaze: curGaze,
+        view: curView,
       });
     }
     return segments;
@@ -407,6 +483,7 @@ function buildSegments(
     placement.action === 'exit_right' ||
     Math.abs(endX - startX) > 0.05;
 
+  const baseView: CharacterViewAngle = placement.view ?? 'three_quarter';
   if (placement.gait === 'jump') {
     return [
       {
@@ -420,6 +497,7 @@ function buildSegments(
         action: placement.action,
         expression: placement.expression,
         gaze: placement.gaze,
+        view: baseView,
       },
     ];
   }
@@ -442,6 +520,7 @@ function buildSegments(
       action: placement.action,
       expression: placement.expression,
       gaze: placement.gaze,
+      view: baseView,
     };
     if (arriveSec >= safeDur - 0.05) return [walkSeg];
     return [
@@ -457,6 +536,7 @@ function buildSegments(
         action: 'idle',
         expression: placement.expression,
         gaze: placement.gaze,
+        view: baseView,
       },
     ];
   }
@@ -474,6 +554,7 @@ function buildSegments(
       action: placement.action,
       expression: placement.expression,
       gaze: placement.gaze,
+      view: baseView,
     },
   ];
 }
@@ -524,6 +605,7 @@ function evaluateSegmentAt(
     action: seg.action,
     expression: seg.expression,
     gaze: seg.gaze,
+    activeView: seg.view,
     jumpProgress,
     sitWeight,
     segmentProgress: u,
@@ -648,9 +730,25 @@ export function solveCharacterMotion(params: {
   const baseRootY = groundY + standingHipHeight - dims.hipOffsetY * hScale;
   const stanceHalfSpreadX = dims.hipOffsetX * 0.95 * bScale;
 
+  // Phase H: Walk-style biomechanics modifiers (kept within IK reach ceiling).
+  const styleMods = resolveWalkStyleModifiers(params.placement.walkStyle, params.placement.expression, hScale);
+  const appliedWalkStyle: WalkStyle =
+    params.placement.walkStyle ??
+    (hScale < 0.84
+      ? 'child_energetic'
+      : params.placement.expression === 'sad'
+        ? 'tired'
+        : params.placement.expression === 'afraid'
+          ? 'stealth'
+          : params.placement.expression === 'excited' || params.placement.expression === 'angry'
+            ? 'hurried'
+            : params.placement.expression === 'happy'
+              ? 'confident'
+              : 'normal');
+
   // Step geometry kept strictly within leg reach so pinned feet NEVER exceed IK max reach.
-  const walkHalfStride = 0.30 * hScale;
-  const runHalfStride = 0.38 * hScale;
+  const walkHalfStride = clamp(0.30 * hScale * styleMods.strideMultiplier, 0.21 * hScale, 0.35 * hScale);
+  const runHalfStride = clamp(0.38 * hScale * Math.min(1.08, styleMods.strideMultiplier), 0.29 * hScale, 0.42 * hScale);
 
   const frames: CharacterFramePose[] = [];
   let smoothLocoWeight = 0;
@@ -692,7 +790,7 @@ export function solveCharacterMotion(params: {
     if (!isMoving && smoothLocoWeight < 0.02) smoothLocoWeight = 0;
 
     const halfStride = activeGait === 'run' ? runHalfStride : walkHalfStride;
-    const stepLift = activeGait === 'run' ? 0.21 * hScale : 0.12 * hScale;
+    const stepLift = (activeGait === 'run' ? 0.21 : 0.12) * hScale * styleMods.stepLiftMultiplier;
 
     // 2. Foot placement (world-space) with strict stance ground pinning.
     let leftFootWorld: Vec2;
@@ -701,6 +799,8 @@ export function solveCharacterMotion(params: {
     let isGroundedRight = true;
     let leftFootAngleDeg = 0;
     let rightFootAngleDeg = 0;
+    let leftGaitPhase: FootGaitPhase = 'planted_idle';
+    let rightGaitPhase: FootGaitPhase = 'planted_idle';
     let bodyBounceY = 0;
     let jumpAirNorm = 0;
     let squashScaleX = 1;
@@ -749,6 +849,8 @@ export function solveCharacterMotion(params: {
       } else {
         leftFootAngleDeg = -14 * jumpAirNorm;
         rightFootAngleDeg = -10 * jumpAirNorm;
+        leftGaitPhase = 'airborne';
+        rightGaitPhase = 'airborne';
       }
     } else if (isMoving) {
       // Arc-length locked step cycle: planted foot is strictly stationary at groundY in its hip lane.
@@ -776,25 +878,43 @@ export function solveCharacterMotion(params: {
       const swingU = smoothstep(stepU);
       const swingX = lerp(prevAnchorX, nextAnchorX, swingU);
       const swingY = groundY + Math.sin(stepU * Math.PI) * stepLift;
-      const swingPitch = (stepU - 0.5) * 26; // Heel-up on lift, toe-up before strike.
+      // Heel-strike -> flat-foot -> toe-roll stance angle while keeping stance ankle strictly ground-pinned.
+      const stanceRoll =
+        stepU < 0.22
+          ? lerp(-11, 0, stepU / 0.22)
+          : stepU > 0.78
+            ? lerp(0, 12, (stepU - 0.78) / 0.22)
+            : 0;
+      const swingPitch = (stepU - 0.5) * 28; // Heel-up on lift, toe-up before strike.
+
+      const stancePhase: FootGaitPhase =
+        stepU < 0.22
+          ? 'stance_heel_strike'
+          : stepU > 0.78
+            ? 'stance_toe_off'
+            : 'stance_mid_plant';
 
       if (leftIsStance) {
         leftFootWorld = { x: curAnchorX, y: groundY };
         rightFootWorld = { x: swingX, y: swingY };
         isGroundedLeft = true;
         isGroundedRight = false;
-        leftFootAngleDeg = 0;
+        leftFootAngleDeg = stanceRoll;
         rightFootAngleDeg = swingPitch;
+        leftGaitPhase = stancePhase;
+        rightGaitPhase = 'swing';
       } else {
         rightFootWorld = { x: curAnchorX, y: groundY };
         leftFootWorld = { x: swingX, y: swingY };
         isGroundedLeft = false;
         isGroundedRight = true;
         leftFootAngleDeg = swingPitch;
-        rightFootAngleDeg = 0;
+        rightFootAngleDeg = stanceRoll;
+        leftGaitPhase = 'swing';
+        rightGaitPhase = stancePhase;
       }
 
-      const walkBobAmp = activeGait === 'run' ? 0.045 * hScale : 0.025 * hScale;
+      const walkBobAmp = (activeGait === 'run' ? 0.048 : 0.028) * hScale * styleMods.bobMultiplier;
       bodyBounceY = Math.sin(stepU * Math.PI) * walkBobAmp;
     } else {
       // STOPPED: Feet strictly planted on groundY (preserving planted anchor after walk); zero leg swing!
@@ -873,7 +993,7 @@ export function solveCharacterMotion(params: {
     // 5. Contra-lateral arm swing: opposite each leg!
     // Positive strideDiff means LEFT foot is ahead of RIGHT foot -> RIGHT arm swings FORWARD (+X).
     const strideDiff = leftFootLocal.x - rightFootLocal.x;
-    const maxArmSwingX = activeGait === 'run' ? 0.34 : 0.25;
+    const maxArmSwingX = (activeGait === 'run' ? 0.34 : 0.25) * styleMods.armSwingMultiplier;
     const normSwing = isMoving
       ? clamp(strideDiff / Math.max(0.08, (halfStride / bScale) * 1.1), -1, 1)
       : 0;
@@ -1015,26 +1135,52 @@ export function solveCharacterMotion(params: {
     const shadowScaleY = (1 - 0.25 * normAir) * bScale;
     const shadowAlpha = clamp(0.42 * (1 - 0.45 * normAir), 0.16, 0.42);
 
-    // 7. Lagged deterministic secondary motion (head, hair, clothing).
+    // 7. Lagged deterministic 2-segment secondary motion (head, hair root+tip, garment root+tip) + pelvis weight shift.
     const lagHead = samples[Math.max(0, f - Math.round(fps * 0.06))];
     const lagHair = samples[Math.max(0, f - Math.round(fps * 0.12))];
+    const lagHairTip = samples[Math.max(0, f - Math.round(fps * 0.20))];
     const lagCoat = samples[Math.max(0, f - Math.round(fps * 0.16))];
+    const lagCoatTip = samples[Math.max(0, f - Math.round(fps * 0.24))];
 
-    const torsoTiltDeg = clamp(-(s.vx * dir) * 2.2, -7.5, 7.5);
+    // Subtle lateral weight shift, pelvis roll, spine counter-twist & shoulder counter-tilt.
+    const stanceFootX = isMoving ? (isGroundedLeft ? leftFootWorld.x : rightFootWorld.x) : s.x;
+    const pelvisShiftX = isMoving ? clamp((stanceFootX - s.x) * 0.09, -0.028, 0.028) : 0;
+    const pelvisRollDeg = isMoving ? clamp((isGroundedLeft ? -1 : 1) * (activeGait === 'run' ? 4.4 : 2.8) * styleMods.bobMultiplier, -6, 6) : 0;
+    const spineTwistDeg = isMoving ? clamp(normSwing * (activeGait === 'run' ? 9.5 : 5.5) * styleMods.armSwingMultiplier, -12, 12) : 0;
+    const shoulderTiltDeg = -pelvisRollDeg * 0.82;
+
+    const torsoTiltDeg = clamp(
+      -(s.vx * dir) * 2.3 + (isMoving ? styleMods.forwardLeanDeg : 0) + Math.sin(breathPhase) * 0.45,
+      -8.5,
+      9.5,
+    );
+    // Active head stabilization partially cancels torso pitch/bounce so eyes stay level on target.
+    const headCounterPitch = -torsoTiltDeg * styleMods.headStabilizeFactor * 0.45;
+    const headStabilizedY = -bodyBounceY * styleMods.headStabilizeFactor * 0.4;
     const headTiltDeg = clamp(
-      -(lagHead.vx * dir) * 1.4 + Math.sin(breathPhase * 0.8) * 1.3,
-      -8,
-      8,
+      -(lagHead.vx * dir) * 1.1 + headCounterPitch + Math.sin(breathPhase * 0.8) * 1.2,
+      -8.5,
+      8.5,
     );
     const hairSwayDeg = clamp(
-      -(lagHair.vx * dir) * 3.4 + (isMoving ? Math.sin(t * Math.PI * 3.5) * 3.0 : Math.sin(breathPhase) * 0.8),
+      -(lagHair.vx * dir) * 3.4 + (isMoving ? Math.sin(t * Math.PI * 3.5) * 3.2 : Math.sin(breathPhase) * 0.9),
       -14,
       14,
     );
-    const garmentSwayDeg = clamp(
-      -(lagCoat.vx * dir) * 4.5 + (isMoving ? Math.sin(t * Math.PI * 3.5 - 0.5) * 4.2 : Math.sin(breathPhase) * 1.2),
+    const hairSwayTipDeg = clamp(
+      -(lagHairTip.vx * dir) * 4.4 + (isMoving ? Math.sin(t * Math.PI * 3.5 - 0.85) * 4.8 : Math.sin(breathPhase - 0.6) * 1.3),
       -18,
       18,
+    );
+    const garmentSwayDeg = clamp(
+      -(lagCoat.vx * dir) * 4.5 + (isMoving ? Math.sin(t * Math.PI * 3.5 - 0.5) * 4.4 : Math.sin(breathPhase) * 1.3),
+      -18,
+      18,
+    );
+    const garmentSwayTipDeg = clamp(
+      -(lagCoatTip.vx * dir) * 5.6 + (isMoving ? Math.sin(t * Math.PI * 3.5 - 1.15) * 6.0 : Math.sin(breathPhase - 0.75) * 1.8),
+      -22,
+      22,
     );
 
     const gazeOffset = resolveGazeOffset(s.gaze, dir, s.x, allPlacements);
@@ -1069,13 +1215,24 @@ export function solveCharacterMotion(params: {
       rightArmIk,
       torsoOffsetY: breathY,
       torsoTiltDeg,
+      pelvisShiftX,
       squashScaleX,
       squashScaleY,
       headTiltDeg,
       hairSwayDeg,
+      hairSwayTipDeg,
       garmentSwayDeg,
+      garmentSwayTipDeg,
+      activeView: s.activeView,
       gazeOffset,
       eyeOpenScaleY,
+      leftGaitPhase,
+      rightGaitPhase,
+      pelvisRollDeg,
+      spineTwistDeg,
+      shoulderTiltDeg,
+      headStabilizedY,
+      walkStyleApplied: appliedWalkStyle,
     });
   }
 

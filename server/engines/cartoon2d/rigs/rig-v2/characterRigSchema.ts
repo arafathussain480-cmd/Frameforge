@@ -338,3 +338,70 @@ export function deriveShadeHex(hex: string, factor: number): string {
   const b = Math.max(0, Math.min(255, Math.round(parseInt(safe.slice(4, 6), 16) * factor)));
   return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`.toUpperCase();
 }
+
+export function deriveHighlightHex(hex: string, factor = 1.2): string {
+  const safe = sanitizeHexColor(hex, '#808080').slice(1);
+  const lift = (v: number) => Math.max(0, Math.min(255, Math.round(v + (255 - v) * Math.min(0.65, Math.max(0, factor - 1)))));
+  const r = lift(parseInt(safe.slice(0, 2), 16));
+  const g = lift(parseInt(safe.slice(2, 4), 16));
+  const b = lift(parseInt(safe.slice(4, 6), 16));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`.toUpperCase();
+}
+
+export interface PartPivotAnchor {
+  /** Normalized horizontal pivot in [0..1] viewBox space (0.5 = center). */
+  px: number;
+  /** Normalized vertical pivot in [0..1] viewBox space (0 = top, 1 = bottom). */
+  py: number;
+  /** Target rendered world height in Synfig units (view-box height = 4.5). */
+  targetWorldHeight: number;
+}
+
+export function getPartPivotAnchor(part: CharacterBodyPart, view: CharacterViewAngle): PartPivotAnchor {
+  const viewShift = view === 'profile' ? 0.02 : view === 'three_quarter' ? 0.01 : 0;
+  switch (part) {
+    case 'head':
+    case 'face':
+      return { px: 0.5 + viewShift, py: 0.52, targetWorldHeight: 0.72 };
+    case 'hair_back':
+    case 'hair_front':
+      return { px: 0.5 + viewShift, py: 0.48, targetWorldHeight: 0.78 };
+    case 'eyes':
+    case 'eyelids':
+    case 'eyebrows':
+      return { px: 0.5 + viewShift, py: 0.5, targetWorldHeight: 0.48 };
+    case 'nose':
+      return { px: 0.5 + viewShift * 1.4, py: 0.52, targetWorldHeight: 0.24 };
+    case 'mouth':
+      return { px: 0.5 + viewShift, py: 0.5, targetWorldHeight: 0.22 };
+    case 'neck':
+      return { px: 0.5, py: 0.5, targetWorldHeight: 0.26 };
+    case 'torso':
+    case 'clothing':
+      return { px: 0.5, py: 0.48, targetWorldHeight: 0.64 };
+    case 'pelvis':
+      return { px: 0.5, py: 0.42, targetWorldHeight: 0.38 };
+    case 'left_upper_arm':
+    case 'right_upper_arm':
+      return { px: 0.5, py: 0.16, targetWorldHeight: 0.36 };
+    case 'left_forearm':
+    case 'right_forearm':
+      return { px: 0.5, py: 0.14, targetWorldHeight: 0.34 };
+    case 'left_hand':
+    case 'right_hand':
+      return { px: 0.5, py: 0.28, targetWorldHeight: 0.19 };
+    case 'left_thigh':
+    case 'right_thigh':
+      return { px: 0.5, py: 0.16, targetWorldHeight: 0.42 };
+    case 'left_shin':
+    case 'right_shin':
+      return { px: 0.5, py: 0.14, targetWorldHeight: 0.40 };
+    case 'left_foot':
+    case 'right_foot':
+      return { px: 0.42, py: 0.58, targetWorldHeight: 0.18 };
+    case 'accessories':
+      return { px: 0.5 + viewShift, py: 0.5, targetWorldHeight: 0.72 };
+    default:
+      return { px: 0.5, py: 0.5, targetWorldHeight: 0.5 };
+  }
+}

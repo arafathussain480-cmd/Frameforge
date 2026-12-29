@@ -19,6 +19,7 @@ PROGRESS_UPDATE_URL="${PROGRESS_UPDATE_URL:-}"
 REQUIRE_TTS="${REQUIRE_TTS:-false}"
 
 MAX_SCENE_RETRIES="${MAX_SCENE_RETRIES:-2}"
+SYNFIG_RENDER_THREADS="${SYNFIG_RENDER_THREADS:-}"
 LOCK_FILE="$OUT_DIR/.render.lock"
 
 if [[ -z "$MANIFEST_PATH" || ! -f "$MANIFEST_PATH" ]]; then
@@ -88,7 +89,48 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
       syncCloudinary: false,
       enableOptionalFlux: false,
     });
-    await assetPipeline.prepareEpisodeAssets(manifest);
+    const prepared = await assetPipeline.prepareEpisodeAssets(manifest);
+    for (const character of manifest.characters) {
+      const pack = prepared.characterPacks?.[character.id];
+      if (pack && character.rigVersion === 'synfig-rig-v2') {
+        character.rigAssetPack = {
+          ...(character.rigAssetPack ?? {}),
+          ...pack,
+        };
+      }
+    }
+    for (const scene of manifest.scenes) {
+      const meta = prepared.environmentMetaByScene?.[scene.id];
+      if (meta && (scene.rigCompilerVersion === 'synfig-rig-v2' || manifest.rigCompilerVersion === 'synfig-rig-v2')) {
+        scene.environmentSpec = {
+          ...(scene.environmentSpec ?? {}),
+          environmentType: scene.environmentSpec?.environmentType ?? meta.environmentType,
+          packId: meta.packId,
+          packHash: meta.packHash,
+          layerAssetUrls: {
+            ...(scene.environmentSpec?.layerAssetUrls ?? {}),
+            ...meta.layers,
+          },
+        };
+      }
+      const propMap = prepared.propAssetsByScene?.[scene.id];
+      if (propMap && Array.isArray(scene.environmentSpec?.props)) {
+        for (const prop of scene.environmentSpec.props) {
+          if (!prop.assetUrl && propMap[prop.id]?.filePath) {
+            prop.assetUrl = propMap[prop.id].filePath;
+          }
+        }
+      }
+    }
+    if (Array.isArray(manifest.animals)) {
+      for (const animal of manifest.animals) {
+        const aPack = prepared.animalPacks?.[animal.id];
+        if (aPack) {
+          animal.rigAssetPack = aPack;
+          animal.identityHash = aPack.hash;
+        }
+      }
+    }
   }
   fs.writeFileSync(path.join(outDir, 'manifest.resolved.json'), JSON.stringify(manifest, null, 2), 'utf-8');
   let totalLipSync = 0;
@@ -99,6 +141,7 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
       height: manifest.height || 720,
       fps: manifest.fps || 24,
       rigCompilerVersion: manifest.rigCompilerVersion,
+      animals: manifest.animals,
     });
     const sceneDir = path.join(outDir, 'scenes', scene.id);
     fs.mkdirSync(sceneDir, { recursive: true });
@@ -239,12 +282,19 @@ import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeR
       log "Scene $SCENE_ID: retry attempt $SCENE_ATTEMPT/$MAX_SCENE_RETRIES after partial cleanup..."
     fi
 
-    if ! synfig -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
+    SCENE_T0="$(date +%s)"
+    SYNFIG_THREAD_ARGS=()
+    if [[ -n "$SYNFIG_RENDER_THREADS" && "$SYNFIG_RENDER_THREADS" =~ ^[0-9]+$ && "$SYNFIG_RENDER_THREADS" -ge 1 ]]; then
+      SYNFIG_THREAD_ARGS=(-T "$SYNFIG_RENDER_THREADS")
+    fi
+    if ! synfig "${SYNFIG_THREAD_ARGS[@]}" -t png -w "$WIDTH" -h "$HEIGHT" --start-time 0f --end-time "${END_FRAME}f" \
       -o "$FRAMES_DIR/frame.png" "$SCENE_DIR/scene.sif" >>"$LOG_FILE" 2>&1; then
       log "WARN: Synfig render error for $SCENE_ID (attempt $((SCENE_ATTEMPT+1)))"
       SCENE_ATTEMPT=$((SCENE_ATTEMPT+1))
       continue
     fi
+    SCENE_ELAPSED="$(( $(date +%s) - SCENE_T0 ))"
+    log "Scene $SCENE_ID: Synfig completed in ${SCENE_ELAPSED}s."
 
     FIRST_F="$(find "$FRAMES_DIR" -maxdepth 1 -name 'frame*.png' | sort | head -n 1)"
     if [[ -z "$FIRST_F" ]]; then
@@ -561,6 +611,11 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
   // Assembly Step 2: Join scenes
   const finalPath = path.join(outDir, 'episode.mp4');
   await tracker.markAssemblyWorking('join');
+  const usesV2Encode =
+    manifest.rigCompilerVersion === 'synfig-rig-v2' ||
+    (manifest.characters || []).some((c) => c.rigVersion === 'synfig-rig-v2') ||
+    (manifest.scenes || []).some((s) => s.rigCompilerVersion === 'synfig-rig-v2');
+  const qualityProfile = usesV2Encode ? 'v2_cinematic' : 'standard';
   try {
     await assembleEpisodeMp4({
       segments,
@@ -568,6 +623,7 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       width: sceneList[0]?.width || 1280,
       height: sceneList[0]?.height || 720,
       fps: sceneList[0]?.fps || 24,
+      qualityProfile,
     });
     await tracker.markAssemblyDone('join', { filePath: finalPath });
   } catch (err) {
@@ -686,13 +742,24 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       }
     }
 
+    const { detectAvailableBengaliFont, hasBengaliScript } = await import('./server/engines/media/subtitleEngine.ts');
+    const needsBengaliFont = subLang === 'bn-BD' || rawCues.some((c) => hasBengaliScript(c.text));
+    const bnFontCheck = needsBengaliFont ? detectAvailableBengaliFont() : { fontFamily: 'DejaVu Sans', installed: true };
+    const effectiveSubSettings =
+      needsBengaliFont && !bnFontCheck.installed && mediaSettings.subtitles.enabled
+        ? (() => {
+            postProcessWarnings.push('Bangla font missing via fc-list; keeping clean sidecar SRT/ASS without tofu burn-in.');
+            return { ...mediaSettings.subtitles, enabled: false };
+          })()
+        : mediaSettings.subtitles;
+
     const pp = await applyFinalSubtitlesAndLogo({
       inputMp4Path: finalPath,
       outputMp4Path: finalPath,
       width: outWidth,
       height: outHeight,
       assPath: hasAss ? assPath : null,
-      subtitleSettings: mediaSettings.subtitles,
+      subtitleSettings: effectiveSubSettings,
       logoPath,
       logoSettings: mediaSettings.logo,
     });
