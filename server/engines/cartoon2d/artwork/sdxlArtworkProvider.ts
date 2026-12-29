@@ -106,12 +106,12 @@ export class SdxlArtworkProvider {
   constructor(options: SdxlArtworkProviderOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
     this.apiToken = options.apiToken;
-    this.timeoutMs = Math.max(5_000, Math.min(600_000, options.timeoutMs ?? 180_000));
+    this.timeoutMs = Math.max(5_000, Math.min(900_000, options.timeoutMs ?? 900_000));
   }
 
   getConfiguration(): SdxlArtworkProviderStatus {
     return {
-      configured: Boolean(this.baseUrl),
+      configured: Boolean(this.baseUrl && this.apiToken),
       provider: 'sdxl-comfyui',
       model: 'sdxl-base-1.0',
       execution: 'self_hosted_gpu',
