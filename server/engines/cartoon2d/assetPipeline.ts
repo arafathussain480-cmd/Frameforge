@@ -26,7 +26,7 @@ function isUsableAssetPath(value: unknown): value is string {
   }
 }
 
-function rasterizeSvgAsset(assetPath: string): string {
+function rasterizeSvgAsset(assetPath: string, required = false): string {
   if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
   const pngPath = assetPath.replace(/\.svg$/i, '.png');
   try {
@@ -49,29 +49,30 @@ function rasterizeSvgAsset(assetPath: string): string {
   } catch {
     // The app server may not have librsvg installed; the remote render worker does.
   }
+  if (required) throw new Error(`Synfig rasterization failed for ${assetPath}; install librsvg2-bin (rsvg-convert).`);
   return assetPath;
 }
 
-function rasterizeAssetMap(map: Record<string, string> | undefined): Record<string, string> | undefined {
+function rasterizeAssetMap(map: Record<string, string> | undefined, required = false): Record<string, string> | undefined {
   if (!map) return undefined;
-  return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value)]));
+  return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value, required)]));
 }
 
-function rasterizeCharacterPack(pack: any): any {
+function rasterizeCharacterPack(pack: any, required = false): any {
   if (!pack) return pack;
   const views = pack.views
-    ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>)]))
+    ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>, required)]))
     : pack.views;
   return {
     ...pack,
     views,
-    visemes: rasterizeAssetMap(pack.visemes),
+    visemes: rasterizeAssetMap(pack.visemes, required),
   };
 }
 
-function rasterizeEnvironmentPack(pack: any): any {
+function rasterizeEnvironmentPack(pack: any, required = false): any {
   if (!pack?.layers) return pack;
-  return { ...pack, layers: rasterizeAssetMap(pack.layers) };
+  return { ...pack, layers: rasterizeAssetMap(pack.layers, required) };
 }
 
 function isCharacterPackReady(pack: any): boolean {
@@ -155,6 +156,7 @@ export class CartoonAssetPipeline {
   private fluxProvider: any;
   private syncCloudinary: boolean;
   private enableOptionalFlux: boolean;
+  private requireRasterized: boolean;
 
   constructor(options: {
     cacheRootDir: string;
@@ -162,12 +164,14 @@ export class CartoonAssetPipeline {
     fluxProvider: any;
     syncCloudinary?: boolean;
     enableOptionalFlux?: boolean;
+    requireRasterized?: boolean;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
     this.fluxProvider = options.fluxProvider;
     this.syncCloudinary = options.syncCloudinary ?? false;
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
+    this.requireRasterized = options.requireRasterized ?? false;
   }
 
   public getServiceStatus() {
@@ -223,7 +227,7 @@ export class CartoonAssetPipeline {
 
       fs.mkdirSync(path.dirname(marker), { recursive: true });
       fs.writeFileSync(marker, JSON.stringify(pack));
-      character.rigAssetPack = { ...rasterizeCharacterPack(pack), hash } as any;
+      character.rigAssetPack = { ...rasterizeCharacterPack(pack, this.requireRasterized), hash } as any;
       assets.push({ type: 'character', id: character.id, cached: characterCached, packHash: hash });
     }
 
@@ -269,13 +273,13 @@ export class CartoonAssetPipeline {
         packHash: pack.packHash,
         templateId: pack.templateId,
         parallaxDepths: scene.environmentSpec?.parallaxDepths ?? pack.parallaxDepths,
-        layerAssetUrls: { ...rasterizeEnvironmentPack(pack).layers },
+        layerAssetUrls: { ...rasterizeEnvironmentPack(pack, this.requireRasterized).layers },
       };
 
       // Props are local SVG assets: no paid image service, no remote dependency.
       for (const prop of scene.environmentSpec.props ?? []) {
         const materializedProp = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
-        prop.assetUrl = rasterizeSvgAsset(materializedProp.filePath);
+        prop.assetUrl = rasterizeSvgAsset(materializedProp.filePath, this.requireRasterized);
       }
       assets.push({ type: 'environment', id: scene.id, cached: environmentCached, packHash: pack.packHash });
     }
