@@ -5,19 +5,100 @@ import { ALL_ENVIRONMENT_TYPES, resolveParallaxDepths, resolveLightingPreset, co
 import type { EnvironmentPackManifest } from './environmentSchema.ts';
 
 function villageLayer(name: string, time: TimeOfDayPreset): string {
-  const night = time === 'night' || time === 'dusk';
-  const sky = time === 'night' ? '#101B35' : time === 'sunset' ? '#F3A078' : '#79C7E8';
-  const roof = night ? '#493D38' : '#76513B';
-  const art: Record<string,string> = {
-    sky: `<defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="${sky}"/><stop offset="1" stop-color="#F5D7A0"/></linearGradient></defs><rect width="1600" height="900" fill="url(#sky)"/><circle cx="1280" cy="170" r="66" fill="${night ? '#F5E8B0' : '#FFF1A8'}"/><g fill="#FFF" opacity=".55"><path d="M170 190q30-48 72-8 36-48 78 5 44-2 46 36H150q-18-20 20-33z"/><path d="M900 120q26-38 61-5 35-40 70 4 40 0 42 29H885q-13-16 15-28z"/></g>`,
-    far: '<path d="M0 565Q210 430 420 545T840 525T1260 520T1600 500V900H0Z" fill="#789C72"/><path d="M0 700Q300 635 600 680T1200 665T1600 650V900H0Z" fill="#8BA968"/><g fill="#315D43"><path d="M90 570l45-130 45 130zM118 500h34v120h-34zM1390 565l50-150 50 150zM1428 490h30v135h-30z"/></g>',
-    mid: `<g><path d="M120 570V365h270v205z" fill="#E8D3A5" stroke="#78553D" stroke-width="12"/><path d="M90 380l165-130 165 130z" fill="${roof}" stroke="#4A342A" stroke-width="14"/><path d="M225 570V440h70v130z" fill="#6D4935"/><rect x="150" y="420" width="55" height="55" fill="#8FD2E8" stroke="#684B38" stroke-width="9"/></g><g><path d="M1030 590V390h310v200z" fill="#D7BE8C" stroke="#73533A" stroke-width="12"/><path d="M995 405l190-145 190 145z" fill="${roof}" stroke="#4A342A" stroke-width="14"/><path d="M1150 590V455h78v135z" fill="#674630"/><rect x="1065" y="435" width="58" height="55" fill="#8FD2E8" stroke="#684B38" stroke-width="8"/></g><g fill="#3C794B"><path d="M550 650q-80-120-10-190 80 40 10 190zM620 650q-15-150 75-180 45 90-75 180zM880 650q-70-130 0-200 85 50 0 200z"/></g><path d="M0 650H1600" stroke="#6A4A32" stroke-width="12"/>`,
-    ground: '<rect y="640" width="1600" height="260" fill="#759B4E"/><path d="M0 770Q360 700 700 760T1300 750T1600 735V900H0Z" fill="#B58A55"/><path d="M0 815Q350 760 700 810T1400 790T1600 800" fill="none" stroke="#D5B17A" stroke-width="18"/><g stroke="#547B3C" stroke-width="5"><path d="M50 720l-12-38m12 38 18-30M430 745l-8-35m8 35 19-28M870 730l-12-40m12 40 20-30M1500 725l-10-38m10 38 18-28"/></g>',
-    foreground: '<g fill="#24583C"><path d="M0 900V810q50-120 110-10 45-150 105-5 45-95 100 15v90z"/><path d="M1250 900v-85q55-140 115-8 48-120 105 0 45-100 130 10v83z"/></g><g stroke="#6B4B2E" stroke-width="13" fill="none"><path d="M0 835h430M1170 830h430"/><path d="M70 800v95m90-95v95m90-95v95m90-95v95m820-95v95m90-95v95m90-95v95m90-95v95"/></g>'
-  };
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" data-environment="village" data-layer="${name}">${art[name] ?? ''}</svg>`;
-}
+  const grade = resolveLightingPreset(time);
+  const night = time === 'night';
+  const dusk = time === 'dusk' || time === 'sunset';
+  const roof = night ? '#53616B' : dusk ? '#745D52' : '#557783';
+  const roofLight = night ? '#81909A' : '#A9BEC1';
+  const wall = night ? '#827B6D' : '#D8C19A';
+  const wallShade = night ? '#554F4A' : '#A98965';
+  const leaf = night ? '#28533F' : '#32764B';
+  const leafLight = night ? '#47775A' : '#65A85F';
+  const field = night ? '#345744' : dusk ? '#65834A' : '#83A957';
+  const water = night ? '#304D62' : '#5C9CA5';
+  const windowGlow = night ? '#FFE7A3' : '#8EC8D6';
+  const sunY = grade.celestialY < 0 ? 185 : 155;
 
+  const art: Record<string, string> = {
+    sky:
+      '<defs><linearGradient id="villageSky" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop stop-color="' + grade.skyTop + '"/><stop offset=".58" stop-color="' + grade.skyMid + '"/><stop offset="1" stop-color="' + grade.skyBottom + '"/>' +
+      '</linearGradient><radialGradient id="villageSun"><stop stop-color="' + grade.celestialHex + '" stop-opacity=".95"/><stop offset=".34" stop-color="' + grade.celestialHex + '" stop-opacity=".34"/><stop offset="1" stop-color="' + grade.celestialHex + '" stop-opacity="0"/></radialGradient>' +
+      '<linearGradient id="horizonMist" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#FFFFFF" stop-opacity="0"/><stop offset="1" stop-color="#FFF7E7" stop-opacity=".28"/></linearGradient></defs>' +
+      '<rect width="1600" height="900" fill="url(#villageSky)"/><circle cx="1270" cy="' + sunY + '" r="190" fill="url(#villageSun)"/>' +
+      '<circle cx="1270" cy="' + sunY + '" r="54" fill="' + grade.celestialHex + '" opacity=".92"/>' +
+      '<g fill="#FFFFFF" opacity="' + (night ? '.08' : '.42') + '">' +
+      '<path d="M115 215q35-58 88-12 42-56 91 6 52-4 58 39H90q-20-20 25-33z"/>' +
+      '<path d="M680 145q28-43 70-7 40-48 83 5 44-1 49 32H665q-16-18 15-30z"/>' +
+      '<path d="M1060 300q25-35 57-5 34-39 69 3 38-1 41 27h-180q-13-15 13-25z"/></g>' +
+      (night ? '<g fill="#FFF8D6" opacity=".8"><circle cx="210" cy="105" r="3"/><circle cx="410" cy="180" r="2.5"/><circle cx="760" cy="85" r="3"/><circle cx="1010" cy="115" r="2"/><circle cx="1450" cy="95" r="3"/><circle cx="1350" cy="260" r="2"/></g>' : '') +
+      '<path d="M0 510Q240 465 430 500T820 475T1210 495T1600 460V700H0Z" fill="url(#horizonMist)"/>',
+
+    far:
+      '<defs><linearGradient id="farField" x1="0" y1="0" x2="0" y2="1"><stop stop-color="' + leafLight + '"/><stop offset="1" stop-color="' + field + '"/></linearGradient>' +
+      '<pattern id="farRiceRows" width="42" height="24" patternUnits="userSpaceOnUse"><path d="M0 20Q20 9 42 20" fill="none" stroke="' + (night ? '#63816B' : '#A7C17B') + '" stroke-width="3" opacity=".55"/></pattern></defs>' +
+      '<path d="M0 535Q170 445 355 520T730 505T1110 490T1600 510V900H0Z" fill="#6D9270"/>' +
+      '<path d="M0 610Q220 540 460 610T930 590T1320 570T1600 600V900H0Z" fill="url(#farField)"/>' +
+      '<path d="M0 610Q220 540 460 610T930 590T1320 570T1600 600V900H0Z" fill="url(#farRiceRows)" opacity=".7"/>' +
+      '<path d="M0 700Q260 625 520 690T1050 675T1600 660V900H0Z" fill="' + (night ? '#315743' : '#739A51') + '"/>' +
+      '<path d="M0 700Q260 625 520 690T1050 675T1600 660V900H0Z" fill="url(#farRiceRows)" opacity=".5"/>' +
+      '<g fill="' + (night ? '#1D4336' : '#285A3D') + '">' +
+      '<path d="M115 590q-38-105 8-190 56 57 22 190z"/><path d="M137 470q-85-74-112-22 48 42 112 22z"/><path d="M138 450q42-83 93-64-22 55-93 64z"/>' +
+      '<path d="M1390 590q-42-118 8-212 64 62 28 212z"/><path d="M1410 445q-90-70-128-15 54 42 128 15z"/><path d="M1410 420q50-85 104-60-28 58-104 60z"/>' +
+      '<path d="M750 590l35-125 35 125zM770 500h30v120h-30z"/><path d="M1010 600l45-155 45 155zM1040 500h28v125h-28z"/></g>' +
+      '<g fill="' + roof + '" stroke="' + wallShade + '" stroke-width="7" opacity=".85">' +
+      '<path d="M470 585V520l90-65 95 65v65z"/><path d="M455 520l105-82 112 82z"/>' +
+      '<path d="M1160 570V510l74-54 80 54v60z"/><path d="M1145 510l90-70 95 70z"/></g>' +
+      '<path d="M0 740Q300 690 600 735T1200 720T1600 710" fill="none" stroke="' + (night ? '#7B956C' : '#C1CC8C') + '" stroke-width="8" opacity=".45"/>',
+
+    mid:
+      '<defs><linearGradient id="mudWall" x1="0" y1="0" x2="0" y2="1"><stop stop-color="' + wall + '"/><stop offset="1" stop-color="' + wallShade + '"/></linearGradient>' +
+      '<linearGradient id="tinRoof" x1="0" y1="0" x2="0" y2="1"><stop stop-color="' + roofLight + '"/><stop offset=".55" stop-color="' + roof + '"/><stop offset="1" stop-color="' + (night ? '#34424D' : '#3D5B66') + '"/></linearGradient>' +
+      '<pattern id="tinRibs" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M4 0V22M13 0V22" stroke="#E6F0E9" stroke-width="3" opacity=".22"/></pattern>' +
+      '<pattern id="mudTexture" width="48" height="36" patternUnits="userSpaceOnUse"><path d="M4 9l9-3m15 20 8-4M18 31l5-2" stroke="#765C43" stroke-width="2" opacity=".18"/></pattern></defs>' +
+      '<ellipse cx="330" cy="706" rx="285" ry="34" fill="#182C25" opacity=".18"/>' +
+      '<path d="M95 485L300 385L525 485V695H95Z" fill="url(#mudWall)" stroke="#795D43" stroke-width="12" stroke-linejoin="round"/><path d="M95 485L300 385L525 485V695H95Z" fill="url(#mudTexture)"/>' +
+      '<path d="M65 485L300 345L555 485L525 510L300 405L95 510Z" fill="url(#tinRoof)" stroke="#344C57" stroke-width="13" stroke-linejoin="round"/>' +
+      '<path d="M65 485L300 345L555 485L525 510L300 405L95 510Z" fill="url(#tinRibs)"/><path d="M86 490L300 372L536 490" fill="none" stroke="#D7E1D8" stroke-width="8" opacity=".55"/>' +
+      '<path d="M115 690H535" stroke="#6E4D34" stroke-width="22"/><path d="M222 545V690H320V545Q272 500 222 545Z" fill="#60422F" stroke="#3F3027" stroke-width="10"/>' +
+      '<path d="M240 560Q270 520 302 560V690H240Z" fill="#8C6444"/><circle cx="299" cy="620" r="7" fill="#E9C77B"/>' +
+      '<rect x="130" y="535" width="68" height="62" rx="3" fill="' + windowGlow + '" stroke="#634A37" stroke-width="10"/><path d="M164 535V597M130 566H198" stroke="#634A37" stroke-width="8"/>' +
+      '<path d="M112 610H200" stroke="#F0D7AE" stroke-width="7" opacity=".4"/>' +
+      '<ellipse cx="1200" cy="716" rx="330" ry="38" fill="#182C25" opacity=".2"/>' +
+      '<path d="M950 500L1180 390L1450 500V690H950Z" fill="url(#mudWall)" stroke="#795D43" stroke-width="12"/>' +
+      '<path d="M920 500L1180 350L1480 500L1450 522L1180 410L950 522Z" fill="url(#tinRoof)" stroke="#344C57" stroke-width="13"/>' +
+      '<path d="M920 500L1180 350L1480 500L1450 522L1180 410L950 522Z" fill="url(#tinRibs)"/><path d="M980 690H1445" stroke="#6E4D34" stroke-width="22"/>' +
+      '<path d="M1020 535V690M1400 535V690" stroke="#795B3E" stroke-width="18"/><path d="M1000 530H1420" stroke="#76543A" stroke-width="16"/>' +
+      '<rect x="1080" y="535" width="90" height="72" fill="' + windowGlow + '" stroke="#634A37" stroke-width="10"/><path d="M1125 535V607M1080 570H1170" stroke="#634A37" stroke-width="8"/>' +
+      '<path d="M1225 545V690H1330V545Q1278 500 1225 545Z" fill="#60422F" stroke="#3F3027" stroke-width="10"/><circle cx="1310" cy="620" r="7" fill="#E9C77B"/>' +
+      '<path d="M950 625H1450" stroke="#D9C29B" stroke-width="6" opacity=".35"/>' +
+      '<g fill="' + leaf + '" stroke="#1D5038" stroke-width="7"><path d="M640 690Q555 520 625 445Q705 500 640 690Z"/><path d="M650 690Q680 485 770 465Q790 580 650 690Z"/>' +
+      '<path d="M650 690Q530 590 520 505Q615 500 650 690Z"/><path d="M820 690Q770 530 825 455Q895 510 820 690Z"/><path d="M820 690Q885 520 965 520Q950 610 820 690Z"/></g>' +
+      '<g fill="none" stroke="' + leafLight + '" stroke-width="8" opacity=".75"><path d="M650 680Q600 550 625 465M650 680Q700 535 760 485M650 680Q580 590 540 520M820 680Q800 545 830 475M820 680Q880 555 945 530"/></g>' +
+      '<path d="M0 720Q180 675 370 720T760 715V900H0Z" fill="' + water + '" opacity=".82"/><path d="M0 745Q180 700 370 745T760 740" fill="none" stroke="#A6D5D2" stroke-width="8" opacity=".5"/>' +
+      '<path d="M440 710L610 710L680 745L470 745Z" fill="#956A42" stroke="#61442E" stroke-width="9"/><path d="M470 710V760M630 710V760" stroke="#60452F" stroke-width="10"/>' +
+      '<g fill="#FDE68A" opacity="' + (night ? '.95' : '.4') + '"><rect x="260" y="575" width="12" height="12"/><rect x="1260" y="570" width="12" height="12"/></g>',
+
+    ground:
+      '<defs><linearGradient id="groundGrass" x1="0" y1="0" x2="0" y2="1"><stop stop-color="' + leafLight + '"/><stop offset="1" stop-color="' + field + '"/></linearGradient>' +
+      '<pattern id="riceTexture" width="34" height="30" patternUnits="userSpaceOnUse"><path d="M8 28q-8-16 0-25m0 25q9-15 16-22m-16 22q-2-12-10-18" fill="none" stroke="' + (night ? '#86A67B' : '#D3E0A4') + '" stroke-width="3" opacity=".5"/></pattern></defs>' +
+      '<rect y="690" width="1600" height="210" fill="url(#groundGrass)"/><path d="M0 800Q280 720 560 790T1110 785T1600 760V900H0Z" fill="' + field + '"/>' +
+      '<path d="M0 800Q280 720 560 790T1110 785T1600 760V900H0Z" fill="url(#riceTexture)" opacity=".75"/>' +
+      '<path d="M-80 900Q240 735 550 785T980 900Z" fill="#A97C4E"/><path d="M-80 900Q240 735 550 785T980 900" fill="none" stroke="#D4AE78" stroke-width="18"/>' +
+      '<path d="M-40 900Q245 765 550 810" fill="none" stroke="#E5C494" stroke-width="7" opacity=".65"/>' +
+      '<g fill="none" stroke="' + leaf + '" stroke-width="7" stroke-linecap="round"><path d="M80 800q-20-50-8-90m8 90q18-50 38-67M390 790q-16-44-4-82m4 82q18-40 40-54M900 810q-18-45-8-82m8 82q18-42 40-57M1450 785q-14-44-2-75m2 75q18-40 36-52"/></g>' +
+      '<g fill="' + (night ? '#D9E5A5' : '#F5E7A7') + '" opacity=".65"><circle cx="160" cy="820" r="5"/><circle cx="470" cy="850" r="4"/><circle cx="1120" cy="825" r="5"/><circle cx="1510" cy="850" r="4"/></g>',
+
+    foreground:
+      '<defs><linearGradient id="fgLeaf" x1="0" y1="0" x2="1" y2="1"><stop stop-color="' + leafLight + '"/><stop offset="1" stop-color="' + leaf + '"/></linearGradient></defs>' +
+      '<g fill="url(#fgLeaf)" stroke="#1D5038" stroke-width="8"><path d="M0 900V805Q45 690 105 810Q160 665 225 810Q280 705 340 830V900Z"/>' +
+      '<path d="M1260 900V820Q1310 680 1370 810Q1430 660 1490 810Q1540 700 1600 820V900Z"/><path d="M360 900Q350 780 420 730Q480 800 470 900Z"/><path d="M1100 900Q1085 790 1150 740Q1210 805 1200 900Z"/></g>' +
+      '<g fill="none" stroke="#B3D18A" stroke-width="7" opacity=".7"><path d="M55 895Q65 790 105 760M145 895Q180 790 225 770M1320 895Q1340 790 1370 765M1460 895Q1480 790 1510 770"/></g>' +
+      '<g stroke="#684A30" stroke-width="14" fill="none"><path d="M0 850H1600M0 895H1600"/><path d="M70 820V900M210 820V900M350 820V900M490 820V900M630 820V900M770 820V900M910 820V900M1050 820V900M1190 820V900M1330 820V900M1470 820V900"/></g>' +
+      '<g fill="#E7C879"><circle cx="90" cy="770" r="10"/><circle cx="275" cy="795" r="8"/><circle cx="1390" cy="775" r="10"/><circle cx="1530" cy="790" r="8"/></g>'
+  };
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" data-environment="village" data-layer="' + name + '">' + (art[name] ?? '') + '</svg>';
+}
 function layerSvg(name: string, env: EnvironmentType, time: TimeOfDayPreset): string {
   if (env === 'village') return villageLayer(name, time);
   const grade = resolveLightingPreset(time);
