@@ -265,7 +265,7 @@ async function run() {
     await test('story-directed scene cues flow through cached SFX preparation into the real FFmpeg scene mix', async () => {
       const cues = buildSceneAudioCues({
         durationSeconds: 6,
-        mood: 'tense',
+        mood: 'dramatic',
         backgroundDescription: 'A rainy Bangladeshi village beside a river at night',
         actionSummary: 'A character runs along the wet path and jumps into the river',
         environmentType: 'village',
