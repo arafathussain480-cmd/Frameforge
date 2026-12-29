@@ -1354,25 +1354,25 @@ function buildEnvironmentPlanesV2(
     const trimHex = isClassroom ? '#64748B' : '#3E2723';
 
     const skyXml = urls.sky
-      ? importImageLayer('IndoorWindowSkyAsset', urls.sky, 8.0)
+      ? importImageLayer('IndoorWindowSkyAsset', urls.sky, 20.0)
       : `${rectLayer('RoomBackdrop', wallTop, -6.5, 3.5, 6.5, -3.5)}${rectLayer('RoomWallLower', wallBot, -6.5, 0.3, 6.5, groundY)}`;
 
     const farXml = urls.far
-      ? importImageLayer('IndoorFarAsset', urls.far, 8.0)
+      ? importImageLayer('IndoorFarAsset', urls.far, 20.0)
       : `${rectLayer('RoomCeiling', trimHex, -6.5, 2.5, 6.5, 1.85)}${rectLayer('RoomBaseboard', trimHex, -6.5, groundY + 0.14, 6.5, groundY)}${rectLayer('WindowFrameOuter', '#334155', -2.65, 1.48, -0.75, -0.18)}${rectLayer('WindowSkyPane', tod.windowLightHex, -2.53, 1.36, -0.87, -0.06)}${rectLayer('WindowMullionV', '#334155', -1.73, 1.36, -1.67, -0.06)}${rectLayer('WindowMullionH', '#334155', -2.53, 0.68, -0.87, 0.62)}`;
 
     const midXml = urls.mid
-      ? importImageLayer('IndoorMidAsset', urls.mid, 8.0)
+      ? importImageLayer('IndoorMidAsset', urls.mid, 20.0)
       : isClassroom
         ? `${rectLayer('ChalkboardFrame', '#78350F', 0.25, 1.32, 3.05, -0.10)}${rectLayer('ChalkboardSurface', '#14532D', 0.36, 1.21, 2.94, 0.01)}${rectLayer('ChalkTray', '#78350F', 0.22, 0.01, 3.08, -0.10)}${rectLayer('TeacherDeskTop', '#92400E', 1.10, -0.58, 2.75, -0.68)}${rectLayer('TeacherDeskLegL', '#78350F', 1.18, -0.68, 1.30, groundY)}${rectLayer('TeacherDeskLegR', '#78350F', 2.55, -0.68, 2.67, groundY)}`
         : `${rectLayer('BookshelfFrame', '#3E2723', 0.85, 1.25, 2.55, groundY)}${rectLayer('Shelf1', '#5D4037', 0.94, 0.72, 2.46, 0.66)}${rectLayer('Shelf2', '#5D4037', 0.94, 0.14, 2.46, 0.08)}${rectLayer('Shelf3', '#5D4037', 0.94, -0.44, 2.46, -0.50)}${rectLayer('BookA', '#2563EB', 1.04, 1.08, 1.18, 0.72)}${rectLayer('BookB', '#DC2626', 1.22, 1.04, 1.34, 0.72)}${rectLayer('BookC', '#16A34A', 1.52, 0.48, 1.66, 0.14)}${rectLayer('SofaBack', '#B45309', -2.85, -0.22, -0.55, -0.78)}${rectLayer('SofaSeat', '#D97706', -2.92, -0.72, -0.48, -0.96)}`;
 
     const actorGroundXml = urls.ground
-      ? importImageLayer('IndoorGroundAsset', urls.ground, 8.0)
+      ? importImageLayer('IndoorGroundAsset', urls.ground, 20.0)
       : `${rectLayer('IndoorFloor', floorHex, -6.8, groundY + 0.06, 6.8, -3.2)}${rectLayer('FloorPlankLine1', trimHex, -6.8, groundY - 0.18, 6.8, groundY - 0.21, 0.45)}${rectLayer('FloorPlankLine2', trimHex, -6.8, groundY - 0.52, 6.8, groundY - 0.56, 0.45)}`;
 
     const fgXml = urls.foreground
-      ? importImageLayer('IndoorFgAsset', urls.foreground, 8.0)
+      ? importImageLayer('IndoorFgAsset', urls.foreground, 20.0)
       : `${rectLayer('CurtainL', '#991B1B', -4.7, 2.35, -3.95, -2.35, 0.85)}${rectLayer('CurtainR', '#991B1B', 3.95, 2.35, 4.7, -2.35, 0.85)}`;
 
     const gradeXml = tod.overlayAlpha > 0
@@ -1396,11 +1396,11 @@ function buildEnvironmentPlanesV2(
     : '';
 
   const skyXml = urls.sky
-    ? importImageLayer('OutdoorSkyAsset', urls.sky, 8.0)
+    ? importImageLayer('OutdoorSkyAsset', urls.sky, 20.0)
     : `${rectLayer('SkyTop', tod.skyTop, -6.5, 3.2, 6.5, -0.6)}${rectLayer('SkyHorizon', tod.skyBottom, -6.5, 0.65, 6.5, -1.25)}${skyStars}${circleLayer('CelestialBody', tod.celestialHex, 2.35, tod.celestialY, 0.42, 0.90)}${cloudAnim}`;
 
   const farXml = urls.far
-    ? importImageLayer('OutdoorFarAsset', urls.far, 8.0)
+    ? importImageLayer('OutdoorFarAsset', urls.far, 20.0)
     : isNightStreet
       ? `${rectLayer('SkylineBldg1', '#0F172A', -4.8, 0.85, -3.1, groundY)}${rectLayer('SkylineBldg2', '#1E293B', -2.9, 1.35, -1.2, groundY)}${rectLayer('SkylineBldg3', '#0F172A', -0.8, 0.65, 0.9, groundY)}${rectLayer('SkylineBldg4', '#1E293B', 1.4, 1.48, 3.2, groundY)}${rectLayer('SkylineBldg5', '#0F172A', 3.4, 0.95, 5.2, groundY)}${rectLayer('BldgWin1', tod.windowLightHex, -2.55, 0.85, -2.25, 0.55, 0.85)}${rectLayer('BldgWin2', tod.windowLightHex, 1.85, 1.05, 2.15, 0.75, 0.85)}`
       : isMountain
@@ -1408,7 +1408,7 @@ function buildEnvironmentPlanesV2(
         : `${circleLayer('FarRidge1', isDuskStudio ? '#1F2937' : '#22C55E', -2.6, -2.3, 2.6, 0.85)}${circleLayer('FarRidge2', isDuskStudio ? '#334155' : '#16A34A', 2.2, -2.6, 3.1, 0.90)}`;
 
   const midXml = urls.mid
-    ? importImageLayer('OutdoorMidAsset', urls.mid, 8.0)
+    ? importImageLayer('OutdoorMidAsset', urls.mid, 20.0)
     : isNightStreet
       ? `${rectLayer('LampPostL', '#334155', -2.45, 0.45, -2.35, groundY)}${circleLayer('LampGlowL', '#FDE68A', -2.40, 0.52, 0.24, 0.42)}${rectLayer('LampPostR', '#334155', 2.25, 0.45, 2.35, groundY)}${circleLayer('LampGlowR', '#FDE68A', 2.30, 0.52, 0.24, 0.42)}`
       : `${rectLayer('TreeTrunkL', '#78350F', -3.05, -0.15, -2.80, groundY)}${circleLayer('TreeCanopyL', isDuskStudio ? '#1E3A5F' : '#15803D', -2.92, 0.25, 0.62)}${rectLayer('TreeTrunkR', '#78350F', 2.85, -0.25, 3.08, groundY)}${circleLayer('TreeCanopyR', isDuskStudio ? '#1E3A5F' : '#166534', 2.96, 0.12, 0.56)}${circleLayer('BushMid', isDuskStudio ? '#1F2937' : '#16A34A', -1.2, groundY + 0.08, 0.36)}`;
@@ -1416,11 +1416,11 @@ function buildEnvironmentPlanesV2(
   const groundHex = isNightStreet ? '#334155' : isDuskStudio ? '#273244' : isMountain ? '#65A30D' : '#15803D';
   const pathHex = isNightStreet ? '#1E293B' : isMountain ? '#A16207' : '#CA8A04';
   const actorGroundXml = urls.ground
-    ? importImageLayer('OutdoorGroundAsset', urls.ground, 8.0)
+    ? importImageLayer('OutdoorGroundAsset', urls.ground, 20.0)
     : `${rectLayer('GroundPlane', groundHex, -7.2, groundY + 0.08, 7.2, -3.2)}${rectLayer('WalkPath', pathHex, -7.2, groundY + 0.04, 7.2, groundY - 0.36, isNightStreet ? 0.95 : 0.48)}`;
 
   const fgXml = urls.foreground
-    ? importImageLayer('OutdoorFgAsset', urls.foreground, 8.0)
+    ? importImageLayer('OutdoorFgAsset', urls.foreground, 20.0)
     : `${circleLayer('FgFoliageL', '#064E3B', -4.35, -1.65, 0.82, 0.72)}${circleLayer('FgFoliageR', '#064E3B', 4.35, -1.72, 0.78, 0.72)}`;
 
   const gradeXml = tod.overlayAlpha > 0
