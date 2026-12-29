@@ -96,7 +96,10 @@ async function main() {
     assert.match(hair, /long_wavy|Q|C/);
     assert.match(hair, /url\(#g_hair_front_front_hf\)/);
     assert.match(thigh, /url\(#g_left_thigh_front_th\)/);
+    assert.match(thigh, /M154 0 C130 42/, 'Thigh must use a tapered anatomical silhouette, not a capsule');
+    assert.match(fs.readFileSync(front.left_shin, 'utf8'), /M164 0 Q256 -18/, 'Shin must taper naturally and overlap knee/ankle joints');
     assert.match(fs.readFileSync(front.left_forearm, 'utf8'), /url\(#g_left_forearm_front_fa\)/);
+    assert.match(fs.readFileSync(front.left_forearm, 'utf8'), /M256 -10 C180 -10/, 'Forearm must extend into elbow and wrist connectors');
     assert.notEqual(
       fs.readFileSync(directPack.manifest.views.profile.face, 'utf8'),
       face,
