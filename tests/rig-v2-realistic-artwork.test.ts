@@ -160,7 +160,7 @@ async function main() {
     assert.ok(xml.includes('OutdoorSkyAsset'));
     const skyLayerStart = xml.indexOf('desc="OutdoorSkyAsset"');
     assert.ok(skyLayerStart >= 0);
-    assert.ok(xml.slice(skyLayerStart, skyLayerStart + 1200).includes('<x>8.000</x>'), 'Environment artwork must be scaled to fill the scene');
+    assert.ok(xml.slice(skyLayerStart, skyLayerStart + 1200).includes('<x>20.000</x>'), 'Environment artwork must be scaled to fill the scene');
     assert.ok(xml.includes(scene.environmentSpec!.layerAssetUrls!.sky!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.face!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.torso!));
