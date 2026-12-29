@@ -55,7 +55,7 @@ jobs:
       - name: Install Synfig CLI, FFmpeg, Xvfb & Noto Bangla Fonts
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb fonts-noto-core
+          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb fonts-noto-core librsvg2-bin
 
       - name: Prepare episode manifest
         id: manifest
