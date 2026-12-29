@@ -175,7 +175,13 @@ async function main() {
     const midSvgPath = scene.environmentSpec!.layerAssetUrls!.mid!.replace(/\.w\d+h\d+\.png$/i, '.svg');
     const farSvgPath = scene.environmentSpec!.layerAssetUrls!.far!.replace(/\.w\d+h\d+\.png$/i, '.svg');
     const groundSvgPath = scene.environmentSpec!.layerAssetUrls!.ground!.replace(/\.w\d+h\d+\.png$/i, '.svg');
-    assert.match(fs.readFileSync(midSvgPath, 'utf8'), /tinRibs|tinRoof/, 'Village houses must use detailed tin-roof artwork');
+    const midVillageSvg = fs.readFileSync(midSvgPath, 'utf8');
+    const groundVillageSvg = fs.readFileSync(groundSvgPath, 'utf8');
+    assert.match(midVillageSvg, /tinRibs|tinRoof/, 'Village houses must use detailed tin-roof artwork');
+    assert.match(midVillageSvg, /data-detail="bambooGrove"/, 'Village midground must include bamboo vegetation');
+    assert.match(midVillageSvg, /data-detail="villageFence"/, 'Village midground must include a rural fence');
+    assert.match(groundVillageSvg, /data-detail="pondReeds"/, 'Village pond must include reeds and shoreline vegetation');
+    assert.match(groundVillageSvg, /B9653F/, 'Village ground must include a detailed clay water pot');
     assert.match(fs.readFileSync(farSvgPath, 'utf8'), /farRiceRows/, 'Village distance plane must include paddy-field texture');
     assert.match(fs.readFileSync(groundSvgPath, 'utf8'), /riceTexture/, 'Village ground plane must include rice and grass detail');
     assert.match(fs.readFileSync(groundSvgPath, 'utf8'), /M1070 900/, 'Village ground plane must include a visible pond');
