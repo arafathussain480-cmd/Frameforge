@@ -89,14 +89,14 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
         ${!back ? `<path d="M135 245 Q118 280 155 318 Q178 326 188 292 M377 245 Q394 280 357 318 Q334 326 324 292" fill="${skin}" stroke="${shadow}" stroke-width="7"/>` : ''}
         <path d="M155 300 Q170 385 256 405 Q342 385 357 300" fill="none" stroke="${light}" stroke-width="10" opacity=".42"/>
         ${!back ? `<ellipse cx="178" cy="286" rx="27" ry="13" fill="#E98B83" opacity=".18"/><ellipse cx="334" cy="286" rx="27" ry="13" fill="#E98B83" opacity=".18"/>` : ''}
-        ${back ? `<path d="M178 105 Q256 52 334 105 L350 335 Q256 415 162 335Z" fill="${hair}" opacity=".24"/>` : ''}
+        ${back ? `<path d="M178 105 Q256 52 334 105 L350 335 Q256 415 162 335Z" fill="url(#hair)" opacity=".24"/>` : ''}
       `;
       break;
     case 'hair_back':
-      art = hairShape.back ? `<path d="${hairShape.back}" fill="${hair}" stroke="${deriveShadeHex(hair,.72)}" stroke-width="10" stroke-linejoin="round"/><path d="M150 110 Q205 45 260 55" fill="none" stroke="${hairLight}" stroke-width="12" opacity=".55"/>` : '';
+      art = hairShape.back ? `<path d="${hairShape.back}" fill="url(#hair)" stroke="${deriveShadeHex(hair,.72)}" stroke-width="10" stroke-linejoin="round"/><path d="M150 110 Q205 45 260 55" fill="none" stroke="${hairLight}" stroke-width="12" opacity=".55"/>` : '';
       break;
     case 'hair_front':
-      art = hairShape.front ? `<path d="${hairShape.front}" fill="${hair}" stroke="${deriveShadeHex(hair,.72)}" stroke-width="9" stroke-linejoin="round"/><path d="M165 90 Q230 38 300 70" fill="none" stroke="${hairLight}" stroke-width="10" opacity=".52"/><path d="M205 165 Q190 190 178 215 M300 155 Q320 180 334 205" fill="none" stroke="${hairLight}" stroke-width="6" opacity=".45"/>` : '';
+      art = hairShape.front ? `<path d="${hairShape.front}" fill="url(#hair)" stroke="${deriveShadeHex(hair,.72)}" stroke-width="9" stroke-linejoin="round"/><path d="M165 90 Q230 38 300 70" fill="none" stroke="${hairLight}" stroke-width="10" opacity=".52"/><path d="M205 165 Q190 190 178 215 M300 155 Q320 180 334 205" fill="none" stroke="${hairLight}" stroke-width="6" opacity=".45"/>` : '';
       break;
     case 'eyes': {
       const eyeShapeSvg = (cx: number): string => {
@@ -161,14 +161,14 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
       }
       break;
     case 'pelvis':
-      art = `<path d="M105 70 Q256 20 407 70 L370 430 Q256 480 142 430Z" fill="${pants}" stroke="${pantsShade}" stroke-width="12"/><path d="M256 80V430 M145 210 Q195 230 235 210 M277 210 Q325 230 367 210" fill="none" stroke="${deriveShadeHex(pants,1.22)}" stroke-width="8" opacity=".5"/><path d="M130 92H382" stroke="${accent}" stroke-width="18"/>`;
+      art = `<path d="M105 70 Q256 20 407 70 L370 430 Q256 480 142 430Z" fill="url(#pants)" stroke="${pantsShade}" stroke-width="12"/><path d="M256 80V430 M145 210 Q195 230 235 210 M277 210 Q325 230 367 210" fill="none" stroke="${deriveShadeHex(pants,1.22)}" stroke-width="8" opacity=".5"/><path d="M130 92H382" stroke="${accent}" stroke-width="18"/>`;
       break;
     case 'left_upper_arm':
     case 'right_upper_arm':
     case 'left_forearm':
     case 'right_forearm': {
       const sleeve = part.includes('upper_arm');
-      art = `<path d="M256 38 C190 38 166 108 184 190 L205 465 Q256 495 307 465 L328 190 C346 108 322 38 256 38Z" fill="${sleeve ? shirt : skin}" stroke="${sleeve ? shirtShade : shadow}" stroke-width="11" stroke-linejoin="round"/><path d="M216 92 Q192 220 226 420 M296 92 Q320 220 286 420" fill="none" stroke="${sleeve ? shirtLight : light}" stroke-width="12" opacity=".45"/><path d="M205 445 Q256 470 307 445" fill="none" stroke="${sleeve ? shirtShade : shadow}" stroke-width="8" opacity=".55"/>`;
+      art = `<path d="M256 38 C190 38 166 108 184 190 L205 465 Q256 495 307 465 L328 190 C346 108 322 38 256 38Z" fill="${sleeve ? "url(#shirt)" : "url(#skin)"}" stroke="${sleeve ? shirtShade : shadow}" stroke-width="11" stroke-linejoin="round"/><path d="M216 92 Q192 220 226 420 M296 92 Q320 220 286 420" fill="none" stroke="${sleeve ? shirtLight : light}" stroke-width="12" opacity=".45"/><path d="M205 445 Q256 470 307 445" fill="none" stroke="${sleeve ? shirtShade : shadow}" stroke-width="8" opacity=".55"/>`;
       break;
     }
     case 'left_thigh':
@@ -176,7 +176,7 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
     case 'left_shin':
     case 'right_shin': {
       const upper = part.includes('thigh');
-      art = `<path d="M145 35 Q256 8 367 35 L340 475 Q256 505 172 475Z" fill="${pants}" stroke="${pantsShade}" stroke-width="12"/><path d="M190 80 Q220 240 198 425" fill="none" stroke="${deriveShadeHex(pants,1.2)}" stroke-width="13" opacity=".42"/><path d="M${upper ? 150 : 172} ${upper ? 455 : 55} Q256 ${upper ? 490 : 90} ${upper ? 362 : 340} ${upper ? 455 : 55}" fill="none" stroke="${pantsShade}" stroke-width="9"/>`;
+      art = `<path d="M145 35 Q256 8 367 35 L340 475 Q256 505 172 475Z" fill="url(#pants)" stroke="${pantsShade}" stroke-width="12"/><path d="M190 80 Q220 240 198 425" fill="none" stroke="${deriveShadeHex(pants,1.2)}" stroke-width="13" opacity=".42"/><path d="M${upper ? 150 : 172} ${upper ? 455 : 55} Q256 ${upper ? 490 : 90} ${upper ? 362 : 340} ${upper ? 455 : 55}" fill="none" stroke="${pantsShade}" stroke-width="9"/>`;
       break;
     }
     case 'left_hand':
@@ -212,7 +212,7 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
       art = `<path d="M130 80Q256 20 382 80L350 440H162Z" fill="${shirt}" stroke="${shirtShade}" stroke-width="10"/>`;
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><linearGradient id="skin" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${light}"/><stop offset=".55" stop-color="${skin}"/><stop offset="1" stop-color="${shadow}"/></linearGradient><linearGradient id="shirt" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${shirtLight}"/><stop offset=".55" stop-color="${shirt}"/><stop offset="1" stop-color="${shirtShade}"/></linearGradient></defs><g id="${part}" data-view="${view}" data-style="${ap.clothingStyle}">${art}</g></svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><linearGradient id="skin" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${light}"/><stop offset=".55" stop-color="${skin}"/><stop offset="1" stop-color="${shadow}"/></linearGradient><linearGradient id="shirt" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${shirtLight}"/><stop offset=".55" stop-color="${shirt}"/><stop offset="1" stop-color="${shirtShade}"/></linearGradient><linearGradient id="hair" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${hairLight}"/><stop offset=".55" stop-color="${hair}"/><stop offset="1" stop-color="${deriveShadeHex(hair,.72)}"/></linearGradient><linearGradient id="pants" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${deriveShadeHex(pants,1.18)}"/><stop offset=".58" stop-color="${pants}"/><stop offset="1" stop-color="${pantsShade}"/></linearGradient></defs><g id="${part}" data-view="${view}" data-style="${ap.clothingStyle}">${art}</g></svg>`;
 }
 
 function visemeSvg(viseme: MouthViseme): string {
