@@ -59,11 +59,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install Synfig CLI, FFmpeg, Xvfb, Python 3 & Noto Fonts
+      - name: Install Synfig CLI, rsvg-convert, FFmpeg, Xvfb, Python 3 & Noto Fonts
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb python3 fonts-noto-core librsvg2-bin
+          sudo apt-get install -y --no-install-recommends synfig librsvg2-bin ffmpeg xvfb python3 fonts-noto-core
           synfig --version || true
+          synfig --importers || true
+          rsvg-convert --version || true
           ffmpeg -version | head -n 1 || true
 
       - name: Run isolated v2 & v1 Synfig render verification
@@ -91,7 +93,7 @@ jobs:
                 console.log('--- SUITE', k, 'xmlValid=' + s.allXmlValid, 'synfigOK=' + s.allSynfigParsedAndRendered, 'err=' + s.error);
                 for (const sc of s.scenes) {
                   console.log(' ', sc.sceneId, 'exit=' + sc.synfigExitCode, 'frames=' + sc.renderedFrameCount, 'differ=' + sc.framesDiffer, 'err=' + (sc.error || 'none'));
-                  if (sc.synfigErrorTail) console.log('   synfig tail:\n' + sc.synfigErrorTail);
+                  if (sc.synfigErrorTail) console.log('   synfig tail:\\n' + sc.synfigErrorTail);
                 }
                 if (s.episodeQuality) {
                   console.log('  MP4 QA:', s.episodeQuality.valid, s.episodeQuality.width + 'x' + s.episodeQuality.height, s.episodeQuality.videoDurationSeconds + 's', s.episodeQuality.sizeBytes + 'B');
