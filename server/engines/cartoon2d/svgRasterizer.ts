@@ -9,17 +9,12 @@ let cachedTool: RasterizerTool | undefined;
 
 export function detectSvgRasterizerTool(): RasterizerTool {
   if (cachedTool !== undefined) return cachedTool;
-  const candidates: Array<{ cmd: RasterizerTool; args: string[] }> = [
-    { cmd: 'rsvg-convert', args: ['--version'] },
-    { cmd: 'inkscape', args: ['--version'] },
-    { cmd: 'magick', args: ['-version'] },
-    { cmd: 'convert', args: ['-version'] },
-  ];
-  for (const c of candidates) {
-    if (!c.cmd) continue;
-    const res = spawnSync(c.cmd, c.args, { encoding: 'utf-8', timeout: 8_000 });
+  const tools: RasterizerTool[] = ['rsvg-convert', 'inkscape', 'magick', 'convert'];
+  for (const t of tools) {
+    if (!t) continue;
+    const res = spawnSync('which', [t], { encoding: 'utf-8', timeout: 5_000 });
     if (!res.error && res.status === 0) {
-      cachedTool = c.cmd;
+      cachedTool = t;
       return cachedTool;
     }
   }
