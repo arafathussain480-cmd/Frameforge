@@ -6,6 +6,7 @@ The ComfyUI checkpoint must be installed separately by the operator.
 from __future__ import annotations
 
 import hashlib
+import json
 import hmac
 import os
 import re
@@ -120,10 +121,17 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
     if not ready:
         raise HTTPException(status_code=503, detail=f"ComfyUI or checkpoint {CHECKPOINT} is not ready")
     safe_id = _safe_id(req.requestId)
-    actual_seed = req.seed if req.seed is not None else secrets.randbelow(2**31 - 1)
-    req = req.model_copy(update={"seed": actual_seed})
     output = OUTPUT_DIR / f"{safe_id}.png"
-    if output.exists() and output.stat().st_size > 0:
+    metadata_path = OUTPUT_DIR / f"{safe_id}.json"
+    cached_seed: int | None = None
+    if output.is_file() and metadata_path.is_file() and output.stat().st_size > 0:
+        try:
+            cached_seed = int(json.loads(metadata_path.read_text(encoding="utf-8"))["seed"])
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            cached_seed = None
+    actual_seed = cached_seed if cached_seed is not None else (req.seed if req.seed is not None else secrets.randbelow(2**31 - 1))
+    req = req.model_copy(update={"seed": actual_seed})
+    if cached_seed is not None:
         raw = output.read_bytes()
     else:
         client_id = secrets.token_hex(16)
@@ -158,6 +166,9 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
             temp = output.with_suffix(".tmp")
             temp.write_bytes(raw)
             temp.replace(output)
+            metadata_temp = metadata_path.with_suffix(".json.tmp")
+            metadata_temp.write_text(json.dumps({"seed": actual_seed}), encoding="utf-8")
+            metadata_temp.replace(metadata_path)
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail=str(exc)) from exc
         except Exception as exc:
