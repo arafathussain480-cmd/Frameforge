@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { computeCharacterIdentityHash } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
@@ -23,6 +24,54 @@ function isUsableAssetPath(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+function rasterizeSvgAsset(assetPath: string): string {
+  if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
+  const pngPath = assetPath.replace(/\.svg$/i, '.png');
+  try {
+    if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0 &&
+        fs.statSync(pngPath).mtimeMs >= fs.statSync(assetPath).mtimeMs) {
+      return pngPath;
+    }
+  } catch {
+    // Generate below when the cache entry is absent or stale.
+  }
+  try {
+    const result = spawnSync('rsvg-convert', ['-o', pngPath, assetPath], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (!result.error && result.status === 0 && fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0) {
+      return pngPath;
+    }
+  } catch {
+    // The app server may not have librsvg installed; the remote render worker does.
+  }
+  return assetPath;
+}
+
+function rasterizeAssetMap(map: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!map) return undefined;
+  return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value)]));
+}
+
+function rasterizeCharacterPack(pack: any): any {
+  if (!pack) return pack;
+  const views = pack.views
+    ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>)]))
+    : pack.views;
+  return {
+    ...pack,
+    views,
+    visemes: rasterizeAssetMap(pack.visemes),
+  };
+}
+
+function rasterizeEnvironmentPack(pack: any): any {
+  if (!pack?.layers) return pack;
+  return { ...pack, layers: rasterizeAssetMap(pack.layers) };
 }
 
 function isCharacterPackReady(pack: any): boolean {
@@ -174,7 +223,7 @@ export class CartoonAssetPipeline {
 
       fs.mkdirSync(path.dirname(marker), { recursive: true });
       fs.writeFileSync(marker, JSON.stringify(pack));
-      character.rigAssetPack = { ...pack, hash } as any;
+      character.rigAssetPack = { ...rasterizeCharacterPack(pack), hash } as any;
       assets.push({ type: 'character', id: character.id, cached: characterCached, packHash: hash });
     }
 
@@ -220,13 +269,13 @@ export class CartoonAssetPipeline {
         packHash: pack.packHash,
         templateId: pack.templateId,
         parallaxDepths: scene.environmentSpec?.parallaxDepths ?? pack.parallaxDepths,
-        layerAssetUrls: { ...pack.layers },
+        layerAssetUrls: { ...rasterizeEnvironmentPack(pack).layers },
       };
 
       // Props are local SVG assets: no paid image service, no remote dependency.
       for (const prop of scene.environmentSpec.props ?? []) {
         const materializedProp = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
-        prop.assetUrl = materializedProp.filePath;
+        prop.assetUrl = rasterizeSvgAsset(materializedProp.filePath);
       }
       assets.push({ type: 'environment', id: scene.id, cached: environmentCached, packHash: pack.packHash });
     }
