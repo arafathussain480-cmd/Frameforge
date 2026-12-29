@@ -59,7 +59,7 @@ export function buildSceneAudioCues(input: {
   if (contains(text, ['night', 'রাত', 'cricket', 'ঝিঁঝিঁ'])) add('crickets', 0.2, 0.25);
   if (contains(text, ['walk', 'walking', 'run', 'running', 'হাঁটে', 'দৌড়', 'দৌড়'])) add('footsteps', duration * 0.24, 0.32);
   if (contains(text, ['door', 'দরজা', 'open', 'opens'])) add('door', duration * 0.42, 0.34);
-  if (contains(text, ['splash', 'jump into', 'পানিতে ঝাঁপ', 'ছিটকে'])) add('splash', duration * 0.52, 0.38);
+  if (contains(text, ['splash', 'jump into', 'jumps into', 'jumped into', 'পানিতে ঝাঁপ', 'ছিটকে'])) add('splash', duration * 0.52, 0.38);
   if (contains(text, ['fire', 'campfire', 'আগুন'])) add('fire_crackle', 0.18, 0.26);
   if (contains(text, ['wind', 'ঝোড়ো হাওয়া', 'breeze'])) add('wind', 0.1, 0.22);
 
