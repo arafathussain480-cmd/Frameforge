@@ -11,6 +11,34 @@ import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 
 
+
+function hasReadableAssetMap(map: unknown): boolean {
+  if (!map || typeof map !== 'object') return false;
+  const entries = Object.values(map as Record<string, unknown>);
+  return entries.length > 0 && entries.every((value) =>
+    typeof value === 'string' && value.length > 0 &&
+    fs.existsSync(value) && fs.statSync(value).isFile() && fs.statSync(value).size > 0
+  );
+}
+
+function isCompleteCharacterPack(pack: any): boolean {
+  if (!pack?.views || !pack?.visemes || !pack?.expressions) return false;
+  const viewMaps = Object.values(pack.views);
+  const expressionMaps = Object.values(pack.expressions);
+  return viewMaps.length >= 4 &&
+    viewMaps.every((parts) => hasReadableAssetMap(parts)) &&
+    hasReadableAssetMap(pack.visemes) &&
+    expressionMaps.length > 0 &&
+    expressionMaps.every((layers) => hasReadableAssetMap(layers));
+}
+
+function isCompleteEnvironmentPack(pack: any): boolean {
+  return hasReadableAssetMap(pack?.layers) &&
+    ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) =>
+      typeof pack.layers[name] === 'string'
+    );
+}
+
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
   if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
   const sizeSuffix = width && height ? `.w${width}h${height}` : '';
@@ -182,7 +210,7 @@ export class CartoonAssetPipeline {
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       const requestedViews = collectViewsForCharacter(character.id, character.preferredView);
       const cachedManifest = fs.existsSync(marker) ? readCachedPack(marker) : null;
-      if (cachedManifest) {
+      if (isCompleteCharacterPack(cachedManifest)) {
         cacheHits++;
         const rasterizedCached = rasterizeCharacterPack(cachedManifest, this.requireRasterized);
         const attachedPack = {
@@ -248,7 +276,7 @@ export class CartoonAssetPipeline {
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
 
-      if (cachedEnv && cachedEnv.layers) {
+      if (isCompleteEnvironmentPack(cachedEnv)) {
         cacheHits++;
         const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
         environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
