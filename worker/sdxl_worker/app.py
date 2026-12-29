@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import io
 import os
 import re
 import secrets
@@ -121,6 +120,8 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
     if not ready:
         raise HTTPException(status_code=503, detail=f"ComfyUI or checkpoint {CHECKPOINT} is not ready")
     safe_id = _safe_id(req.requestId)
+    actual_seed = req.seed if req.seed is not None else secrets.randbelow(2**31 - 1)
+    req = req.model_copy(update={"seed": actual_seed})
     output = OUTPUT_DIR / f"{safe_id}.png"
     if output.exists() and output.stat().st_size > 0:
         raw = output.read_bytes()
@@ -164,7 +165,7 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
     expires = int(time.time()) + 7 * 24 * 60 * 60
     signature = _signature(safe_id, expires)
     image_url = f"{PUBLIC_BASE_URL}/v1/artwork/image/{safe_id}?expires={expires}&sig={signature}"
-    return {"status": "completed", "provider": "sdxl-comfyui", "model": "sdxl-base-1.0", "requestId": req.requestId, "imageUrl": image_url, "width": req.width, "height": req.height, "seed": req.seed if req.seed is not None else 0, "sha256": hashlib.sha256(raw).hexdigest(), "costUsd": 0}
+    return {"status": "completed", "provider": "sdxl-comfyui", "model": "sdxl-base-1.0", "requestId": req.requestId, "imageUrl": image_url, "width": req.width, "height": req.height, "seed": actual_seed, "sha256": hashlib.sha256(raw).hexdigest(), "costUsd": 0}
 
 
 @app.get("/v1/artwork/image/{request_id}")
