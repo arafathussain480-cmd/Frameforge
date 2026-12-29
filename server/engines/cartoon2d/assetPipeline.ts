@@ -252,10 +252,19 @@ export class CartoonAssetPipeline {
         cacheHits++;
         const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
         environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
+        const cachedPackId = cachedEnv.packId ?? `${envType}-${hash}`;
+        const cachedPackHash = cachedEnv.packHash ?? hash;
+        scene.environmentSpec = {
+          ...(scene.environmentSpec ?? {}),
+          environmentType: envType,
+          packId: cachedPackId,
+          packHash: cachedPackHash,
+          layerAssetUrls: rasterizedCachedEnv.layers,
+        };
         environmentMetaByScene[scene.id] = {
           environmentType: envType,
-          packId: cachedEnv.packId ?? `${envType}-${hash}`,
-          packHash: cachedEnv.packHash ?? hash,
+          packId: cachedPackId,
+          packHash: cachedPackHash,
           layers: rasterizedCachedEnv.layers,
         };
         assets.push({
@@ -280,6 +289,13 @@ export class CartoonAssetPipeline {
         generatedCount++;
         const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
         environmentLayersByScene[scene.id] = rasterizedManifest.layers;
+        scene.environmentSpec = {
+          ...(scene.environmentSpec ?? {}),
+          environmentType: envType,
+          packId: manifest.packId,
+          packHash: manifest.packHash,
+          layerAssetUrls: rasterizedManifest.layers,
+        };
         environmentMetaByScene[scene.id] = {
           environmentType: envType,
           packId: manifest.packId,
@@ -308,7 +324,9 @@ export class CartoonAssetPipeline {
         const expectedPath = path.join(this.cacheRootDir, 'props', `${String(prop.kind).replace(/[^a-z0-9_-]/gi, '_')}.svg`);
         const existed = fs.existsSync(expectedPath);
         const materialized = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
-        propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: rasterizeSvgAsset(materialized.filePath, this.requireRasterized) };
+        const rasterizedPropPath = rasterizeSvgAsset(materialized.filePath, this.requireRasterized);
+        prop.assetUrl = rasterizedPropPath;
+        propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: rasterizedPropPath };
         if (existed) propsCacheHits++;
         else propsGeneratedCount++;
       }
