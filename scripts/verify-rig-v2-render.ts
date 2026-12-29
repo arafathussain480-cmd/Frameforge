@@ -529,6 +529,7 @@ async function main(): Promise<void> {
     fluxProvider: defaultFluxProvider,
     syncCloudinary: false,
     enableOptionalFlux: false,
+    requireRasterized: true,
   });
 
   let v2Report: SuiteVerificationReport | null = null;
