@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { materializeCharacterAssetPack } from '../server/engines/cartoon2d/rigs/rig-v2/index.ts';
+import { CartoonAssetPipeline, validateCartoonAssetBuffer } from '../server/engines/cartoon2d/assetPipeline.ts';
+import { compileSceneToSynfigXmlV2 } from '../server/engines/cartoon2d/rigCompiler.ts';
+import type { CharacterDesign, EpisodeManifest, SceneSpec } from '../server/engines/cartoon2d/types.ts';
+
+function makeCharacter(): CharacterDesign {
+  return {
+    id: 'amina',
+    name: 'Amina',
+    role: 'lead',
+    description: 'A young Bangladeshi village storyteller',
+    personality: 'Curious and kind',
+    voiceId: 'Kore',
+    voiceStyle: 'warm',
+    heightScale: 1,
+    buildScale: 1,
+    rigVersion: 'synfig-rig-v2',
+    palette: {
+      skinHex: '#A66F48',
+      hairHex: '#211A18',
+      shirtHex: '#0F766E',
+      pantsHex: '#334155',
+      accentHex: '#EAB308',
+    },
+    appearance: {
+      faceShape: 'oval',
+      hairStyle: 'long_wavy',
+      eyeShape: 'almond',
+      eyeColorHex: '#3B2418',
+      eyebrowShape: 'soft_arc',
+      clothingStyle: 'kurta_pajama',
+      shoeStyle: 'sandals',
+      shoeColorHex: '#5B4636',
+      accessories: ['earrings', 'scarf'],
+    },
+  };
+}
+
+function makeScene(): SceneSpec {
+  return {
+    id: 'village_artwork_scene',
+    index: 1,
+    title: 'Village Morning',
+    durationSeconds: 3,
+    backgroundPreset: 'sunny_park',
+    backgroundDescription: 'A quiet Bangladeshi village beside green paddy fields',
+    timeOfDay: 'morning',
+    cameraMove: 'pan_right',
+    transitionOut: 'cut',
+    transitionDurationSeconds: 0.2,
+    characters: [{
+      characterId: 'amina',
+      positionX: 0,
+      facing: 'right',
+      expression: 'happy',
+      action: 'talk',
+      view: 'three_quarter',
+    }],
+    dialogue: [],
+    musicCues: [],
+    actionSummary: 'Amina talks beside a rural homestead',
+    rigCompilerVersion: 'synfig-rig-v2',
+    environmentSpec: {
+      kind: 'outdoor',
+      environmentType: 'village',
+      weather: 'none',
+      props: [
+        { id: 'tree_1', kind: 'tree', positionX: -1.8, positionY: -1.1, scale: 0.8, plane: 'mid' },
+        { id: 'sign_1', kind: 'signboard', positionX: 1.8, positionY: -0.8, scale: 0.55, plane: 'foreground', tintHex: '#B77945' },
+      ],
+    },
+  };
+}
+
+async function main() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frameforge-realistic-art-'));
+  try {
+    const character = makeCharacter();
+    const directPack = materializeCharacterAssetPack({ design: character, cacheRootDir: tmp });
+    const front = directPack.manifest.views.front as Record<string, string>;
+    const face = fs.readFileSync(front.face, 'utf8');
+    const torso = fs.readFileSync(front.torso, 'utf8');
+    const thigh = fs.readFileSync(front.left_thigh, 'utf8');
+    const hair = fs.readFileSync(front.hair_front, 'utf8');
+
+    assert.match(face, /linearGradient/);
+    assert.match(face, /E98B83|ellipse/);
+    assert.match(torso, /stroke-dasharray|stroke-width/);
+    assert.notEqual(torso, thigh, 'Torso and leg must not reuse the same placeholder silhouette');
+    assert.match(hair, /long_wavy|Q|C/);
+    assert.notEqual(
+      fs.readFileSync(directPack.manifest.views.profile.face, 'utf8'),
+      face,
+      'Profile artwork must differ from front artwork',
+    );
+
+    const visemeFiles = Object.values(directPack.manifest.visemes);
+    assert.equal(new Set(visemeFiles.map((p) => fs.readFileSync(p, 'utf8'))).size, 8);
+    const partFiles = Object.values(directPack.manifest.views).flatMap((view: any) => Object.values(view) as string[]);
+    assert.equal(partFiles.length, 26 * 4);
+    for (const file of [...partFiles, ...visemeFiles]) {
+      const check = validateCartoonAssetBuffer(fs.readFileSync(file), 'svg');
+      assert.equal(check.ok, true, `Invalid generated SVG: ${file}`);
+    }
+
+    const scene = makeScene();
+    const episode = {
+      schemaVersion: 1,
+      id: 'realistic_artwork_test',
+      title: 'Village Artwork Test',
+      synopsis: 'Rig artwork integration test',
+      genre: 'family',
+      audience: 'general',
+      language: 'bn-BD',
+      fps: 24,
+      width: 1280,
+      height: 720,
+      targetDurationSeconds: 3,
+      totalPlannedDurationSeconds: 3,
+      rigCompilerVersion: 'synfig-rig-v2',
+      characters: [character],
+      scenes: [scene],
+      storyArc: { hook: 'h', setup: 's', conflict: 'c', climax: 'c', resolution: 'r' },
+      engine: 'synfig',
+      secondaryEngineEvaluated: { name: 'OpenToonz', adopted: false, rationale: 'Synfig compatibility' },
+      createdAt: new Date().toISOString(),
+    } as EpisodeManifest;
+
+    const pipeline = new CartoonAssetPipeline({
+      cacheRootDir: path.join(tmp, 'pipeline-cache'),
+      cloudinary: { getConfiguration: () => ({ configured: false }) },
+      fluxProvider: { getConfiguration: () => ({ configured: false }) },
+      syncCloudinary: false,
+      enableOptionalFlux: false,
+    });
+    const result = await pipeline.prepareEpisodeAssets(episode);
+
+    assert.equal(result.generatedCount, 2, 'One character pack and one environment pack should be generated');
+    assert.ok(character.rigAssetPack?.views?.three_quarter?.face);
+    assert.ok(fs.existsSync(character.rigAssetPack!.views!.three_quarter!.face!));
+    for (const layer of ['sky', 'far', 'mid', 'ground', 'foreground'] as const) {
+      const asset = scene.environmentSpec?.layerAssetUrls?.[layer];
+      assert.ok(asset && fs.existsSync(asset), `Scene is missing connected ${layer} environment asset`);
+    }
+    for (const prop of scene.environmentSpec?.props ?? []) {
+      assert.ok(prop.assetUrl && fs.existsSync(prop.assetUrl), `Prop ${prop.id} is missing its SVG asset`);
+    }
+
+    const xml = compileSceneToSynfigXmlV2(scene, [character], { width: 1280, height: 720, fps: 24 });
+    assert.ok(xml.includes('OutdoorSkyAsset'));
+    assert.ok(xml.includes(scene.environmentSpec!.layerAssetUrls!.sky!));
+    assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.face!));
+    assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.torso!));
+    assert.ok(xml.includes(scene.environmentSpec!.props![0].assetUrl!));
+    assert.ok(xml.includes(scene.environmentSpec!.props![1].assetUrl!));
+
+    const second = await pipeline.prepareEpisodeAssets(episode);
+    assert.equal(second.generatedCount, 0);
+    assert.equal(second.cacheHits, 2);
+    console.log('PASS: detailed character parts, 8 unique visemes, 4 views, five connected village planes, prop assets and Synfig XML integration.');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+main().catch((error) => {
+  console.error('Rig V2 realistic artwork test FAILED:', error);
+  process.exit(1);
+});
