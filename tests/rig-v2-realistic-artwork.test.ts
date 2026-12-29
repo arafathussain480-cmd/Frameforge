@@ -136,6 +136,7 @@ async function main() {
       fluxProvider: { getConfiguration: () => ({ configured: false }) },
       syncCloudinary: false,
       enableOptionalFlux: false,
+      requireRasterized: true,
     });
     const result = await pipeline.prepareEpisodeAssets(episode);
 
