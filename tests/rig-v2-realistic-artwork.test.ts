@@ -150,6 +150,9 @@ async function main() {
       const asset = scene.environmentSpec?.layerAssetUrls?.[layer];
       assert.ok(asset && fs.existsSync(asset), `Scene is missing connected ${layer} environment asset`);
       assert.match(asset!, /\.png$/i, `Synfig must receive rasterized ${layer} environment PNG`);
+      const environmentPng = validateCartoonAssetBuffer(fs.readFileSync(asset!), 'png');
+      assert.equal(environmentPng.width, episode.width, `${layer} PNG width must match the episode`);
+      assert.equal(environmentPng.height, episode.height, `${layer} PNG height must match the episode`);
     }
     for (const prop of scene.environmentSpec?.props ?? []) {
       assert.ok(prop.assetUrl && fs.existsSync(prop.assetUrl), `Prop ${prop.id} is missing its rasterized asset`);
