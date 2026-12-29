@@ -4,7 +4,7 @@ import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { computeCharacterIdentityHash } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
 import { materializePropAsset } from './environments/propLibrary.ts';
-import { computeEnvironmentPackHash } from './environments/environmentSchema.ts';
+import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
 import type { EpisodeManifest } from './types.ts';
 
 function readJson(filePath: string): any | null {
