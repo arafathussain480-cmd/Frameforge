@@ -1210,6 +1210,35 @@ function compileArticulatedLimbXml(params: {
 
   const upperShade = deriveShadeHex(params.upperHex, 0.78);
   const lowerShade = deriveShadeHex(params.lowerHex, 0.78);
+
+  // Seam-hiding anatomy connectors: overlapping joint caps are part of the limb rig,
+  // not detached decorative circles. They keep shoulders/hips, elbows/knees and
+  // wrists/ankles visually continuous while the two-bone pivots rotate.
+  const rootJointRadius = params.thickness * (params.endKind === 'foot' ? 1.34 : 1.22);
+  const midJointRadius = params.thickness * (params.endKind === 'foot' ? 1.16 : 1.08);
+  const rootJointXml = circleLayer(
+    `${params.desc}_${params.endKind === 'foot' ? 'Hip' : 'Shoulder'}Connector`,
+    params.upperHex,
+    0,
+    -0.018,
+    rootJointRadius,
+  );
+  const midJointHex = params.endKind === 'hand' ? params.endHex : params.lowerHex;
+  const midJointXml = circleLayer(
+    `${params.desc}_${params.endKind === 'foot' ? 'Knee' : 'Elbow'}Connector`,
+    midJointHex,
+    0,
+    -0.018,
+    midJointRadius,
+  );
+  const endJointXml = circleLayer(
+    `${params.desc}_${params.endKind === 'foot' ? 'Ankle' : 'Wrist'}Connector`,
+    params.endHex,
+    0,
+    -0.018,
+    params.thickness * 0.72,
+  );
+
   const upperVisual = params.upperPartUrl
     ? importImageLayer(`${params.desc}_UpperAsset`, params.upperPartUrl, upperPlacement.scale, upperPlacement.x, upperPlacement.y)
     : `${rectLayer(`${params.desc}_UpperSeg`, params.upperHex, -halfT, 0.02, halfT, -params.upperLen)}${rectLayer(`${params.desc}_UpperShade`, upperShade, halfT * 0.25, 0.01, halfT, -params.upperLen, 0.42)}${circleLayer(`${params.desc}_JointCap`, params.upperHex, 0, 0, halfT * 1.05)}`;
@@ -1238,6 +1267,7 @@ function compileArticulatedLimbXml(params: {
     </composite></param>
     <param name="canvas"><canvas>
       ${upperVisual}
+      ${rootJointXml}
       <layer type="group" active="true" version="0.1" desc="${xmlEscape(params.desc)}_Lower">
         <param name="transformation"><composite type="transformation">
           <offset><vector><x>0.0</x><y>${(-params.upperLen).toFixed(3)}</y></vector></offset>
@@ -1247,6 +1277,7 @@ function compileArticulatedLimbXml(params: {
         </composite></param>
         <param name="canvas"><canvas>
           ${lowerVisual}
+          ${midJointXml}
           <layer type="group" active="true" version="0.1" desc="${xmlEscape(params.desc)}_${params.endKind === 'hand' ? 'HandPivot' : 'FootPivot'}">
             <param name="transformation"><composite type="transformation">
               <offset><vector><x>0.0</x><y>${(-params.lowerLen).toFixed(3)}</y></vector></offset>
@@ -1256,6 +1287,7 @@ function compileArticulatedLimbXml(params: {
             </composite></param>
             <param name="canvas"><canvas>
               ${endVisual}
+              ${endJointXml}
               ${params.endExtraXml ?? ''}
             </canvas></param>
           </layer>
