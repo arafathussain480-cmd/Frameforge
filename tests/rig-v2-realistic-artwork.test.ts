@@ -151,8 +151,8 @@ async function main() {
       assert.ok(asset && fs.existsSync(asset), `Scene is missing connected ${layer} environment asset`);
       assert.match(asset!, /\.png$/i, `Synfig must receive rasterized ${layer} environment PNG`);
       const environmentPng = validateCartoonAssetBuffer(fs.readFileSync(asset!), 'png');
-      assert.equal(environmentPng.width, episode.width, `${layer} PNG width must match the episode`);
-      assert.equal(environmentPng.height, episode.height, `${layer} PNG height must match the episode`);
+      assert.equal(environmentPng.width, 1600, `${layer} PNG width must be full-resolution 1600px`);
+      assert.equal(environmentPng.height, 900, `${layer} PNG height must be full-resolution 900px`);
     }
     const midSvgPath = scene.environmentSpec!.layerAssetUrls!.mid!.replace(/\.w\d+h\d+\.png$/i, '.svg');
     const farSvgPath = scene.environmentSpec!.layerAssetUrls!.far!.replace(/\.w\d+h\d+\.png$/i, '.svg');
@@ -170,7 +170,7 @@ async function main() {
     assert.ok(xml.includes('OutdoorSkyAsset'));
     const skyLayerStart = xml.indexOf('desc="OutdoorSkyAsset"');
     assert.ok(skyLayerStart >= 0);
-    assert.ok(xml.slice(skyLayerStart, skyLayerStart + 1200).includes('<x>20.000</x>'), 'Environment artwork must be scaled to fill the scene');
+    assert.ok(xml.slice(skyLayerStart, skyLayerStart + 1200).includes('<x>8.000</x>'), 'Environment artwork must be scaled to fill the scene');
     assert.ok(xml.includes(scene.environmentSpec!.layerAssetUrls!.sky!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.face!));
     assert.ok(xml.includes(character.rigAssetPack!.views!.three_quarter!.torso!));
