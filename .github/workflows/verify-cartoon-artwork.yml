@@ -43,6 +43,10 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Install SVG rasterizer
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
       - name: TypeScript check
         run: npm run lint
       - name: Rig V2 detailed artwork and renderer integration
