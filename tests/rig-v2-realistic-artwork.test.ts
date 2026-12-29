@@ -195,11 +195,11 @@ async function main() {
     }
 
     const xml = compileSceneToSynfigXmlV2(scene, [character], { width: 1280, height: 720, fps: 24 });
-    assert.ok(xml.includes('Char_amina_Amina_LeftLeg_HipConnector'), 'Leg rig must overlap the hip/pelvis seam');
-    assert.ok(xml.includes('Char_amina_Amina_LeftLeg_KneeConnector'), 'Leg rig must bridge the knee seam');
-    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_ShoulderConnector'), 'Arm rig must overlap the shoulder seam');
-    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_ElbowConnector'), 'Arm rig must bridge the elbow seam');
-    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_WristConnector'), 'Arm rig must overlap the wrist/hand seam');
+    assert.ok(xml.includes('Char_amina_Amina_LeftLeg_UpperAsset'), 'Legs must use illustrated tapered thigh artwork');
+    assert.ok(xml.includes('Char_amina_Amina_LeftLeg_LowerAsset'), 'Legs must use illustrated tapered shin artwork');
+    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_UpperAsset'), 'Arms must use illustrated upper-arm artwork');
+    assert.ok(xml.includes('Char_amina_Amina_LeftArmPivot_LowerAsset'), 'Arms must use illustrated forearm artwork');
+    assert.ok(!xml.includes('Connector'), 'Character joints must not render as detached circular connector caps');
     assert.ok(xml.includes('OutdoorSkyAsset'));
     const skyLayerStart = xml.indexOf('desc="OutdoorSkyAsset"');
     assert.ok(skyLayerStart >= 0);
