@@ -7,6 +7,7 @@ on:
       - "server/engines/cartoon2d/**"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/scene-audio-director.test.ts"
+      - "tests/audio-integration.test.ts"
       - "tests/phase2-character-system.test.ts"
       - "tests/phase3-environment-engine.test.ts"
       - "scripts/verify-rig-v2-render.ts"
@@ -55,6 +56,8 @@ jobs:
         run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
       - name: Story-aware cinematic audio regression
         run: node --import tsx tests/scene-audio-director.test.ts
+      - name: Real FFmpeg scene audio integration
+        run: node --import tsx tests/audio-integration.test.ts
       - name: Phase 2 character regression
         run: node --import tsx tests/phase2-character-system.test.ts
       - name: Phase 3 environment and prop regression
