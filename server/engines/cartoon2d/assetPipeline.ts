@@ -26,9 +26,10 @@ function isUsableAssetPath(value: unknown): value is string {
   }
 }
 
-function rasterizeSvgAsset(assetPath: string, required = false): string {
+function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
   if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
-  const pngPath = assetPath.replace(/\.svg$/i, '.png');
+  const sizeSuffix = width && height ? `.w${width}h${height}` : '';
+  const pngPath = assetPath.replace(/\.svg$/i, `${sizeSuffix}.png`);
   try {
     if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0 &&
         fs.statSync(pngPath).mtimeMs >= fs.statSync(assetPath).mtimeMs) {
@@ -38,7 +39,10 @@ function rasterizeSvgAsset(assetPath: string, required = false): string {
     // Generate below when the cache entry is absent or stale.
   }
   try {
-    const result = spawnSync('rsvg-convert', ['-o', pngPath, assetPath], {
+    const args = width && height
+      ? ['--width', String(width), '--height', String(height), '-o', pngPath, assetPath]
+      : ['-o', pngPath, assetPath];
+    const result = spawnSync('rsvg-convert', args, {
       encoding: 'utf8',
       timeout: 30_000,
       maxBuffer: 4 * 1024 * 1024,
@@ -53,9 +57,9 @@ function rasterizeSvgAsset(assetPath: string, required = false): string {
   return assetPath;
 }
 
-function rasterizeAssetMap(map: Record<string, string> | undefined, required = false): Record<string, string> | undefined {
+function rasterizeAssetMap(map: Record<string, string> | undefined, required = false, width?: number, height?: number): Record<string, string> | undefined {
   if (!map) return undefined;
-  return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value, required)]));
+  return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value, required, width, height)]));
 }
 
 function rasterizeCharacterPack(pack: any, required = false): any {
@@ -70,9 +74,9 @@ function rasterizeCharacterPack(pack: any, required = false): any {
   };
 }
 
-function rasterizeEnvironmentPack(pack: any, required = false): any {
+function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
   if (!pack?.layers) return pack;
-  return { ...pack, layers: rasterizeAssetMap(pack.layers, required) };
+  return { ...pack, layers: rasterizeAssetMap(pack.layers, required, width, height) };
 }
 
 function isCharacterPackReady(pack: any): boolean {
@@ -273,7 +277,7 @@ export class CartoonAssetPipeline {
         packHash: pack.packHash,
         templateId: pack.templateId,
         parallaxDepths: scene.environmentSpec?.parallaxDepths ?? pack.parallaxDepths,
-        layerAssetUrls: { ...rasterizeEnvironmentPack(pack, this.requireRasterized).layers },
+        layerAssetUrls: { ...rasterizeEnvironmentPack(pack, this.requireRasterized, episode.width ?? 1280, episode.height ?? 720).layers },
       };
 
       // Props are local SVG assets: no paid image service, no remote dependency.
