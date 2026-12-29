@@ -396,7 +396,7 @@ export function buildCharacterPartSvg(
     case 'left_upper_arm':
     case 'right_upper_arm': {
       const defs = linearGrad(`${gBase}_ua`, p.shirtLight, p.shirtShade, '0%', '0%', '100%', '100%');
-      const body = `<rect x="174" y="48" width="164" height="416" rx="82" fill="url(#${gBase}_ua)" ${stroke}/><path d="M206 112 V388" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.18"/>`;
+      const body = `<path d="M256 38 C190 38 160 70 166 132 L190 348 C194 394 220 444 256 474 C292 444 318 394 322 348 L346 132 C352 70 322 38 256 38 Z" fill="url(#${gBase}_ua)" ${stroke}/><path d="M204 118 C198 176 212 282 226 360" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round" opacity="0.20"/><path d="M302 116 C314 208 306 320 286 394" fill="none" stroke="${p.shirtShade}" stroke-width="12" stroke-linecap="round" opacity="0.28"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_forearm':
@@ -405,7 +405,7 @@ export function buildCharacterPartSvg(
       const c1 = isShortSleeve ? p.skinLight : p.shirtLight;
       const c2 = isShortSleeve ? p.skinShade : p.shirtShade;
       const defs = linearGrad(`${gBase}_fa`, c1, c2, '0%', '0%', '100%', '100%');
-      const body = `<path d="M188 46 Q256 26 324 46 L310 434 Q256 462 202 434 Z" fill="url(#${gBase}_fa)" ${stroke}/><path d="M214 96 L208 386" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" opacity="0.18"/>`;
+      const body = `<path d="M256 38 C190 38 160 70 166 132 L190 348 C194 394 220 444 256 474 C292 444 318 394 322 348 L346 132 C352 70 322 38 256 38 Z" fill="url(#${gBase}_fa)" ${stroke}/><path d="M204 118 C198 176 212 282 226 360" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.22"/><path d="M302 116 C314 208 306 320 286 394" fill="none" stroke="${c2}" stroke-width="11" stroke-linecap="round" opacity="0.30"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_hand':
