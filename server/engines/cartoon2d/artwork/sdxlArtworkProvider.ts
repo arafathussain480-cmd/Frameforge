@@ -104,8 +104,8 @@ export class SdxlArtworkProvider {
   private readonly timeoutMs: number;
 
   constructor(options: SdxlArtworkProviderOptions = {}) {
-    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? process.env.SDXL_WORKER_URL);
-    this.apiToken = options.apiToken ?? process.env.SDXL_WORKER_TOKEN;
+    this.baseUrl = normalizeBaseUrl(options.baseUrl);
+    this.apiToken = options.apiToken;
     this.timeoutMs = Math.max(5_000, Math.min(600_000, options.timeoutMs ?? 180_000));
   }
 
