@@ -228,7 +228,10 @@ export function resolveDimensions(aspectRatio: '16:9' | '9:16', requestedResolut
 } {
   if (requestedResolution && VALID_RESOLUTIONS[requestedResolution]) {
     const spec = VALID_RESOLUTIONS[requestedResolution];
-    return { resolution: requestedResolution, width: spec.width, height: spec.height };
+    // A stale/mismatched resolution must never silently override the user's selected orientation.
+    if (spec.aspectRatio === aspectRatio) {
+      return { resolution: requestedResolution, width: spec.width, height: spec.height };
+    }
   }
   return aspectRatio === '9:16'
     ? { resolution: '720x1280', width: 720, height: 1280 }
