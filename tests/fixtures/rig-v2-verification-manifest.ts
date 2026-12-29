@@ -43,7 +43,7 @@ function buildSequentialVisemeCues(speakerId: string, fps: number, framesPerVise
  * - Opposite arm and leg swing during walk/run
  * - Multiple facial expressions (neutral, happy, surprised, thinking, angry, sad)
  * - All eight mouth visemes (closed, mbp, fv, oo, oh, ee, wide, ah)
- * - Indoor (cozy_room, classroom) and outdoor (sunny_park, mountain_path, night_street, studio_dusk)
+ * - Indoor (cozy_room, classroom) and outdoor (Bangladeshi village, mountain_path, night_street, studio_dusk)
  * - Five parallax planes (Plane_0_Sky .. Plane_4_Foreground)
  * - Camera pan_right, pan_left, zoom_in, zoom_out, shake, and static+target tracking
  * - Morning, day, dusk, and night lighting
@@ -109,16 +109,17 @@ export function createRigV2VerificationManifest(): EpisodeManifest {
       {
         id: 'v2_scene_01_locomotion_morning',
         index: 1,
-        title: 'Outdoor Morning: Stand, Walk, Stop, Turn',
+        title: 'Bangladeshi Village Morning: Stand, Walk, Stop, Turn',
         durationSeconds: 5,
         backgroundPreset: 'sunny_park',
-        backgroundDescription: 'Outdoor sunny park with 5 parallax planes in warm morning light.',
+        backgroundDescription: 'Bangladeshi village homestead beside green paddy fields, tin-roof houses, palms and a pond in warm morning light.',
         timeOfDay: 'morning',
         cameraMove: 'pan_right',
         transitionOut: 'fade',
         transitionDurationSeconds: 0.3,
         rigCompilerVersion: 'synfig-rig-v2',
-        actionSummary: 'Aria stands, walks right with opposite arm/leg swing, stops, turns left, and waves.',
+        environmentSpec: { kind: 'outdoor', environmentType: 'village', weather: 'none' },
+        actionSummary: 'Aria stands, walks right with opposite arm/leg swing, stops, turns left, and waves through a Bangladeshi village courtyard.',
         dialogue: [],
         musicCues: [{ mood: 'upbeat', intensity: 0.25, startOffsetSeconds: 0, durationSeconds: 5 }],
         characters: [
