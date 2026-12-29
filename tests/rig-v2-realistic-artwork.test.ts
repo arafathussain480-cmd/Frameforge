@@ -160,6 +160,7 @@ async function main() {
     assert.match(fs.readFileSync(midSvgPath, 'utf8'), /tinRibs|tinRoof/, 'Village houses must use detailed tin-roof artwork');
     assert.match(fs.readFileSync(farSvgPath, 'utf8'), /farRiceRows/, 'Village distance plane must include paddy-field texture');
     assert.match(fs.readFileSync(groundSvgPath, 'utf8'), /riceTexture/, 'Village ground plane must include rice and grass detail');
+    assert.match(fs.readFileSync(groundSvgPath, 'utf8'), /M1070 900/, 'Village ground plane must include a visible pond');
 
     for (const prop of scene.environmentSpec?.props ?? []) {
       assert.ok(prop.assetUrl && fs.existsSync(prop.assetUrl), `Prop ${prop.id} is missing its rasterized asset`);
