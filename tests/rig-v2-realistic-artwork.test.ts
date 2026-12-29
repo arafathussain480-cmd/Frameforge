@@ -95,6 +95,9 @@ async function main() {
     assert.match(fs.readFileSync(front.right_forearm, 'utf8'), /M256 -10 C180 -10/, 'Forearm must overlap the elbow and wrist pivots');
     assert.match(hair, /long_wavy|Q|C/);
     assert.match(hair, /url\(#g_hair_front_front_hf\)/);
+    assert.match(fs.readFileSync(front.left_hand, 'utf8'), /M202 242 Q190 198 190 92/, 'Hand must contain distinct articulated finger silhouettes');
+    assert.match(fs.readFileSync(front.left_hand, 'utf8'), /M206 302 Q256 326 306 302/, 'Hand must include palm crease detail');
+    assert.match(fs.readFileSync(front.eyes, 'utf8'), /l-10 -9/, 'Eyes must include individual eyelash details');
     assert.match(thigh, /url\(#g_left_thigh_front_th\)/);
     assert.match(thigh, /M154 0 C130 42/, 'Thigh must use a tapered anatomical silhouette, not a capsule');
     assert.match(fs.readFileSync(front.left_shin, 'utf8'), /M164 0 Q256 -18/, 'Shin must taper naturally and overlap knee/ankle joints');
