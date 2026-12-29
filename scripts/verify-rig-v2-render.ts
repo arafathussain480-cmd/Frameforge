@@ -120,14 +120,17 @@ function parseArgs(argv: string[]): CliArgs {
 
 function probeTool(cmd: string, args: string[]): { available: boolean; version: string | null } {
   const res = spawnSync(cmd, args, { encoding: 'utf-8', timeout: 10_000 });
-  if (res.error || res.status !== 0) {
+  if (res.error) {
     return { available: false, version: null };
   }
   const firstLine = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
     .split(/\r?\n/)
     .map((l) => l.trim())
     .find(Boolean);
-  return { available: true, version: firstLine ?? 'available' };
+  const version = firstLine ?? (res.status === 0
+    ? 'available'
+    : `available (version probe exit ${res.status ?? 'unknown'})`);
+  return { available: true, version };
 }
 
 function validateXmlWithPython(xmlPath: string): { valid: boolean; error: string | null } {
