@@ -88,7 +88,7 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
   if (usesV2) {
     if (!Array.isArray(manifest.animals) || manifest.animals.length === 0) {
       const animalPlan = planEpisodeAnimalInteractions(manifest);
-      if (animalPlan.animals.length > 0) {
+      if (Array.isArray(animalPlan.animals) && animalPlan.animals.length > 0) {
         manifest.animals = animalPlan.animals;
         manifest.scenes = animalPlan.scenes;
         console.log('Phase G planned ' + animalPlan.animals.length + ' animal(s) for v2 episode.');
