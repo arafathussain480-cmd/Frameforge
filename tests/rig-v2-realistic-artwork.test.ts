@@ -91,8 +91,8 @@ async function main() {
     assert.match(face, /E98B83|ellipse/);
     assert.match(torso, /stroke-dasharray|stroke-width/);
     assert.notEqual(torso, thigh, 'Torso and leg must not reuse the same placeholder silhouette');
-    assert.match(fs.readFileSync(front.left_upper_arm, 'utf8'), /M256 38 C190 38/);
-    assert.match(fs.readFileSync(front.right_forearm, 'utf8'), /M256 38 C190 38/);
+    assert.match(fs.readFileSync(front.left_upper_arm, 'utf8'), /M256 -8 C166 -8/, 'Upper arm must overlap the shoulder and elbow pivots');
+    assert.match(fs.readFileSync(front.right_forearm, 'utf8'), /M256 -10 C180 -10/, 'Forearm must overlap the elbow and wrist pivots');
     assert.match(hair, /long_wavy|Q|C/);
     assert.match(hair, /url\(#g_hair_front_front_hf\)/);
     assert.match(thigh, /url\(#g_left_thigh_front_th\)/);
