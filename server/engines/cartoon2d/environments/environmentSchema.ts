@@ -12,7 +12,7 @@ import type {
 import { isUsableAssetPathOrUrl } from '../rigs/rig-v2/characterRigSchema.ts';
 
 export const ENV_V2_TEMPLATE_ID = 'frameforge-env-v2-master';
-export const ENV_V2_TEMPLATE_VERSION = '2.0.0';
+export const ENV_V2_TEMPLATE_VERSION = '2.1.0';
 
 export const ALL_ENVIRONMENT_TYPES: readonly EnvironmentType[] = [
   'village',
