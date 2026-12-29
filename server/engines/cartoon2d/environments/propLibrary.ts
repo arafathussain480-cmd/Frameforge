@@ -31,7 +31,8 @@ export function materializePropAsset(input: { prop?: EnvironmentPropSpec; kind?:
   const kind = rawKind.replace(/[^a-z0-9_-]/gi, '_');
   const candidateTint = input.prop?.tintHex ?? input.tintHex ?? '#B77945';
   const tint = /^#[0-9a-fA-F]{6}$/.test(candidateTint) ? candidateTint : '#B77945';
-  const filePath = path.join(input.cacheRootDir, 'props', `${kind}.svg`);
+  const tintKey = tint.slice(1).toLowerCase();
+  const filePath = path.join(input.cacheRootDir, 'props', `${kind}-${tintKey}.svg`);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const drawing = PROP_ART[kind] ?? '<rect x="120" y="120" width="272" height="250" rx="22"/><path d="M145 370V470M367 370V470"/>';
   fs.writeFileSync(filePath, `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><g fill="${tint}" stroke="#292524" stroke-width="12" stroke-linejoin="round" stroke-linecap="round">${drawing}</g></svg>`);
