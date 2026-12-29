@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { estimateDialogueDurationSeconds, generateLipSyncCues } from './lipSync.ts';
 import { validateAndRepairEpisodeContinuity } from './continuityValidator.ts';
+import { buildSceneAudioCues } from './sceneAudioDirector.ts';
 import {
   DEFAULT_CARTOON_LANGUAGE,
   buildScriptLanguageInstruction,
@@ -368,15 +369,18 @@ function normalizeManifest(
       transitionDurationSeconds: rawTrans === 'cut' ? 0 : 0.45,
       characters: placements,
       dialogue,
-      musicCues: [
-        {
-          mood,
-          intensity: 0.35,
-          startOffsetSeconds: 0,
-          durationSeconds,
-          sfxTag,
-        },
-      ],
+      musicCues: buildSceneAudioCues({
+        mood,
+        sfxTag,
+        durationSeconds,
+        backgroundDescription: String(obj.backgroundDescription ?? ''),
+        actionSummary: String(obj.actionSummary ?? ''),
+        environmentType: String(((obj.environmentSpec ?? {}) as Record<string, unknown>).environmentType ?? rawBg),
+        weather: String(((obj.environmentSpec ?? {}) as Record<string, unknown>).weather ?? 'none'),
+        timeOfDay,
+        actions: placements.map((placement) => placement.action),
+        dialogue: dialogue.map((line) => ({ text: line.text, emotion: line.emotion })),
+      }),
       actionSummary: String(obj.actionSummary ?? '').slice(0, 320),
       rigCompilerVersion: 'synfig-rig-v2',
       ...(obj.environmentSpec && typeof obj.environmentSpec === 'object'
