@@ -68,7 +68,7 @@ for cmd in synfig ffmpeg ffprobe node; do
 done
 
 log "Compiling Synfig .sif scenes from manifest: $MANIFEST_PATH"
-node --import tsx -e "
+node --import tsx --input-type=module -e "
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateAndRepairEpisodeContinuity } from './server/engines/cartoon2d/continuityValidator.ts';
@@ -128,7 +128,7 @@ FPS="$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'u
 SCENE_IDS="$(node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(l.map(x=>x.id).join(' '));" "$OUT_DIR/scene-list.json")"
 
 log "Initializing episode progress notebook: $PROGRESS_FILE"
-node --import tsx -e "
+node --import tsx --input-type=module -e "
 import fs from 'node:fs';
 import { initOrLoadEpisodeProgress, reportProgressRemoteSafe } from './server/engines/cartoon2d/episodeProgress.ts';
 (async () => {
@@ -147,7 +147,7 @@ for SCENE_ID in $SCENE_IDS; do
   mkdir -p "$FRAMES_DIR"
 
   # Check local scene cache and optional Cloudinary store before rendering.
-  CHECK_RESULT="$(node --import tsx -e "
+  CHECK_RESULT="$(node --import tsx --input-type=module -e "
 import fs from 'node:fs';
 import path from 'node:path';
 import { EpisodeProgressTracker, buildSceneCacheFilePath, buildSceneStoragePublicId, initOrLoadEpisodeProgress, isValidLocalVideoFile } from './server/engines/cartoon2d/episodeProgress.ts';
@@ -253,7 +253,7 @@ import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeR
       continue
     fi
 
-    MOTION_CHECK_OUT="$(node --import tsx -e "
+    MOTION_CHECK_OUT="$(node --import tsx --input-type=module -e "
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -316,7 +316,7 @@ console.log(JSON.stringify({ ...report, totalFrames: files.length }));
   done
 
   if [[ "$SCENE_RENDER_OK" -ne 1 ]]; then
-    node --import tsx -e "
+    node --import tsx --input-type=module -e "
 import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/cartoon2d/episodeProgress.ts';
 (async () => {
   const r = loadProgressRecord(process.argv[1]);
@@ -331,7 +331,7 @@ import { EpisodeProgressTracker, loadProgressRecord } from './server/engines/car
   rm -rf "$FRAMES_DIR"
 
   # Cache finished scene locally and optionally upload once to Cloudinary (fail-safe).
-  node --import tsx -e "
+  node --import tsx --input-type=module -e "
 import fs from 'node:fs';
 import path from 'node:path';
 import { EpisodeProgressTracker, buildSceneCacheFilePath, buildSceneStoragePublicId, initOrLoadEpisodeProgress } from './server/engines/cartoon2d/episodeProgress.ts';
@@ -386,7 +386,7 @@ import { createCloudinarySceneClient } from './server/engines/cartoon2d/episodeR
 done
 
 log "Preparing cached dialogue TTS + procedural SFX and assembling final episode MP4..."
-node --import tsx -e "
+node --import tsx --input-type=module -e "
 import fs from 'node:fs';
 import path from 'node:path';
 import { mixSceneAudioTrack, prepareEpisodeAudioAssets, validateSceneAudioAlignment } from './server/engines/cartoon2d/audioEngine.ts';
