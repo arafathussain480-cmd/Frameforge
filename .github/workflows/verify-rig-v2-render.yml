@@ -62,7 +62,7 @@ jobs:
       - name: Install Synfig CLI, FFmpeg, Xvfb, Python 3 & Noto Fonts
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb python3 fonts-noto-core
+          sudo apt-get install -y --no-install-recommends synfig ffmpeg xvfb python3 fonts-noto-core librsvg2-bin
           synfig --version || true
           ffmpeg -version | head -n 1 || true
 
