@@ -150,11 +150,13 @@ export class CartoonAssetPipeline {
       const hash = computeCharacterIdentityHash(character);
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       let pack = isCharacterPackReady(character.rigAssetPack) ? character.rigAssetPack : null;
+      let characterCached = Boolean(pack);
 
       if (!pack && fs.existsSync(marker)) {
         const cached = readJson(marker);
         if (isCharacterPackReady(cached)) {
           pack = cached;
+          characterCached = true;
           cacheHits++;
         }
       }
@@ -172,13 +174,13 @@ export class CartoonAssetPipeline {
       fs.mkdirSync(path.dirname(marker), { recursive: true });
       fs.writeFileSync(marker, JSON.stringify(pack));
       character.rigAssetPack = { ...pack, hash } as any;
-      assets.push({ type: 'character', id: character.id, cached: cacheHits > 0, packHash: hash });
+      assets.push({ type: 'character', id: character.id, cached: characterCached, packHash: hash });
     }
 
     // Every scene receives its own correctly-hashed environment pack. This fixes the
     // previous first-scene-only preparation and connects all five SVG layers to Synfig.
     for (const scene of episode.scenes ?? []) {
-      const envType = scene.environmentSpec?.environmentType ?? 'village';
+      const envType = resolveEnvironmentTypeFromScene(scene);
       const timeOfDay = scene.timeOfDay ?? 'day';
       const weather = scene.environmentSpec?.weather ?? 'none';
       const hash = computeEnvironmentPackHash({
