@@ -277,7 +277,7 @@ export class CartoonAssetPipeline {
         packHash: pack.packHash,
         templateId: pack.templateId,
         parallaxDepths: scene.environmentSpec?.parallaxDepths ?? pack.parallaxDepths,
-        layerAssetUrls: { ...rasterizeEnvironmentPack(pack, this.requireRasterized, episode.width ?? 1280, episode.height ?? 720).layers },
+        layerAssetUrls: { ...rasterizeEnvironmentPack(pack, this.requireRasterized, 1600, 900).layers },
       };
 
       // Props are local SVG assets: no paid image service, no remote dependency.
