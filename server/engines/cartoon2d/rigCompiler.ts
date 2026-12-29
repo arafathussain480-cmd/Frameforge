@@ -895,15 +895,15 @@ function compileArticulatedLimbXml(params: {
 }): string {
   const halfT = params.thickness * 0.5;
   const upperVisual = params.upperPartUrl
-    ? importImageLayer(`${params.desc}_UpperAsset`, params.upperPartUrl, 0.36, 0, -params.upperLen * 0.5)
+    ? importImageLayer(`${params.desc}_UpperAsset`, params.upperPartUrl, 0.42, 0, -params.upperLen * 0.5)
     : `${rectLayer(`${params.desc}_UpperSeg`, params.upperHex, -halfT, 0.02, halfT, -params.upperLen)}${circleLayer(`${params.desc}_JointCap`, params.upperHex, 0, 0, halfT * 1.05)}`;
 
   const lowerVisual = params.lowerPartUrl
-    ? importImageLayer(`${params.desc}_LowerAsset`, params.lowerPartUrl, 0.34, 0, -params.lowerLen * 0.5)
+    ? importImageLayer(`${params.desc}_LowerAsset`, params.lowerPartUrl, 0.40, 0, -params.lowerLen * 0.5)
     : `${rectLayer(`${params.desc}_LowerSeg`, params.lowerHex, -halfT * 0.9, 0.02, halfT * 0.9, -params.lowerLen)}${circleLayer(`${params.desc}_MidJointCap`, params.lowerHex, 0, 0, halfT * 0.95)}`;
 
   const endVisual = params.endPartUrl
-    ? importImageLayer(`${params.desc}_EndAsset`, params.endPartUrl, 0.24, 0, -0.02)
+    ? importImageLayer(`${params.desc}_EndAsset`, params.endPartUrl, 0.29, 0, -0.02)
     : params.endKind === 'hand'
       ? circleLayer(`${params.desc}_Hand`, params.endHex, 0, -0.04, 0.078)
       : rectLayer(`${params.desc}_Foot`, params.endHex, -0.06, 0.03, 0.14, -0.045);
@@ -1129,12 +1129,12 @@ function compileCharacterRigLayerV2(
   const torsoUrl = partUrl('torso');
   const clothingUrl = partUrl('clothing');
   const torsoVisual = torsoUrl
-    ? `${pelvisUrl ? importImageLayer(`${rawDesc}_PelvisAsset`, pelvisUrl, 0.44, 0, -0.25) : ''}${importImageLayer(`${rawDesc}_TorsoAsset`, torsoUrl, 0.62, 0, 0.03)}${clothingUrl ? importImageLayer(`${rawDesc}_ClothingAsset`, clothingUrl, 0.62, 0, 0.03) : ''}`
+    ? `${pelvisUrl ? importImageLayer(`${rawDesc}_PelvisAsset`, pelvisUrl, 0.52, 0, -0.25) : ''}${importImageLayer(`${rawDesc}_TorsoAsset`, torsoUrl, 0.74, 0, 0.03)}${clothingUrl ? importImageLayer(`${rawDesc}_ClothingAsset`, clothingUrl, 0.74, 0, 0.03) : ''}`
     : `${rectLayer(`${rawDesc}_Pelvis`, design.palette.pantsHex, -vg.torsoHalfW * 0.92, -0.18, vg.torsoHalfW * 0.92, -0.36)}${rectLayer(`${rawDesc}_Torso`, design.palette.shirtHex, -vg.torsoHalfW, 0.32, vg.torsoHalfW, -0.22)}${rectLayer(`${rawDesc}_Collar`, design.palette.accentHex, -vg.torsoHalfW * 0.65, 0.34, vg.torsoHalfW * 0.65, 0.21)}${rectLayer(`${rawDesc}_Belt`, '#1E293B', -vg.torsoHalfW * 0.96, -0.16, vg.torsoHalfW * 0.96, -0.23)}`;
 
   const neckUrl = partUrl('neck');
   const neckVisual = neckUrl
-    ? importImageLayer(`${rawDesc}_NeckAsset`, neckUrl, 0.26, 0, 0.36)
+    ? importImageLayer(`${rawDesc}_NeckAsset`, neckUrl, 0.30, 0, 0.36)
     : rectLayer(`${rawDesc}_Neck`, design.palette.skinHex, -0.085, 0.44, 0.085, 0.28);
 
   const headUrl = partUrl('head');
@@ -1146,8 +1146,8 @@ function compileCharacterRigLayerV2(
   const accessoriesUrl = partUrl('accessories');
 
   const headVisual = (faceUrl ?? headUrl)
-    ? `${hairBackUrl ? importImageLayer(`${rawDesc}_HairBackAsset`, hairBackUrl, 0.72, -0.02, 0.06) : ''}${importImageLayer(`${rawDesc}_HeadAsset`, (faceUrl ?? headUrl)!, 0.68, vg.faceOffsetX, 0)}${noseUrl ? importImageLayer(`${rawDesc}_NoseAsset`, noseUrl, 0.20, vg.noseX, -0.04) : ''}`
-    : `${circleLayer('HairBack', design.palette.hairHex, -0.04, 0.08, 0.36)}${view !== 'profile' && vg.earLeftVisible ? circleLayer('EarL', design.palette.skinHex, -0.32, 0.01, 0.075) : ''}${circleLayer('EarR', design.palette.skinHex, vg.earRightX, 0.01, 0.075)}${circleLayer('Face', design.palette.skinHex, vg.faceOffsetX, 0, 0.33)}${vg.showFace ? `${circleLayer('CheekL', '#FDA4AF', vg.eyeLeftX - 0.02, -0.07, 0.042, 0.28)}${circleLayer('CheekR', '#FDA4AF', vg.eyeRightX + 0.02, -0.07, 0.042, 0.28)}${noseUrl ? importImageLayer('NoseAsset', noseUrl, 0.20, vg.noseX, -0.04) : circleLayer('Nose', design.palette.skinHex, vg.noseX, -0.04, 0.036)}` : ''}`;
+    ? `${hairBackUrl ? importImageLayer(`${rawDesc}_HairBackAsset`, hairBackUrl, 0.66, -0.02, 0.06) : ''}${importImageLayer(`${rawDesc}_HeadAsset`, (faceUrl ?? headUrl)!, 0.62, vg.faceOffsetX, 0)}${noseUrl ? importImageLayer(`${rawDesc}_NoseAsset`, noseUrl, 0.22, vg.noseX, -0.04) : ''}`
+    : `${circleLayer('HairBack', design.palette.hairHex, -0.04, 0.08, 0.36)}${view !== 'profile' && vg.earLeftVisible ? circleLayer('EarL', design.palette.skinHex, -0.32, 0.01, 0.075) : ''}${circleLayer('EarR', design.palette.skinHex, vg.earRightX, 0.01, 0.075)}${circleLayer('Face', design.palette.skinHex, vg.faceOffsetX, 0, 0.33)}${vg.showFace ? `${circleLayer('CheekL', '#FDA4AF', vg.eyeLeftX - 0.02, -0.07, 0.042, 0.28)}${circleLayer('CheekR', '#FDA4AF', vg.eyeRightX + 0.02, -0.07, 0.042, 0.28)}${noseUrl ? importImageLayer('NoseAsset', noseUrl, 0.22, vg.noseX, -0.04) : circleLayer('Nose', design.palette.skinHex, vg.noseX, -0.04, 0.036)}` : ''}`;
 
   const mouthSwitchXml = vg.showFace
     ? buildEightVisemeSwitchXml(design, endFrame, cues, '#7F1D1D', expr.mouthTiltDeg)
@@ -1164,7 +1164,7 @@ function compileCharacterRigLayerV2(
               <scale><animated type="vector">${vectorWaypointsXml(eyeScales)}</animated></scale>
             </composite></param>
             <param name="canvas"><canvas>
-              ${eyesUrl ? importImageLayer('EyesAsset', eyesUrl, 0.42, (vg.eyeLeftX + vg.eyeRightX) * 0.5, 0) : `${circleLayer('EyeScleraL', '#FFFFFF', vg.eyeLeftX, 0, 0.072)}${circleLayer('EyeScleraR', '#FFFFFF', vg.eyeRightX, 0, 0.072)}`}
+              ${eyesUrl ? importImageLayer('EyesAsset', eyesUrl, 0.44, (vg.eyeLeftX + vg.eyeRightX) * 0.5, 0) : `${circleLayer('EyeScleraL', '#FFFFFF', vg.eyeLeftX, 0, 0.072)}${circleLayer('EyeScleraR', '#FFFFFF', vg.eyeRightX, 0, 0.072)}`}
               <layer type="group" active="true" version="0.1" desc="PupilsGaze">
                 <param name="transformation"><composite type="transformation">
                   <offset><animated type="vector">${vectorWaypointsXml(gazeOffsets)}</animated></offset>
@@ -1210,18 +1210,18 @@ function compileCharacterRigLayerV2(
     : '';
 
   const hairFrontXml = hairFrontUrl
-    ? importImageLayer('HairFrontAsset', hairFrontUrl, 0.66, 0, 0.05)
+    ? importImageLayer('HairFrontAsset', hairFrontUrl, 0.62, 0, 0.05)
     : `${circleLayer('HairCrown', design.palette.hairHex, -0.01, 0.04, 0.27)}${rectLayer('HairBangL', design.palette.hairHex, -0.25, 0.04, -0.04, -0.09)}${rectLayer('HairBangR', design.palette.hairHex, 0.02, 0.03, 0.24, -0.06)}`;
 
   const backHairOverlayXml =
     view === 'back'
       ? hairBackUrl
-        ? importImageLayer(`${rawDesc}_HairBackCover`, hairBackUrl, 0.72, 0, 0.06)
+        ? importImageLayer(`${rawDesc}_HairBackCover`, hairBackUrl, 0.66, 0, 0.06)
         : circleLayer(`${rawDesc}_HairBackCover`, design.palette.hairHex, 0, 0.04, 0.36)
       : '';
 
   const accessoriesXml = accessoriesUrl
-    ? importImageLayer(`${rawDesc}_AccessoriesAsset`, accessoriesUrl, 0.68, vg.faceOffsetX, 0)
+    ? importImageLayer(`${rawDesc}_AccessoriesAsset`, accessoriesUrl, 0.62, vg.faceOffsetX, 0)
     : '';
 
   const characterXml = `
