@@ -158,6 +158,22 @@ const EPISODE_PLAN_SCHEMA = {
           voiceStyle: { type: 'string' },
           heightScale: { type: 'number' },
           buildScale: { type: 'number' },
+          appearance: {
+            type: 'object',
+            properties: {
+              faceShape: { type: 'string', enum: ['oval', 'round', 'square', 'heart', 'long'] },
+              hairStyle: { type: 'string', enum: ['short_spiky', 'bob', 'long_wavy', 'ponytail', 'curly', 'bun', 'side_part', 'bald'] },
+              eyeShape: { type: 'string', enum: ['almond', 'round', 'wide', 'sharp', 'droopy'] },
+              eyeColorHex: { type: 'string' },
+              eyebrowShape: { type: 'string', enum: ['soft_arc', 'straight', 'thick_angled', 'raised_thin'] },
+              clothingStyle: { type: 'string', enum: ['tshirt_jeans', 'kurta_pajama', 'jacket_pants', 'dress', 'school_uniform', 'hoodie'] },
+              shoeStyle: { type: 'string', enum: ['sneakers', 'boots', 'sandals', 'loafers'] },
+              shoeColorHex: { type: 'string' },
+              accessories: { type: 'array', items: { type: 'string', enum: ['glasses', 'hat', 'scarf', 'backpack', 'earrings', 'watch', 'headband'] } },
+              headToBodyRatio: { type: 'number' },
+              shoulderWidthRatio: { type: 'number' },
+            },
+          },
           palette: {
             type: 'object',
             properties: {
@@ -483,7 +499,7 @@ export async function planCartoonEpisodeWithAi(
     'Allowed voiceId values: Puck, Charon, Kore, Fenrir, Zephyr.',
     'Allowed musicMood values: upbeat, calm, mysterious, dramatic, comedic, resolution.',
     'Allowed sfxTag values: whoosh, pop, ding, footsteps, applause, chime, thunder, or empty string.',
-    'VISUAL QUALITY REQUIREMENT: design premium hand-crafted cinematic 2D characters, never primitive stick figures or flat rectangles. Give every recurring character a distinctive, age-appropriate face shape, expressive large eyes, shaped brows, nose, ears, detailed hairstyle, layered clothing with collars/seams/folds/patterns, natural skin/hair/fabric colors, properly proportioned torso, shoulders, elbows, wrists, hands, hips, knees, ankles and shoes. Keep the same face, outfit, palette, body proportions and accessories in every scene.',
+    'VISUAL QUALITY REQUIREMENT: design premium hand-crafted cinematic 2D characters, never primitive stick figures or flat rectangles. Give every recurring character a distinctive, age-appropriate face shape, expressive large eyes, shaped brows, nose, ears, detailed hairstyle, layered clothing with collars/seams/folds/patterns, natural skin/hair/fabric colors, properly proportioned torso, shoulders, elbows, wrists, hands, hips, knees, ankles and shoes. Populate the structured appearance fields (faceShape, hairStyle, eyeShape, eyebrowShape, clothingStyle, shoeStyle, accessories) to match the character's story, age, culture and role; do not leave all characters with the same generic design. Keep the same face, outfit, palette, body proportions and accessories in every scene.',
     'ENVIRONMENT DIRECTION: every scene must describe a specific story-relevant place with foreground, midground and distant background details, natural light, atmospheric depth, ground contact, local architecture, vegetation, weather and meaningful props. For Bangladeshi village stories prefer authentic homesteads, tin/bamboo/mud houses, courtyards, ponds, paddy fields, bamboo groves, banana/palm trees, fences, paths, boats and village market details only when relevant to the scene; do not repeat one generic backdrop.',
     'Include animals and small environmental life only when the story location and action call for them (for example cows, goats, chickens, ducks, dogs, cats, birds, butterflies or fish); give each a clear story purpose, correct scale, placement and interaction, and do not add random decorative animals.',
     'Stage scenes like a professional animated film: varied wide/medium/close framing, clear silhouettes, believable character-to-prop interaction, grounded feet, readable expressions and action continuity. Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame, place every speaker on stage in their scene, keep character IDs consistent across scenes, and maintain logical facing/spatial continuity from scene to scene.',
