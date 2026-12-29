@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-rig-v2-render-${{ github.ref }}
+  group: verify-rig-v2-render-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
