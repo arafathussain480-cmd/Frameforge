@@ -151,6 +151,7 @@ export class CartoonAssetPipeline {
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       let pack = isCharacterPackReady(character.rigAssetPack) ? character.rigAssetPack : null;
       let characterCached = Boolean(pack);
+      if (characterCached) cacheHits++;
 
       if (!pack && fs.existsSync(marker)) {
         const cached = readJson(marker);
@@ -191,8 +192,9 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       let pack = fs.existsSync(marker) ? readJson(marker) : null;
+      let environmentCached = isEnvironmentPackReady(pack);
 
-      if (!isEnvironmentPackReady(pack)) {
+      if (!environmentCached) {
         const generated = materializeEnvironmentPack({
           environmentType: envType,
           timeOfDay,
@@ -202,6 +204,7 @@ export class CartoonAssetPipeline {
           parallaxDepths: scene.environmentSpec?.parallaxDepths,
         });
         pack = generated.manifest;
+        environmentCached = false;
         fs.mkdirSync(path.dirname(marker), { recursive: true });
         fs.writeFileSync(marker, JSON.stringify(pack));
         generatedCount++;
@@ -225,7 +228,7 @@ export class CartoonAssetPipeline {
         const materializedProp = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
         prop.assetUrl = materializedProp.filePath;
       }
-      assets.push({ type: 'environment', id: scene.id, cached: isEnvironmentPackReady(pack), packHash: pack.packHash });
+      assets.push({ type: 'environment', id: scene.id, cached: environmentCached, packHash: pack.packHash });
     }
 
     const cloudinaryStatus = {
