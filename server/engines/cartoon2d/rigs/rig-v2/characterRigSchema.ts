@@ -18,7 +18,7 @@ import type {
 } from '../../types.ts';
 
 export const RIG_V2_TEMPLATE_ID = 'frameforge-rig-v2-master';
-export const RIG_V2_TEMPLATE_VERSION = '2.0.0';
+export const RIG_V2_TEMPLATE_VERSION = '2.1.0';
 
 export const CHARACTER_BODY_PARTS = [
   'head',
