@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { computeCharacterIdentityHash } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
@@ -8,6 +9,36 @@ import { materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
+
+
+function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
+  if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
+  const sizeSuffix = width && height ? `.w${width}h${height}` : '';
+  const pngPath = assetPath.replace(/\.svg$/i, `${sizeSuffix}.png`);
+  try {
+    if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0 && fs.statSync(pngPath).mtimeMs >= fs.statSync(assetPath).mtimeMs) return pngPath;
+  } catch { /* Regenerate a missing or stale cache entry. */ }
+  try {
+    const args = width && height ? ['--width', String(width), '--height', String(height), '-o', pngPath, assetPath] : ['-o', pngPath, assetPath];
+    const result = spawnSync('rsvg-convert', args, { encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+    if (!result.error && result.status === 0 && fs.existsSync(pngPath) && fs.statSync(pngPath).size > 0) return pngPath;
+  } catch { /* The remote render worker supplies librsvg. */ }
+  if (required) throw new Error(`Synfig rasterization failed for ${assetPath}; install librsvg2-bin (rsvg-convert).`);
+  return assetPath;
+}
+function rasterizeAssetMap(map: Record<string, string> | undefined, required = false, width?: number, height?: number): Record<string, string> | undefined {
+  if (!map) return undefined;
+  return Object.fromEntries(Object.entries(map).map(([key, value]) => [key, rasterizeSvgAsset(value, required, width, height)]));
+}
+function rasterizeCharacterPack(pack: any, required = false): any {
+  if (!pack) return pack;
+  const views = pack.views ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>, required)])) : pack.views;
+  return { ...pack, views, visemes: rasterizeAssetMap(pack.visemes, required) };
+}
+function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
+  if (!pack?.layers) return pack;
+  return { ...pack, layers: rasterizeAssetMap(pack.layers, required, width, height) };
+}
 
 export function validateCartoonAssetBuffer(
   data: Buffer,
@@ -78,6 +109,7 @@ export class CartoonAssetPipeline {
   private fluxProvider: any;
   private syncCloudinary: boolean;
   private enableOptionalFlux: boolean;
+  private requireRasterized: boolean;
 
   constructor(options: {
     cacheRootDir: string;
@@ -85,12 +117,14 @@ export class CartoonAssetPipeline {
     fluxProvider?: any;
     syncCloudinary?: boolean;
     enableOptionalFlux?: boolean;
+    requireRasterized?: boolean;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
     this.fluxProvider = options.fluxProvider;
     this.syncCloudinary = options.syncCloudinary ?? false;
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
+    this.requireRasterized = options.requireRasterized ?? false;
   }
 
   public getServiceStatus() {
@@ -150,15 +184,17 @@ export class CartoonAssetPipeline {
       const cachedManifest = fs.existsSync(marker) ? readCachedPack(marker) : null;
       if (cachedManifest) {
         cacheHits++;
+        const rasterizedCached = rasterizeCharacterPack(cachedManifest, this.requireRasterized);
         const attachedPack = {
           packId: cachedManifest.packId,
           version: cachedManifest.version,
           hash: cachedManifest.packHash ?? hash,
-          views: cachedManifest.views,
+          views: rasterizedCached.views,
           expressions: cachedManifest.expressions,
-          visemes: cachedManifest.visemes,
+          visemes: rasterizedCached.visemes,
         };
-        characterPacks[character.id] = attachedPack;
+        character.rigAssetPack = attachedPack;
+      characterPacks[character.id] = attachedPack;
         assets.push({
           type: 'character',
           id: character.id,
@@ -178,15 +214,17 @@ export class CartoonAssetPipeline {
       fs.mkdirSync(path.dirname(marker), { recursive: true });
       fs.writeFileSync(marker, JSON.stringify(pack.manifest));
       generatedCount++;
+      const rasterizedManifest = rasterizeCharacterPack(pack.manifest, this.requireRasterized);
       const attachedPack = {
         packId: pack.manifest.packId,
         version: pack.manifest.version,
         hash: pack.manifest.packHash,
-        views: pack.manifest.views,
+        views: rasterizedManifest.views,
         expressions: pack.manifest.expressions,
-        visemes: pack.manifest.visemes,
+        visemes: rasterizedManifest.visemes,
       };
-      characterPacks[character.id] = attachedPack;
+      character.rigAssetPack = attachedPack;
+        characterPacks[character.id] = attachedPack;
       assets.push({
         type: 'character',
         id: character.id,
@@ -212,12 +250,22 @@ export class CartoonAssetPipeline {
 
       if (cachedEnv && cachedEnv.layers) {
         cacheHits++;
-        environmentLayersByScene[scene.id] = cachedEnv.layers;
+        const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
+        environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
+        const cachedPackId = cachedEnv.packId ?? `${envType}-${hash}`;
+        const cachedPackHash = cachedEnv.packHash ?? hash;
+        scene.environmentSpec = {
+          ...(scene.environmentSpec ?? {}),
+          environmentType: envType,
+          packId: cachedPackId,
+          packHash: cachedPackHash,
+          layerAssetUrls: rasterizedCachedEnv.layers,
+        };
         environmentMetaByScene[scene.id] = {
           environmentType: envType,
-          packId: cachedEnv.packId ?? `${envType}-${hash}`,
-          packHash: cachedEnv.packHash ?? hash,
-          layers: cachedEnv.layers,
+          packId: cachedPackId,
+          packHash: cachedPackHash,
+          layers: rasterizedCachedEnv.layers,
         };
         assets.push({
           type: 'environment',
@@ -225,7 +273,7 @@ export class CartoonAssetPipeline {
           environmentType: envType,
           cached: true,
           packHash: cachedEnv.packHash ?? hash,
-          layerAssetUrls: cachedEnv.layers,
+          layerAssetUrls: rasterizedCachedEnv.layers,
         });
       } else {
         const { manifest } = materializeEnvironmentPack({
@@ -239,12 +287,20 @@ export class CartoonAssetPipeline {
         fs.mkdirSync(path.dirname(marker), { recursive: true });
         fs.writeFileSync(marker, JSON.stringify(manifest));
         generatedCount++;
-        environmentLayersByScene[scene.id] = manifest.layers;
+        const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
+        environmentLayersByScene[scene.id] = rasterizedManifest.layers;
+        scene.environmentSpec = {
+          ...(scene.environmentSpec ?? {}),
+          environmentType: envType,
+          packId: manifest.packId,
+          packHash: manifest.packHash,
+          layerAssetUrls: rasterizedManifest.layers,
+        };
         environmentMetaByScene[scene.id] = {
           environmentType: envType,
           packId: manifest.packId,
           packHash: manifest.packHash,
-          layers: manifest.layers,
+          layers: rasterizedManifest.layers,
         };
         assets.push({
           type: 'environment',
@@ -252,7 +308,7 @@ export class CartoonAssetPipeline {
           environmentType: envType,
           cached: false,
           packHash: manifest.packHash,
-          layerAssetUrls: manifest.layers,
+          layerAssetUrls: rasterizedManifest.layers,
         });
       }
     }
@@ -268,7 +324,9 @@ export class CartoonAssetPipeline {
         const expectedPath = path.join(this.cacheRootDir, 'props', `${String(prop.kind).replace(/[^a-z0-9_-]/gi, '_')}.svg`);
         const existed = fs.existsSync(expectedPath);
         const materialized = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
-        propAssetsByScene[scene.id][prop.id] = materialized;
+        const rasterizedPropPath = rasterizeSvgAsset(materialized.filePath, this.requireRasterized);
+        prop.assetUrl = rasterizedPropPath;
+        propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: rasterizedPropPath };
         if (existed) propsCacheHits++;
         else propsGeneratedCount++;
       }

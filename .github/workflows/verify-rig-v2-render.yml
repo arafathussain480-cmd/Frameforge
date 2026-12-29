@@ -7,6 +7,20 @@ run-name: "Frameforge Rig v2 Verify · ${{ inputs.only }}"
 # - Makes ZERO Gemini/OpenRouter/TTS API calls.
 
 on:
+  push:
+    branches: [fix/phase3-environment-engine]
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/fixtures/rig-v2-verification-manifest.ts"
+      - "scripts/verify-rig-v2-render.ts"
+      - ".github/workflows/verify-rig-v2-render.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/fixtures/rig-v2-verification-manifest.ts"
+      - "scripts/verify-rig-v2-render.ts"
+      - ".github/workflows/verify-rig-v2-render.yml"
   workflow_dispatch:
     inputs:
       only:
@@ -25,13 +39,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-rig-v2-render-${{ github.ref }}
+  group: verify-rig-v2-render-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   verify-synfig-render:
     name: Real Synfig Render Verification (v2 + v1 compat)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -51,8 +65,8 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends synfig librsvg2-bin ffmpeg xvfb python3 fonts-noto-core
+          command -v synfig
           synfig --version || true
-          synfig --importers || true
           rsvg-convert --version || true
           ffmpeg -version | head -n 1 || true
 
@@ -78,10 +92,10 @@ jobs:
               for (const k of ['v2', 'v2-bn', 'v2-en', 'v1']) {
                 const s = r.suites[k];
                 if (!s) continue;
-                console.log('--- SUITE', k, 'lang=' + s.language, 'profile=' + s.qualityProfile, 'xmlValid=' + s.allXmlValid, 'synfigOK=' + s.allSynfigParsedAndRendered, 'err=' + s.error);
+                console.log('--- SUITE', k, 'xmlValid=' + s.allXmlValid, 'synfigOK=' + s.allSynfigParsedAndRendered, 'err=' + s.error);
                 for (const sc of s.scenes) {
-                  console.log(' ', sc.sceneId, 'exit=' + sc.synfigExitCode, 'frames=' + sc.renderedFrameCount, 'differ=' + sc.framesDiffer, 'overscanSafe=' + sc.staticChecks.overscanAllSafe, 'err=' + (sc.error || 'none'));
-                  if (sc.synfigErrorTail) console.log('   synfig tail:\n' + sc.synfigErrorTail);
+                  console.log(' ', sc.sceneId, 'exit=' + sc.synfigExitCode, 'frames=' + sc.renderedFrameCount, 'differ=' + sc.framesDiffer, 'overscanSafe=' + (sc.staticChecks?.overscanAllSafe ?? 'n/a'), 'err=' + (sc.error || 'none'));
+                  if (sc.synfigErrorTail) console.log('   synfig tail:\\n' + sc.synfigErrorTail);
                 }
                 if (s.episodeQuality) {
                   console.log('  MP4 QA:', s.episodeQuality.valid, s.episodeQuality.width + 'x' + s.episodeQuality.height, s.episodeQuality.videoDurationSeconds + 's', s.episodeQuality.sizeBytes + 'B');
@@ -107,12 +121,6 @@ jobs:
             out/rig-v2-verify/v2/manifest.json
             out/rig-v2-verify/v2/episode.mp4
             out/rig-v2-verify/v2/scenes/*/scene.sif
-            out/rig-v2-verify/v2-bn/manifest.json
-            out/rig-v2-verify/v2-bn/episode.mp4
-            out/rig-v2-verify/v2-bn/scenes/*/scene.sif
-            out/rig-v2-verify/v2-en/manifest.json
-            out/rig-v2-verify/v2-en/episode.mp4
-            out/rig-v2-verify/v2-en/scenes/*/scene.sif
             out/rig-v2-verify/v1/manifest.json
             out/rig-v2-verify/v1/episode.mp4
             out/rig-v2-verify/v1/scenes/*/scene.sif

@@ -44,6 +44,12 @@ function bdCottage(x: number, groundY: number, w: number, h: number, wallHex: st
   const roofPeak = groundY - h - 78;
   const verandaH = h * 0.62;
   const glow = isNight ? ` opacity="0.95"` : ` opacity="0.78"`;
+  const roofRibs = Array.from({ length: 8 }, (_, i) => {
+    const t = (i + 1) / 9;
+    const topX = x + w * 0.14 + w * 0.72 * t;
+    const bottomX = rx + rw * t;
+    return `<path d="M${topX.toFixed(1)} ${(roofPeak + 3).toFixed(1)} L${bottomX.toFixed(1)} ${(groundY - h + 6).toFixed(1)}"/>`;
+  }).join('');
   return `<rect x="${x}" y="${groundY - h}" width="${w}" height="${h}" rx="4" fill="${wallHex}" stroke="${deriveShadeHex(wallHex, 0.65)}" stroke-width="3"/>`
     + `<rect x="${x}" y="${groundY - 26}" width="${w}" height="26" fill="${deriveShadeHex(wallHex, 0.72)}"/>`
     + `<rect x="${x - 14}" y="${groundY - verandaH}" width="${w + 28}" height="10" fill="${deriveShadeHex(roofHex, 0.78)}"/>`
@@ -51,6 +57,8 @@ function bdCottage(x: number, groundY: number, w: number, h: number, wallHex: st
     + `<rect x="${x + w - 18}" y="${groundY - verandaH + 10}" width="10" height="${verandaH - 10}" fill="#5D4037"/>`
     + `<polygon points="${rx},${groundY - h + 6} ${x + w * 0.14},${roofPeak} ${x + w * 0.86},${roofPeak} ${rx + rw},${groundY - h + 6}" fill="${roofHex}" stroke="${deriveShadeHex(roofHex, 0.6)}" stroke-width="3"/>`
     + `<line x1="${x + w * 0.14}" y1="${roofPeak}" x2="${x + w * 0.86}" y2="${roofPeak}" stroke="${deriveHighlightHex(roofHex, 1.3)}" stroke-width="5"/>`
+    + `<g data-roof="tinRibs" fill="none" stroke="${deriveShadeHex(roofHex, 0.72)}" stroke-width="4" opacity="0.72">${roofRibs}</g>`
+    + `<g data-roof="tinRoofHighlights" fill="none" stroke="${deriveHighlightHex(roofHex, 1.35)}" stroke-width="2" opacity="0.62">${roofRibs}</g>`
     + `<rect x="${x + w * 0.42}" y="${groundY - h * 0.64}" width="${w * 0.16}" height="${h * 0.64}" rx="3" fill="#6D4C41" stroke="#3E2723" stroke-width="3"/>`
     + `<rect x="${x + w * 0.12}" y="${groundY - h * 0.54}" width="${w * 0.18}" height="${h * 0.28}" rx="3" fill="${winHex}" stroke="#4E342E" stroke-width="4"${glow}/>`
     + `<rect x="${x + w * 0.70}" y="${groundY - h * 0.54}" width="${w * 0.18}" height="${h * 0.28}" rx="3" fill="${winHex}" stroke="#4E342E" stroke-width="4"${glow}/>`;
@@ -133,8 +141,13 @@ export function buildEnvironmentLayerSvg(
     case 'village': {
       if (layer === 'far') {
         const defs = `<linearGradient id="vf" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${night ? '#1E3A5F' : '#6F9C72'}"/><stop offset="100%" stop-color="${night ? '#0F172A' : '#4E7A55'}"/></linearGradient>`;
+        const riceRows = Array.from({ length: 11 }, (_, i) => {
+          const y = 566 + i * 17;
+          return `<path d="M${-40 + i * 7} ${y} Q380 ${y - 32} 790 ${y + 2} T1640 ${y - 8}" stroke="${night ? '#284D38' : (i % 2 ? '#79A85D' : '#9ABF70')}" stroke-width="5" opacity="0.68" fill="none"/>`;
+        }).join('');
         const body = `<path d="M0 540 Q240 430 500 510 T1060 475 T1600 515 V900 H0Z" fill="url(#vf)"/>`
           + `<path d="M0 580 Q320 500 690 565 T1360 540 T1600 570 V900 H0Z" fill="${night ? '#152A42' : '#58855D'}" opacity="0.9"/>`
+          + `<g data-detail="farRiceRows">${riceRows}</g>`
           + palmTree(210, 565, 0.72, night ? '#1B3B2F' : '#2E6A3E', '#4E342E', 28)
           + palmTree(1370, 560, 0.78, night ? '#1B3B2F' : '#2E6A3E', '#4E342E', -24);
         return wrapSvg(env, layer, time, defs, body);
@@ -145,15 +158,27 @@ export function buildEnvironmentLayerSvg(
           + leafyTree(620, 660, 1.05, night ? '#1A402E' : '#2F7D3E')
           + leafyTree(855, 664, 0.88, night ? '#163628' : '#3E9149')
           + palmTree(525, 665, 0.92, night ? '#1E4633' : '#2B7A3B', '#5D4037', -32)
+          + '<path d="M770 672 Q744 560 780 490 Q818 550 792 672Z" fill="#789B4C"/><path d="M780 505 Q690 430 625 472 Q690 486 780 526Z M780 505 Q868 420 934 466 Q870 482 780 526Z M780 505 Q752 390 786 360 Q820 424 780 526Z" fill="#4F9145" stroke="#326D39" stroke-width="5"/>'
+          + '<g data-detail="bambooGrove" stroke-linecap="round"><path d="M930 674 Q916 550 936 430 M956 674 Q944 536 966 410 M982 674 Q974 560 990 458 M1008 674 Q1000 548 1016 430 M1034 674 Q1028 566 1042 462" stroke="#5F9147" stroke-width="14" fill="none"/><path d="M930 500 q-52 -50 -82 -24 q42 6 82 24 M966 474 q48 -52 82 -30 q-40 8 -82 30 M990 526 q-46 -42 -74 -18 q36 4 74 18 M1016 488 q50 -40 76 -14 q-38 4 -76 14" fill="#397A3D"/></g>'
+          + '<g data-detail="villageFence" stroke="#815735" stroke-width="10" stroke-linecap="round"><path d="M80 682 Q400 672 720 682 M80 710 Q400 700 720 710"/><path d="M100 650 v72 M220 648 v72 M340 648 v72 M460 648 v72 M580 648 v72 M700 650 v72" /></g>'
           + `<path d="M0 660 Q800 642 1600 664 V710 H0Z" fill="${night ? '#1F3D2B' : '#4E8F43'}"/>`;
         return wrapSvg(env, layer, time, '', body);
       }
       if (layer === 'ground') {
         const defs = `<linearGradient id="vg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${night ? '#1E3A28' : '#5EA34B'}"/><stop offset="100%" stop-color="${night ? '#112218' : '#3A6E31'}"/></linearGradient>`
           + `<linearGradient id="vp" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="${night ? '#4A3B2B' : '#C8A16B'}"/><stop offset="100%" stop-color="${night ? '#3D3024' : '#B58B55'}"/></linearGradient>`;
+        const riceTexture = Array.from({ length: 16 }, (_, i) => {
+          const y = 676 + i * 11;
+          return `<path d="M${i * 13} ${y} q42 -15 84 0 t84 0 t84 0 t84 0" stroke="${night ? '#274C2D' : '#A6C96C'}" stroke-width="3" opacity="0.55" fill="none"/>`;
+        }).join('');
         const body = `<path d="M0 655 Q520 638 980 662 T1600 648 V900 H0Z" fill="url(#vg)"/>`
           + `<path d="M0 715 Q420 680 860 720 T1600 698 V790 Q1050 820 560 785 T0 808Z" fill="url(#vp)"/>`
-          + `<path d="M220 655 Q310 685 260 718" stroke="#A67C52" stroke-width="26" fill="none" opacity="0.55"/>`;
+          + `<g data-detail="riceTexture">${riceTexture}</g>`
+          + `<path d="M1070 900 Q1100 816 1228 804 Q1388 786 1510 856 Q1550 884 1600 900 Z" fill="${night ? '#173D4A' : '#4A9BB0'}" stroke="${night ? '#2D6470' : '#A6DCE2'}" stroke-width="7"/>`
+          + `<path d="M1120 882 Q1260 820 1450 862" fill="none" stroke="#C8EEF0" stroke-width="5" opacity="0.55"/>`
+          + `<path d="M220 655 Q310 685 260 718" stroke="#A67C52" stroke-width="26" fill="none" opacity="0.55"/>`
+          + '<ellipse cx="390" cy="842" rx="29" ry="8" fill="#3D2C22" opacity=".22"/><path d="M378 786 Q350 812 360 834 Q390 852 420 834 Q430 812 402 786Z" fill="#B9653F" stroke="#713F2D" stroke-width="4"/><ellipse cx="390" cy="786" rx="13" ry="6" fill="#D58A5C" stroke="#713F2D" stroke-width="3"/><path d="M370 810 Q390 824 412 810" stroke="#E5A078" stroke-width="5" fill="none"/>'
+          + '<g data-detail="pondReeds" stroke="#477D3E" stroke-width="8" fill="none" stroke-linecap="round"><path d="M1320 842 q-16 -48 -5 -88 M1342 850 q10 -58 34 -82 M1460 865 q-5 -44 20 -70"/></g><g fill="#5F9D4E"><path d="M1315 762 q-36 -22 -52 -4 q32 8 52 4 M1376 768 q28 -26 50 -14 q-24 20 -50 14 M1480 795 q26 -26 44 -18 q-18 22 -44 18"/></g>';
         return wrapSvg(env, layer, time, defs, body);
       }
       return wrapSvg(env, layer, time, '',

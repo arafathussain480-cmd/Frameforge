@@ -321,7 +321,7 @@ export interface MusicCue {
   intensity: number; // 0.0 - 1.0
   startOffsetSeconds: number;
   durationSeconds: number;
-  sfxTag?: 'whoosh' | 'pop' | 'ding' | 'footsteps' | 'applause' | 'chime' | 'thunder' | null;
+  sfxTag?: 'whoosh' | 'pop' | 'ding' | 'footsteps' | 'applause' | 'chime' | 'thunder' | 'birds' | 'water' | 'rain' | 'crowd' | 'crickets' | 'door' | 'splash' | 'fire_crackle' | 'wind' | null;
 }
 
 export interface SceneSpec {

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { estimateDialogueDurationSeconds, generateLipSyncCues } from './lipSync.ts';
 import { validateAndRepairEpisodeContinuity } from './continuityValidator.ts';
+import { buildSceneAudioCues } from './sceneAudioDirector.ts';
 import {
   DEFAULT_CARTOON_LANGUAGE,
   buildScriptLanguageInstruction,
@@ -157,6 +158,22 @@ const EPISODE_PLAN_SCHEMA = {
           voiceStyle: { type: 'string' },
           heightScale: { type: 'number' },
           buildScale: { type: 'number' },
+          appearance: {
+            type: 'object',
+            properties: {
+              faceShape: { type: 'string', enum: ['oval', 'round', 'square', 'heart', 'long'] },
+              hairStyle: { type: 'string', enum: ['short_spiky', 'bob', 'long_wavy', 'ponytail', 'curly', 'bun', 'side_part', 'bald'] },
+              eyeShape: { type: 'string', enum: ['almond', 'round', 'wide', 'sharp', 'droopy'] },
+              eyeColorHex: { type: 'string' },
+              eyebrowShape: { type: 'string', enum: ['soft_arc', 'straight', 'thick_angled', 'raised_thin'] },
+              clothingStyle: { type: 'string', enum: ['tshirt_jeans', 'kurta_pajama', 'jacket_pants', 'dress', 'school_uniform', 'hoodie'] },
+              shoeStyle: { type: 'string', enum: ['sneakers', 'boots', 'sandals', 'loafers'] },
+              shoeColorHex: { type: 'string' },
+              accessories: { type: 'array', items: { type: 'string', enum: ['glasses', 'hat', 'scarf', 'backpack', 'earrings', 'watch', 'headband'] } },
+              headToBodyRatio: { type: 'number' },
+              shoulderWidthRatio: { type: 'number' },
+            },
+          },
           palette: {
             type: 'object',
             properties: {
@@ -213,8 +230,36 @@ const EPISODE_PLAN_SCHEMA = {
           },
           musicMood: { type: 'string' },
           sfxTag: { type: 'string' },
+          environmentSpec: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['indoor', 'outdoor'] },
+              environmentType: { type: 'string', enum: ['village', 'city', 'street', 'house', 'bedroom', 'school', 'classroom', 'office', 'hospital', 'market', 'park', 'forest', 'mountain', 'river', 'beach', 'camp', 'studio_dusk'] },
+              weather: { type: 'string', enum: ['none', 'clouds', 'rain', 'snow', 'fog', 'wind', 'falling_leaves', 'dust_motes'] },
+              lightingTintHex: { type: 'string' },
+              ambientIntensity: { type: 'number' },
+              props: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    kind: { type: 'string' },
+                    positionX: { type: 'number' },
+                    positionY: { type: 'number' },
+                    scale: { type: 'number' },
+                    plane: { type: 'string', enum: ['far', 'mid', 'actors', 'foreground'] },
+                    state: { type: 'string', enum: ['default', 'open', 'closed'] },
+                    tintHex: { type: 'string' },
+                    heldByCharacterId: { type: 'string' },
+                  },
+                  required: ['id', 'kind', 'positionX'],
+                },
+              },
+            },
+          },
         },
-        required: ['title', 'durationSeconds', 'backgroundPreset', 'cameraMove', 'transitionOut', 'actionSummary', 'characters', 'dialogue'],
+        required: ['title', 'durationSeconds', 'backgroundPreset', 'backgroundDescription', 'timeOfDay', 'cameraMove', 'transitionOut', 'actionSummary', 'characters', 'dialogue', 'environmentSpec'],
       },
     },
   },
@@ -259,7 +304,8 @@ function normalizeManifest(
         pantsHex: sanitizeHex(pal.pantsHex, '#334155'),
         accentHex: sanitizeHex(pal.accentHex, '#F59E0B'),
       },
-      rigVersion: 'synfig-rig-v1',
+      // New AI-planned cartoons use the detailed illustrated v2 rig; existing saved v1 manifests remain unchanged.
+      rigVersion: 'synfig-rig-v2',
       ...(typeof obj.characterProfileId === 'string' && obj.characterProfileId.trim()
         ? { characterProfileId: obj.characterProfileId.trim().slice(0, 64) }
         : {}),
@@ -367,16 +413,20 @@ function normalizeManifest(
       transitionDurationSeconds: rawTrans === 'cut' ? 0 : 0.45,
       characters: placements,
       dialogue,
-      musicCues: [
-        {
-          mood,
-          intensity: 0.35,
-          startOffsetSeconds: 0,
-          durationSeconds,
-          sfxTag,
-        },
-      ],
+      musicCues: buildSceneAudioCues({
+        mood,
+        sfxTag,
+        durationSeconds,
+        backgroundDescription: String(obj.backgroundDescription ?? ''),
+        actionSummary: String(obj.actionSummary ?? ''),
+        environmentType: String(((obj.environmentSpec ?? {}) as Record<string, unknown>).environmentType ?? rawBg),
+        weather: String(((obj.environmentSpec ?? {}) as Record<string, unknown>).weather ?? 'none'),
+        timeOfDay,
+        actions: placements.map((placement) => placement.action),
+        dialogue: dialogue.map((line) => ({ text: line.text, emotion: line.emotion })),
+      }),
       actionSummary: String(obj.actionSummary ?? '').slice(0, 320),
+      rigCompilerVersion: 'synfig-rig-v2',
       ...(obj.environmentSpec && typeof obj.environmentSpec === 'object'
         ? { environmentSpec: obj.environmentSpec as SceneSpec['environmentSpec'] }
         : {}),
@@ -477,7 +527,10 @@ export async function planCartoonEpisodeWithAi(
     'Allowed voiceId values: Puck, Charon, Kore, Fenrir, Zephyr.',
     'Allowed musicMood values: upbeat, calm, mysterious, dramatic, comedic, resolution.',
     'Allowed sfxTag values: whoosh, pop, ding, footsteps, applause, chime, thunder, or empty string.',
-    'Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame, place every speaker on stage in their scene, keep character IDs consistent across scenes, and maintain logical facing/spatial continuity from scene to scene.',
+    'VISUAL QUALITY REQUIREMENT: design premium hand-crafted cinematic 2D characters, never primitive stick figures or flat rectangles. Give every recurring character a distinctive, age-appropriate face shape, expressive large eyes, shaped brows, nose, ears, detailed hairstyle, layered clothing with collars/seams/folds/patterns, natural skin/hair/fabric colors, properly proportioned torso, shoulders, elbows, wrists, hands, hips, knees, ankles and shoes. Populate the structured appearance fields (faceShape, hairStyle, eyeShape, eyebrowShape, clothingStyle, shoeStyle, accessories) to match each character story, age, culture and role; do not leave all characters with the same generic design. Keep the same face, outfit, palette, body proportions and accessories in every scene.',
+    'ENVIRONMENT DIRECTION: every scene must describe a specific story-relevant place with foreground, midground and distant background details, natural light, atmospheric depth, ground contact, local architecture, vegetation, weather and meaningful props. For Bangladeshi village stories prefer authentic homesteads, tin/bamboo/mud houses, courtyards, ponds, paddy fields, bamboo groves, banana/palm trees, fences, paths, boats and village market details only when relevant to the scene; do not repeat one generic backdrop.',
+    'Include animals and small environmental life only when the story location and action call for them (for example cows, goats, chickens, ducks, dogs, cats, birds, butterflies or fish); give each a clear story purpose, correct scale, placement and interaction, and do not add random decorative animals.',
+    'Stage scenes like a professional animated film: varied wide/medium/close framing, clear silhouettes, believable character-to-prop interaction, grounded feet, readable expressions and action continuity. Keep positionX between -2.6 and 2.6 so characters stay inside the 16:9 frame, place every speaker on stage in their scene, keep character IDs consistent across scenes, and maintain logical facing/spatial continuity from scene to scene.',
   ].join(' ');
 
   const userPrompt = [

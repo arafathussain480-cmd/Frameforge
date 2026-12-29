@@ -1210,13 +1210,17 @@ function compileArticulatedLimbXml(params: {
 
   const upperShade = deriveShadeHex(params.upperHex, 0.78);
   const lowerShade = deriveShadeHex(params.lowerHex, 0.78);
+
+  // Joint continuity is supplied by the tapered, overlapping illustrated limb assets.
+  // Do not add circular joint caps: they render as detached buttons in the final character silhouette.
+
   const upperVisual = params.upperPartUrl
     ? importImageLayer(`${params.desc}_UpperAsset`, params.upperPartUrl, upperPlacement.scale, upperPlacement.x, upperPlacement.y)
-    : `${rectLayer(`${params.desc}_UpperSeg`, params.upperHex, -halfT, 0.02, halfT, -params.upperLen)}${rectLayer(`${params.desc}_UpperShade`, upperShade, halfT * 0.25, 0.01, halfT, -params.upperLen, 0.42)}${circleLayer(`${params.desc}_JointCap`, params.upperHex, 0, 0, halfT * 1.05)}`;
+    : `${rectLayer(`${params.desc}_UpperSeg`, params.upperHex, -halfT, 0.02, halfT, -params.upperLen)}${rectLayer(`${params.desc}_UpperShade`, upperShade, halfT * 0.25, 0.01, halfT, -params.upperLen, 0.42)}`;
 
   const lowerVisual = params.lowerPartUrl
     ? importImageLayer(`${params.desc}_LowerAsset`, params.lowerPartUrl, lowerPlacement.scale, lowerPlacement.x, lowerPlacement.y)
-    : `${rectLayer(`${params.desc}_LowerSeg`, params.lowerHex, -halfT * 0.9, 0.02, halfT * 0.9, -params.lowerLen)}${rectLayer(`${params.desc}_LowerShade`, lowerShade, halfT * 0.2, 0.01, halfT * 0.9, -params.lowerLen, 0.4)}${circleLayer(`${params.desc}_MidJointCap`, params.lowerHex, 0, 0, halfT * 0.95)}`;
+    : `${rectLayer(`${params.desc}_LowerSeg`, params.lowerHex, -halfT * 0.9, 0.02, halfT * 0.9, -params.lowerLen)}${rectLayer(`${params.desc}_LowerShade`, lowerShade, halfT * 0.2, 0.01, halfT * 0.9, -params.lowerLen, 0.4)}`;
 
   const endVisual = params.endPartUrl
     ? importImageLayer(`${params.desc}_EndAsset`, params.endPartUrl, endPlacement.scale, endPlacement.x, endPlacement.y)

@@ -14,6 +14,7 @@ import {
   PipelineEngine,
   buildStagePlan,
   resolveRunVideoPath,
+  resolveDimensions,
   type PipelineRuntimeDeps,
 } from '../server/orchestration/pipelineEngine.ts';
 import {
@@ -301,6 +302,13 @@ async function run() {
       ],
       { stdio: 'ignore' },
     );
+
+    await test('Selected aspect ratio always wins over a stale mismatched resolution preset', () => {
+      assert.deepEqual(resolveDimensions('9:16', '1280x720'), { resolution: '720x1280', width: 720, height: 1280 });
+      assert.deepEqual(resolveDimensions('16:9', '1080x1920'), { resolution: '1280x720', width: 1280, height: 720 });
+      assert.deepEqual(resolveDimensions('9:16', '1080x1920'), { resolution: '1080x1920', width: 1080, height: 1920 });
+      assert.deepEqual(resolveDimensions('16:9', '1920x1080'), { resolution: '1920x1080', width: 1920, height: 1080 });
+    });
 
     await test('Stage plan adapts dynamically to 2D vs Realistic and selected publishing destinations', () => {
       const storageOnly2d = buildStagePlan('2d_cartoon', []);
