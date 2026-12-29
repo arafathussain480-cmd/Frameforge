@@ -67,7 +67,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends synfig librsvg2-bin ffmpeg xvfb python3 fonts-noto-core
           command -v synfig
           synfig --version || true
-          synfig --importers || true
           rsvg-convert --version || true
           ffmpeg -version | head -n 1 || true
 
