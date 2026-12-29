@@ -1146,7 +1146,7 @@ function compileCharacterRigLayerV2(
   const accessoriesUrl = partUrl('accessories');
 
   const headVisual = (faceUrl ?? headUrl)
-    ? `${hairBackUrl ? importImageLayer(`${rawDesc}_HairBackAsset`, hairBackUrl, 0.72, -0.02, 0.06) : ''}${importImageLayer(`${rawDesc}_HeadAsset`, (faceUrl ?? headUrl)!, 0.68, vg.faceOffsetX, 0)}`
+    ? `${hairBackUrl ? importImageLayer(`${rawDesc}_HairBackAsset`, hairBackUrl, 0.72, -0.02, 0.06) : ''}${importImageLayer(`${rawDesc}_HeadAsset`, (faceUrl ?? headUrl)!, 0.68, vg.faceOffsetX, 0)}${noseUrl ? importImageLayer(`${rawDesc}_NoseAsset`, noseUrl, 0.20, vg.noseX, -0.04) : ''}`
     : `${circleLayer('HairBack', design.palette.hairHex, -0.04, 0.08, 0.36)}${view !== 'profile' && vg.earLeftVisible ? circleLayer('EarL', design.palette.skinHex, -0.32, 0.01, 0.075) : ''}${circleLayer('EarR', design.palette.skinHex, vg.earRightX, 0.01, 0.075)}${circleLayer('Face', design.palette.skinHex, vg.faceOffsetX, 0, 0.33)}${vg.showFace ? `${circleLayer('CheekL', '#FDA4AF', vg.eyeLeftX - 0.02, -0.07, 0.042, 0.28)}${circleLayer('CheekR', '#FDA4AF', vg.eyeRightX + 0.02, -0.07, 0.042, 0.28)}${noseUrl ? importImageLayer('NoseAsset', noseUrl, 0.20, vg.noseX, -0.04) : circleLayer('Nose', design.palette.skinHex, vg.noseX, -0.04, 0.036)}` : ''}`;
 
   const mouthSwitchXml = vg.showFace
