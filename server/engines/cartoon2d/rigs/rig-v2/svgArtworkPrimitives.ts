@@ -397,14 +397,14 @@ export function buildCharacterPartSvg(
     case 'right_upper_arm': {
       const defs = linearGrad(`${gBase}_ua`, p.shirtLight, p.shirtShade, '0%', '0%', '100%', '100%');
       // Curved shoulder-to-elbow silhouette; avoids the old capsule placeholder.
-      const body = `<path d="M256 38 C190 38 150 82 158 150 C164 206 184 270 196 326 Q256 354 316 326 C328 270 348 206 354 150 C362 82 322 38 256 38 Z" fill="url(#${gBase}_ua)" ${stroke}/><path d="M184 116 Q198 190 218 278" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.20"/><path d="M196 326 Q256 348 316 326" fill="none" stroke="${p.shirtShade}" stroke-width="9" stroke-linecap="round" opacity="0.75"/>`;
+      const body = `<path d="M256 -8 C166 -8 126 56 142 154 C152 228 180 322 188 438 Q256 472 324 438 C332 322 360 228 370 154 C386 56 346 -8 256 -8 Z" fill="url(#${gBase}_ua)" ${stroke}/><path d="M174 92 Q186 202 214 344" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.20"/><path d="M188 420 Q256 452 324 420" fill="none" stroke="${p.shirtShade}" stroke-width="9" stroke-linecap="round" opacity="0.75"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_forearm':
     case 'right_forearm': {
       const defs = linearGrad(`${gBase}_fa`, p.skinLight, p.skinShade, '0%', '0%', '100%', '100%');
       // Exposed forearm skin is separate from the shirt sleeve.
-      const body = `<path d="M256 38 C190 38 158 76 166 142 C174 210 198 292 210 424 Q256 454 302 424 C314 292 338 210 346 142 C354 76 322 38 256 38 Z" fill="url(#${gBase}_fa)" ${stroke}/><path d="M190 130 Q204 226 226 362" fill="none" stroke="${p.skinLight}" stroke-width="9" stroke-linecap="round" opacity="0.34"/><path d="M210 424 Q256 442 302 424" fill="none" stroke="${p.skinDeep}" stroke-width="7" stroke-linecap="round" opacity="0.55"/>`;
+      const body = `<path d="M256 -10 C180 -10 146 58 160 152 C174 250 194 354 204 482 Q256 510 308 482 C318 354 338 250 352 152 C366 58 332 -10 256 -10 Z" fill="url(#${gBase}_fa)" ${stroke}/><path d="M184 104 Q198 240 222 410" fill="none" stroke="${p.skinLight}" stroke-width="9" stroke-linecap="round" opacity="0.34"/><path d="M204 468 Q256 496 308 468" fill="none" stroke="${p.skinDeep}" stroke-width="7" stroke-linecap="round" opacity="0.55"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_hand':
@@ -417,13 +417,13 @@ export function buildCharacterPartSvg(
     case 'left_thigh':
     case 'right_thigh': {
       const defs = linearGrad(`${gBase}_th`, p.pantsLight, p.pantsShade, '0%', '0%', '100%', '100%');
-      const body = `<rect x="164" y="42" width="184" height="428" rx="92" fill="url(#${gBase}_th)" ${stroke}/><path d="M202 108 V398" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.15"/>`;
+      const body = `<path d="M154 0 C130 42 136 144 162 242 C176 292 176 410 196 494 Q256 520 316 494 C336 410 336 292 350 242 C376 144 382 42 358 0 Q256 -18 154 0 Z" fill="url(#${gBase}_th)" ${stroke}/><path d="M184 70 Q178 224 218 432" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.15"/><path d="M196 482 Q256 506 316 482" fill="none" stroke="${p.pantsShade}" stroke-width="8" opacity="0.62"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_shin':
     case 'right_shin': {
       const defs = linearGrad(`${gBase}_sn`, p.pantsLight, p.pantsShade, '0%', '0%', '100%', '100%');
-      const body = `<path d="M174 44 Q256 26 338 44 L318 440 Q256 462 194 440 Z" fill="url(#${gBase}_sn)" ${stroke}/><path d="M188 416 Q256 432 324 416" fill="none" stroke="${p.pantsShade}" stroke-width="12" stroke-linecap="round"/>`;
+      const body = `<path d="M164 0 Q256 -18 348 0 C374 76 352 178 330 260 C318 324 322 430 302 500 Q256 520 210 500 C190 430 194 324 182 260 C160 178 138 76 164 0 Z" fill="url(#${gBase}_sn)" ${stroke}/><path d="M184 76 Q198 210 222 414" fill="none" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round" opacity="0.14"/><path d="M210 482 Q256 502 302 482" fill="none" stroke="${p.pantsShade}" stroke-width="12" stroke-linecap="round"/>`;
       return wrapSvg(part, 512, 512, defs, body, { part, view });
     }
     case 'left_foot':
