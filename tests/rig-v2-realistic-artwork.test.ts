@@ -124,7 +124,7 @@ async function main() {
     const alternatePack = materializeCharacterAssetPack({ design: alternate, cacheRootDir: tmp });
     const alternateFront = alternatePack.manifest.views.front as Record<string, string>;
     assert.match(fs.readFileSync(alternateFront.eyes, 'utf8'), /ellipse/);
-    assert.match(fs.readFileSync(alternateFront.clothing, 'utf8'), /M188 130/);
+    assert.match(fs.readFileSync(alternateFront.torso, 'utf8'), /M118 76|M226 114/, 'Hoodie torso must include its body and drawstrings');
     assert.match(fs.readFileSync(alternateFront.left_foot, 'utf8'), /M155 70/);
 
     const scene = makeScene();
