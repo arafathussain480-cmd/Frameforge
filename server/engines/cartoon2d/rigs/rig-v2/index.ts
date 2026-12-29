@@ -98,20 +98,41 @@ function svg(part: string, view: CharacterViewAngle, design: CharacterDesign): s
     case 'hair_front':
       art = hairShape.front ? `<path d="${hairShape.front}" fill="${hair}" stroke="${deriveShadeHex(hair,.72)}" stroke-width="9" stroke-linejoin="round"/><path d="M165 90 Q230 38 300 70" fill="none" stroke="${hairLight}" stroke-width="10" opacity=".52"/><path d="M205 165 Q190 190 178 215 M300 155 Q320 180 334 205" fill="none" stroke="${hairLight}" stroke-width="6" opacity=".45"/>` : '';
       break;
-    case 'eyes':
-      art = back ? '' : `
-        <path d="${side ? 'M265 210 Q320 172 352 214 Q320 254 270 230Z' : 'M130 205 Q180 160 226 205 Q180 252 130 205Z'}" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>
-        ${side ? '' : '<path d="M282 205 Q330 176 375 207 Q337 242 285 226Z" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>'}
-        <path d="M144 202 Q180 174 215 201" fill="none" stroke="${hair}" stroke-width="8" stroke-linecap="round"/>
-        ${side ? '' : '<path d="M294 202 Q333 174 366 203" fill="none" stroke="#513A31" stroke-width="7" stroke-linecap="round"/>'}
-      `;
+    case 'eyes': {
+      const eyeShapeSvg = (cx: number): string => {
+        const left = cx - 48;
+        const right = cx + 48;
+        if (ap.eyeShape === 'round') {
+          return '<ellipse cx="' + cx + '" cy="207" rx="39" ry="48" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>';
+        }
+        if (ap.eyeShape === 'wide') {
+          return '<path d="M' + left + ' 205Q' + cx + ' 135 ' + right + ' 205Q' + cx + ' 270 ' + left + ' 205Z" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>';
+        }
+        if (ap.eyeShape === 'sharp') {
+          return '<path d="M' + left + ' 207Q' + (cx - 8) + ' 160 ' + right + ' 198Q' + (cx + 10) + ' 235 ' + left + ' 207Z" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>';
+        }
+        if (ap.eyeShape === 'droopy') {
+          return '<path d="M' + left + ' 202Q' + cx + ' 165 ' + right + ' 214Q' + cx + ' 255 ' + left + ' 202Z" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>';
+        }
+        return '<path d="M' + left + ' 205Q' + cx + ' 160 ' + right + ' 205Q' + cx + ' 252 ' + left + ' 205Z" fill="#FFFDF8" stroke="#513A31" stroke-width="7"/>';
+      };
+      art = back ? '' : eyeShapeSvg(side ? 315 : 180) + (side ? '' : eyeShapeSvg(333));
       break;
+    }
     case 'eyelids':
       art = back ? '' : '<path d="M128 205 Q180 160 228 205 M282 205 Q330 160 378 205" fill="none" stroke="#513A31" stroke-width="8" stroke-linecap="round"/>';
       break;
-    case 'eyebrows':
-      art = back ? '' : `<path d="M132 160 Q178 135 224 160 M282 160 Q330 135 374 160" fill="none" stroke="${hair}" stroke-width="${ap.eyebrowShape === 'thick_angled' ? 16 : 11}" stroke-linecap="round"/>`;
+    case 'eyebrows': {
+      const brow = ap.eyebrowShape === 'straight'
+        ? 'M132 158L224 158 M282 158L374 158'
+        : ap.eyebrowShape === 'raised_thin'
+          ? 'M132 166Q178 118 224 150 M282 150Q330 118 374 166'
+          : ap.eyebrowShape === 'thick_angled'
+            ? 'M132 166L224 140 M282 140L374 166'
+            : 'M132 160Q178 132 224 160 M282 160Q330 132 374 160';
+      art = back ? '' : '<path d="' + brow + '" fill="none" stroke="' + hair + '" stroke-width="' + (ap.eyebrowShape === 'thick_angled' ? 16 : 10) + '" stroke-linecap="round"/>';
       break;
+    }
     case 'nose':
       art = back ? '' : `<path d="${side ? 'M285 215 Q355 260 315 292' : 'M256 220 Q235 265 256 278 Q270 286 285 275'}" fill="none" stroke="${shadow}" stroke-width="9" stroke-linecap="round"/><ellipse cx="${side ? 315 : 266}" cy="282" rx="10" ry="6" fill="${shadow}" opacity=".45"/>`;
       break;
