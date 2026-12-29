@@ -333,7 +333,9 @@ export function buildCharacterPartSvg(
         `<circle cx="${cx + irisOffsetX - 7}" cy="${cy - 8}" r="7.5" fill="#FFFFFF"/>` +
         `<circle cx="${cx + irisOffsetX + 8}" cy="${cy + 9}" r="3.5" fill="#FFFFFF" opacity="0.82"/>` +
         `<path d="M${cx - rx + 8} ${cy + ry * 0.58} Q${cx} ${cy + ry * 0.88} ${cx + rx - 8} ${cy + ry * 0.58}" fill="none" stroke="${p.eyeLight}" stroke-width="3" opacity="0.32" stroke-linecap="round"/>` +
-        `<path d="M${cx - rx - 3} ${cy - 6} Q${cx} ${cy - ry - 10} ${cx + rx + 4} ${cy - 4}" fill="none" stroke="${p.ink}" stroke-width="9" stroke-linecap="round"/>`;
+        `<path d="M${cx - rx - 3} ${cy - 6} Q${cx} ${cy - ry - 10} ${cx + rx + 4} ${cy - 4}" fill="none" stroke="${p.ink}" stroke-width="9" stroke-linecap="round"/>` +
+        `<path d="M${cx - rx + 5} ${cy + ry * 0.70} Q${cx} ${cy + ry + 7} ${cx + rx - 5} ${cy + ry * 0.70}" fill="none" stroke="${p.skinShade}" stroke-width="4" stroke-linecap="round" opacity="0.72"/>` +
+        `<path d="M${cx - rx + 2} ${cy - ry * 0.70} l-10 -9 M${cx - rx + 10} ${cy - ry * 0.86} l-5 -11 M${cx + rx - 2} ${cy - ry * 0.70} l10 -9" fill="none" stroke="${p.ink}" stroke-width="3.5" stroke-linecap="round"/>`;
       const body =
         view === 'profile'
           ? eyeOne(294 + sx, 250, 8)
