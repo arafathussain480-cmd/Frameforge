@@ -92,7 +92,7 @@ jobs:
                 if (!s) continue;
                 console.log('--- SUITE', k, 'xmlValid=' + s.allXmlValid, 'synfigOK=' + s.allSynfigParsedAndRendered, 'err=' + s.error);
                 for (const sc of s.scenes) {
-                  console.log(' ', sc.sceneId, 'exit=' + sc.synfigExitCode, 'frames=' + sc.renderedFrameCount, 'differ=' + sc.framesDiffer, 'err=' + (sc.error || 'none'));
+                  console.log(' ', sc.sceneId, 'exit=' + sc.synfigExitCode, 'frames=' + sc.renderedFrameCount, 'differ=' + sc.framesDiffer, 'overscanSafe=' + (sc.staticChecks?.overscanAllSafe ?? 'n/a'), 'err=' + (sc.error || 'none'));
                   if (sc.synfigErrorTail) console.log('   synfig tail:\\n' + sc.synfigErrorTail);
                 }
                 if (s.episodeQuality) {
