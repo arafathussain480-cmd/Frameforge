@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { MediaStorageAdapter } from '../../../storage/types.ts';
 import { queryDb } from '../../../db/client.ts';
-import type { CharacterDesign, CharacterViewAngle } from '../types.ts';
+import type { CharacterDesign, CharacterExpression, CharacterViewAngle, MouthViseme } from '../types.ts';
 import { computeCharacterIdentityHash, type CharacterBodyPart } from '../rigs/rig-v2/characterRigSchema.ts';
 import { saveCartoonArtworkToLibrary } from './cartoonArtworkLibrary.ts';
 
@@ -109,6 +109,68 @@ export function buildCharacterPartPrompt(character: CharacterDesign, part: Chara
     'Match the same polished hand-painted Bangladeshi family-animation style and material finish as the supplied character reference. Transparent background, centered, full component visible, clean antialiased silhouette.',
     'No other body parts, no extra limbs, no duplicate component, no scenery, no floor, no shadow, no text, no labels, no watermark, strictly 2D illustration, not 3D and not photorealistic.',
   ].join(' ').slice(0, 11_500);
+}
+
+
+export function buildCharacterExpressionPrompt(
+  character: CharacterDesign,
+  expression: CharacterExpression,
+  layer: 'eyebrows' | 'eyelids' | 'mouth',
+): string {
+  const palette = character.palette;
+  const appearance = character.appearance ?? {};
+  const expressionDetail: Record<CharacterExpression, string> = {
+    neutral: 'calm neutral expression',
+    happy: 'warm genuine happy expression',
+    sad: 'subtle sadness with inner brows raised',
+    angry: 'controlled anger with brows lowered',
+    surprised: 'surprised expression with raised brows',
+    afraid: 'fearful expression with tense brows',
+    confused: 'puzzled expression with asymmetrical brows',
+    excited: 'bright excited expression',
+    thinking: 'thoughtful expression with gently furrowed brows',
+  };
+  const layerDetail = {
+    eyebrows: 'only the two eyebrows, no eyes, no face, no hair',
+    eyelids: 'only the paired upper and lower eyelid artwork, no eyeballs and no face',
+    mouth: 'only the mouth and lips, no nose, no face and no teeth outside the mouth area',
+  }[layer];
+  return [
+    'Create one isolated transparent PNG facial rig overlay for an existing 2D animated character.',
+    `Character: ${character.name}, ${character.role}. Identity: ${character.description}.`,
+    `Hair: ${appearance.hairStyle ?? 'match reference'}; face: ${appearance.faceShape ?? 'match reference'}.`,
+    `Skin palette ${palette.skinHex}; hair palette ${palette.hairHex}; accent ${palette.accentHex}.`,
+    `Expression: ${expressionDetail[expression]}.`,
+    `Required layer: ${layerDetail}.`,
+    'Use the supplied full-body character reference as the identity and art-style source. Preserve exact character design, proportions, linework, painted texture and colors.',
+    'Centered facial overlay on a transparent background, clean antialiased edges, no other body parts, no scenery, no text, no watermark. High-quality cinematic 2D family animation, never 3D or photorealistic.',
+  ].join(' ').slice(0, 11500);
+}
+
+export function buildCharacterVisemePrompt(
+  character: CharacterDesign,
+  viseme: MouthViseme,
+): string {
+  const palette = character.palette;
+  const mouthShape: Record<MouthViseme, string> = {
+    closed: 'lips gently closed, no gap',
+    mbp: 'lips firmly pressed together for M B P sounds',
+    fv: 'upper teeth lightly touching lower lip for F and V sounds',
+    oo: 'small rounded forward O mouth',
+    oh: 'medium open rounded O mouth',
+    ee: 'wide horizontal E smile mouth',
+    wide: 'wide open horizontal speaking mouth',
+    ah: 'vertically open A mouth with visible tongue and upper teeth',
+  };
+  return [
+    'Create exactly one isolated mouth viseme sprite for a professional 2D animated character.',
+    `Character: ${character.name}; identity description: ${character.description}.`,
+    `Skin ${palette.skinHex}, hair ${palette.hairHex}, accent ${palette.accentHex}.`,
+    `Required phoneme mouth pose: ${viseme} — ${mouthShape[viseme]}.`,
+    'Use the supplied full-body character reference to match the exact face style, skin tone, lip color, line weight and painted finish.',
+    'Only the mouth artwork, centered and aligned for a front-facing face; transparent background, crisp antialiased alpha edge.',
+    'No full face, no nose, no eyes, no head, no text, no labels, no watermark. Cinematic hand-painted 2D animation, never 3D or photorealistic.',
+  ].join(' ').slice(0, 11500);
 }
 
 export async function restoreFullCharacterReference(
