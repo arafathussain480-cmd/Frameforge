@@ -471,7 +471,9 @@ export class CartoonAssetPipeline {
       const viewPartUrls: Partial<Record<CharacterViewAngle, Record<string, string>>> = {
         three_quarter: { ...partUrls },
       };
-      for (const view of ALL_CHARACTER_VIEWS) {
+      // Generate only camera views used by this episode; unused turnarounds waste GPU quota.
+      const requiredCharacterViews = collectViewsForCharacter(character.id, character.preferredView);
+      for (const view of requiredCharacterViews) {
         if (view === 'three_quarter') continue;
         const viewPartDir = path.join(characterDir, 'views', view);
         const viewAssets: Record<string, string> = {};
