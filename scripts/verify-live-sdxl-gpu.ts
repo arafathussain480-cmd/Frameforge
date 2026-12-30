@@ -69,7 +69,7 @@ const part = await generateAndSave('character-head-cutout', {
   negativePrompt: 'different person, vector icon, flat geometric shape, background, text, watermark, extra head',
   width: 1024, height: 1024, characterId: 'verification-character',
   characterIdentityKey: identity, characterPart: 'head',
-  referenceImageUrls: [`https://invalid-placeholder.invalid`],
+  referenceImageUrls: [reference.imageUrl],
 }, true).catch(async (error) => {
   // The worker's identity-conditioning reference URL must be the actual HTTPS image URL.
   throw error;
