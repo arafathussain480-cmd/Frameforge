@@ -49,7 +49,7 @@ async function generateAndSave(name: string, request: Parameters<typeof provider
     throw new Error(`${name}: transparent character-part PNG required; received PNG color type ${colorType}.`);
   }
   await fs.writeFile(path.join(out, `${name}.png`), bytes);
-  return { name, width, height, colorType, bytes: bytes.length, sha256: result.sha256, costUsd: result.costUsd };
+  return { name, width, height, colorType, bytes: bytes.length, sha256: result.sha256, costUsd: result.costUsd, imageUrl: result.imageUrl };
 }
 
 const identity = 'frameforge-sdxl-gpu-verification-character-v1';
