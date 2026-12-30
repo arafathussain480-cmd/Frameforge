@@ -1,0 +1,52 @@
+name: SDXL Worker Live Health
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/sdxl-worker-live-health.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdxl-worker-live-health
+  cancel-in-progress: true
+
+jobs:
+  worker-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify protected worker configuration
+        env:
+          SDXL_WORKER_URL: ${{ secrets.SDXL_WORKER_URL }}
+          SDXL_WORKER_TOKEN: ${{ secrets.SDXL_WORKER_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$SDXL_WORKER_URL" || { echo "SDXL_WORKER_URL secret is missing"; exit 1; }
+          test -n "$SDXL_WORKER_TOKEN" || { echo "SDXL_WORKER_TOKEN secret is missing"; exit 1; }
+          case "$SDXL_WORKER_URL" in https://*) ;; *) echo "Worker URL must use HTTPS"; exit 1;; esac
+          curl --fail --silent --show-error --max-time 25 \
+            -H "Authorization: Bearer $SDXL_WORKER_TOKEN" \
+            "$SDXL_WORKER_URL/health" -o worker-health.json
+          python - <<'PY'
+          import json
+          with open("worker-health.json", encoding="utf-8") as f:
+              health = json.load(f)
+          if health.get("ready") is not True:
+              raise SystemExit("SDXL worker is reachable but not READY")
+          if health.get("provider") != "sdxl-comfyui":
+              raise SystemExit("Unexpected SDXL provider")
+          if health.get("model") != "sdxl-base-1.0":
+              raise SystemExit("Unexpected SDXL model")
+          if health.get("paidFallbackEnabled") is not False:
+              raise SystemExit("Paid fallback policy check failed")
+          if health.get("fluxEnabled") is not False:
+              raise SystemExit("FLUX policy check failed")
+          print("SDXL WORKER READY")
+          print("GPU:", health.get("gpu", "not reported"))
+          print("VRAM MB:", health.get("vramMb", "not reported"))
+          print("Checkpoint:", health.get("checkpointAvailable"))
+          print("Public image delivery:", health.get("publicImageDeliveryConfigured"))
+          PY
