@@ -1,108 +1,90 @@
 # SDXL artwork worker contract
 
-FrameForge's cartoon artwork path uses a self-hosted SDXL worker, not a paid hosted image API.
+FrameForge's 2D cartoon artwork pipeline uses a self-hosted SDXL Base 1.0 worker through ComfyUI. It does not call a paid hosted image API.
 
-## Runtime policy
+## Runtime and safety policy
 
-- Model: SDXL Base 1.0 with a separately selected, license-checked 2D cartoon LoRA.
-- Runtime: ComfyUI on an available self-hosted GPU session (initial target: NVIDIA T4 16 GB).
+- Model: SDXL Base 1.0.
+- Runtime: ComfyUI on an available self-hosted GPU session (T4 is the current target).
 - Paid fallback: disabled.
-- FLUX: disabled for cartoon artwork.
-- The existing voice provider and realistic-cinematic mode are outside this integration.
+- FLUX: disabled for 2D cartoon production.
+- Voice generation and the separate realistic-cinematic mode are outside this integration.
+- The worker reports a generation cost of $0; GPU availability is temporary and is not guaranteed.
 
 ## Worker configuration
 
-Construct `SdxlArtworkProvider` with a worker base URL and optional bearer token. The worker URL is expected to be an HTTPS endpoint. Do not commit session URLs or tokens; Colab tunnel URLs are temporary and should be supplied by deployment configuration.
+The render runner reads these deployment secrets/environment variables:
 
-## HTTP contract
+- `SDXL_WORKER_URL`: current HTTPS worker/tunnel URL.
+- `SDXL_WORKER_TOKEN`: bearer token shared with the worker.
+- `SDXL_WORKER_TIMEOUT_MS`: render-side request timeout.
 
-### Health
+The Kaggle notebook starts ComfyUI and the FastAPI worker. The worker process also requires:
 
-`GET /health`
+- `COMFYUI_URL`: normally `http://127.0.0.1:8188`.
+- `SDXL_WORKER_TOKEN`: long random bearer token.
+- `SDXL_PUBLIC_BASE_URL`: public HTTPS tunnel URL used for signed image delivery.
+- `SDXL_IMAGE_SIGNING_SECRET`: independent signing secret.
+- `SDXL_CHECKPOINT`: defaults to `sd_xl_base_1.0.safetensors`.
 
-Expected JSON:
+Never commit tokens, signing secrets, or temporary tunnel URLs. Update the GitHub `SDXL_WORKER_URL` secret whenever the Kaggle quick-tunnel URL changes.
 
-```json
-{
-  "ready": true,
-  "gpu": "NVIDIA T4",
-  "vramMb": 15360
-}
-```
+## Health and compatibility gate
 
-### Generate
+`GET /health` reports readiness, GPU/checkpoint information, and policy/build fields. Strict rendering requires all of the following:
 
-`POST /v1/artwork/generate`
-
-The client sends a JSON request containing `requestId`, `kind`, `prompt`, optional `negativePrompt`, dimensions, seed, scene/character identifiers, reference image URLs, and fixed policy fields:
-
-- `model: "sdxl-base-1.0"`
+- `ready: true`
 - `provider: "sdxl-comfyui"`
-- `allowPaidFallback: false`
-- `allowFlux: false`
+- `model: "sdxl-base-1.0"`
+- `workerBuild: "cutout-rgba-v2"`
+- `cutoutFormatVersion: 2`
+- `backgroundRemovalAvailable: true`
+- `paidFallbackEnabled: false`
+- `fluxEnabled: false`
 
-Expected response:
+The render runner checks this before artwork generation. An unavailable, unhealthy, or outdated worker stops the render before generation starts.
 
-```json
-{
-  "status": "completed",
-  "provider": "sdxl-comfyui",
-  "model": "sdxl-base-1.0",
-  "requestId": "stable-request-id",
-  "imageUrl": "https://assets.example/generated/image.png",
-  "width": 1024,
-  "height": 1024,
-  "seed": 123456,
-  "sha256": "64-character-lowercase-hex-checksum",
-  "costUsd": 0
-}
-```
+## Artwork generation contract
 
-The client rejects incomplete responses, non-HTTPS image URLs, mismatched provider/model/request IDs, and any non-zero reported cost.
+`POST /v1/artwork/generate` accepts the supported artwork kinds:
 
-## Integration boundary
+- `character_reference`
+- `character_pose`
+- `character_part`
+- `character_expression`
+- `environment_background`
+- `story_prop`
 
-This is the provider-client foundation only. It does not yet convert a single generated image into the separated character body-part, expression, viseme, and five-layer environment assets required by Synfig Rig V2. The worker service, layer extraction/segmentation, storage handoff, pipeline integration, and real MP4 quality gate must be completed before this can be called production-ready.
+Requests are fixed to `provider: "sdxl-comfyui"`, `model: "sdxl-base-1.0"`, `allowPaidFallback: false`, and `allowFlux: false`. The worker rejects requests that violate this policy. Character artwork is processed by the local background-removal runtime and must return a PNG with real transparent pixels. Reference-image conditioning is supported for identity and view consistency.
 
+## Rig V2 pipeline integration
 
-## Self-hosted worker service (implemented foundation)
+The Rig V2 asset pipeline can generate and cache:
 
-The first runnable worker bridge is in `worker/sdxl_worker/`. It exposes the same health and generation routes consumed by `SdxlArtworkProvider` and submits a fixed SDXL Base workflow to an already-running ComfyUI instance.
+- A full-body transparent character identity reference.
+- Transparent character turnaround references for the camera views required by the episode.
+- The 26 articulated character body-part PNG assets for each required view.
+- Requested facial-expression overlays and all eight mouth visemes.
+- A scene-specific SDXL environment background image.
 
-### Required environment
+The existing Synfig Rig V2, motion, timing, camera, lip-sync, and FFmpeg assembly systems remain responsible for animation and video assembly. SDXL supplies artwork; it does not replace the animation engine.
 
-- `COMFYUI_URL`: ComfyUI API URL, normally `http://127.0.0.1:8188`.
-- `SDXL_WORKER_TOKEN`: long random bearer token; required for generation.
-- `SDXL_PUBLIC_BASE_URL`: public HTTPS tunnel URL for this worker.
-- `SDXL_IMAGE_SIGNING_SECRET`: independent long random secret used to sign temporary image URLs.
-- `SDXL_CHECKPOINT`: installed ComfyUI checkpoint filename; defaults to `sd_xl_base_1.0.safetensors`.
-- Optional: `SDXL_OUTPUT_DIR`, `COMFY_TIMEOUT_SECONDS`, `COMFY_POLL_INTERVAL_SECONDS`.
+## Strict production mode
 
-Install `worker/sdxl_worker/requirements.txt`, start ComfyUI with the configured SDXL checkpoint, then run:
+The GitHub Actions render workflow sets `REQUIRE_SDXL_ARTWORK=true`.
 
-```bash
-uvicorn app:app --host 0.0.0.0 --port 8099
-```
+In this mode:
 
-Run from `worker/sdxl_worker`. Expose port 8099 through an HTTPS tunnel and set that exact URL as `SDXL_PUBLIC_BASE_URL`. Configure the FrameForge client with the same public URL and bearer token. Never commit tokens or temporary tunnel URLs.
+- The worker must pass the live compatibility gate before generation.
+- Missing or invalid transparent character references, body parts, required views, expression layers, or visemes fail episode preparation. Procedural SVG character fallback is rejected.
+- Each scene must have a verified SDXL environment image. The strict branch uses that image as the environment background and does not materialize or restore the legacy procedural SVG sky/mid/ground/foreground planes.
+- A failed SDXL environment request is fatal in strict mode; the non-strict procedural environment fallback is not accepted.
+- Paid APIs and FLUX remain disabled.
 
-### Safety and current limits
+Outside strict mode, legacy procedural assets may still be used for development/compatibility. Do not interpret a non-strict render as proof that the SDXL-only production path passed.
 
-- Worker rejects requests that enable paid fallback or FLUX.
-- It verifies the SDXL checkpoint exists before accepting generation.
-- Generated PNGs are returned through expiring HMAC-signed HTTPS URLs; the ComfyUI API itself is not exposed publicly.
-- Reference-image conditioning is explicitly rejected in this first worker version rather than silently ignored.
-- The worker currently creates a single flat SDXL image. It does **not** yet produce separated riggable character parts, expression/viseme assets, or layered environments. It also requires a live GPU/ComfyUI session and is not a guaranteed always-on free service.
-- This worker has not yet been deployed to a GPU session or verified with a real generated image. Do not treat it as production artwork until a real image and a complete rendered MP4 pass the visual quality gate.
+## Background and production limitations
 
+An SDXL environment background is currently a single generated image, not a true independently generated five-layer parallax environment. Synfig supplies the existing rigging and animation; this integration does not claim automatic depth segmentation of the SDXL background.
 
-## Pipeline integration (opt-in)
-
-The Rig V2 asset pipeline now accepts an optional `SdxlArtworkProvider`. The orchestration layer configures it only when both runtime variables are present:
-
-- `SDXL_WORKER_URL`: HTTPS base URL of the currently running SDXL worker.
-- `SDXL_WORKER_TOKEN`: the worker bearer token (store only in deployment secrets; never commit it).
-
-When configured, the pipeline generates a scene-specific 1024×1024 environment image and uses it as the environment **far plane**. The existing procedural sky, mid, ground, and foreground planes remain in place. The image is cached locally by prompt hash. If the worker is not configured or generation/download/PNG validation fails, the existing procedural environment remains the fallback; episode preparation does not fail solely because the temporary GPU worker is offline.
-
-This first integration is deliberately limited to environment backgrounds. It does not yet generate identity-consistent characters, riggable body parts, expressions, visemes, or story props. The SDXL worker's temporary Colab tunnel must remain online during generation. The current 1024×1024 worker output is placed into the Synfig environment far-plane import and is not a true five-layer SDXL scene.
+The worker needs an active Kaggle GPU/ComfyUI session during generation. It is not an always-on service. A passing code gate or worker health check alone does not establish production readiness: the strict worker health check, a real SDXL render, MP4 inspection, and the visual/technical QA gate must all pass before the cartoon pipeline is called production-ready.
