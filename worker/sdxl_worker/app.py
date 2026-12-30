@@ -247,7 +247,7 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
             raise HTTPException(status_code=502, detail=f"ComfyUI generation failed: {type(exc).__name__}") from exc
     # Full-character references and isolated articulated-part requests must be transparent cutouts.
     # Fail closed if the local open-source segmentation runtime is absent.
-    if req.kind in {"character_reference", "character_part"} and not cached_background_removed:
+    if req.kind in {"character_reference", "character_part", "character_expression"} and not cached_background_removed:
         if remove_background is None:
             raise HTTPException(status_code=503, detail="Local background-removal runtime is not installed; character cutout generation is paused")
         try:
