@@ -166,12 +166,22 @@ export class SdxlArtworkProvider {
     }
   }
 
-  async checkHealth(): Promise<{ ready: boolean; gpu?: string; vramMb?: number }> {
-    const result = await this.request<{ ready?: boolean; gpu?: string; vramMb?: number }>('/health', {
-      method: 'GET',
-    });
+  async checkHealth(): Promise<{ ready: boolean; compatible: boolean; workerBuild?: string; gpu?: string; vramMb?: number }> {
+    const result = await this.request<{
+      ready?: boolean;
+      workerBuild?: string;
+      cutoutFormatVersion?: number;
+      backgroundRemovalAvailable?: boolean;
+      gpu?: string;
+      vramMb?: number;
+    }>('/health', { method: 'GET' });
+    const compatible = result.cutoutFormatVersion === 2 &&
+      result.backgroundRemovalAvailable === true &&
+      result.workerBuild === 'cutout-rgba-v2';
     return {
-      ready: result.ready === true,
+      ready: result.ready === true && compatible,
+      compatible,
+      ...(typeof result.workerBuild === 'string' ? { workerBuild: result.workerBuild } : {}),
       ...(typeof result.gpu === 'string' ? { gpu: result.gpu } : {}),
       ...(Number.isFinite(result.vramMb) ? { vramMb: Number(result.vramMb) } : {}),
     };
