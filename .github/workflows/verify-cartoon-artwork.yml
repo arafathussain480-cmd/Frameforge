@@ -5,6 +5,7 @@ on:
     branches: [main, feat/full-character-artwork-library]
     paths:
       - "server/engines/cartoon2d/**"
+      - "worker/sdxl_worker/**"
       - "server/db/migrations/007_cartoon_artwork_library.sql"
       - "tests/cloudinary-artwork-library.test.ts"
       - "tests/character-artwork-library.test.ts"
@@ -52,6 +53,8 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Validate SDXL worker Python syntax
+        run: python -m py_compile worker/sdxl_worker/app.py
       - name: Install SVG rasterizer and FFmpeg
         run: |
           sudo apt-get update -y
