@@ -32,8 +32,8 @@ export function buildFullCharacterReferencePrompt(character: CharacterDesign): s
     `Character name: ${character.name}. Role: ${character.role}.`,
     `Character description: ${description}`,
     `Color identity: skin ${palette.skinHex}, hair ${palette.hairHex}, shirt ${palette.shirtHex}, trousers ${palette.pantsHex}, accent ${palette.accentHex}.`,
-    'Plain unobtrusive warm neutral background for easy compositing. Strictly 2D illustration, not 3D, not photorealistic.',
-    'No text, no labels, no watermark, no extra people, no duplicate limbs, no props covering the body.',
+    'Transparent background with a clean isolated alpha cutout; no floor, no cast shadow, no scenery, no backdrop. Strictly 2D illustration, not 3D, not photorealistic.',
+    'No text, no labels, no watermark, no extra people, no duplicate limbs, no props covering the body. Preserve fine hair, clothing edges and fingers against transparency.',
   ].join(' ').slice(0, 11_500);
 }
 

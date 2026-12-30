@@ -2,11 +2,13 @@ name: Verify Rig V2 Cartoon Artwork
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feat/full-character-artwork-library]
     paths:
       - "server/engines/cartoon2d/**"
+      - "worker/sdxl_worker/**"
       - "server/db/migrations/007_cartoon_artwork_library.sql"
       - "tests/cloudinary-artwork-library.test.ts"
+      - "tests/character-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
@@ -20,6 +22,7 @@ on:
     branches: [fix/phase3-environment-engine]
     paths:
       - "server/engines/cartoon2d/**"
+      - "worker/sdxl_worker/**"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
@@ -51,6 +54,8 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Validate SDXL worker Python syntax
+        run: python -m py_compile worker/sdxl_worker/app.py
       - name: Install SVG rasterizer and FFmpeg
         run: |
           sudo apt-get update -y
@@ -59,6 +64,8 @@ jobs:
         run: npm run lint
       - name: Cloudinary reusable artwork library regression
         run: node --import tsx tests/cloudinary-artwork-library.test.ts
+      - name: Transparent character cutout validation
+        run: node --import tsx tests/character-artwork-library.test.ts
       - name: Rig V2 detailed artwork and renderer integration
         run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
       - name: Story-aware cinematic audio regression

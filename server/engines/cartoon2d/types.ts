@@ -202,6 +202,11 @@ export interface CharacterRigAssetPack {
   fullBodyImagePath?: string;
   fullBodyImageUrl?: string;
   fullBodyChecksumSha256?: string;
+  /** True only when the cached PNG was decoded and transparent pixels were verified. */
+  fullBodyHasTransparentPixels?: boolean;
+  /** Set only when full-body PNG alpha pixels were verified; safe candidate for cutout animation. */
+  fullBodyCutoutImagePath?: string;
+  fullBodyCutoutImageUrl?: string;
 }
 
 export interface EnvironmentPropSpec {

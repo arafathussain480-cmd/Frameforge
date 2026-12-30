@@ -13,6 +13,7 @@ import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
+import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -360,8 +361,17 @@ export class CartoonAssetPipeline {
           assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
       }
+      const fullBodyHasTransparentPixels = fullBodyReady && hasTransparentPngPixels(fs.readFileSync(fullBodyPath));
       if (fullBodyReady) {
-        character.rigAssetPack = { ...(character.rigAssetPack ?? {}), fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}) };
+        character.rigAssetPack = {
+          ...(character.rigAssetPack ?? {}),
+          fullBodyImagePath: fullBodyPath,
+          ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+          ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+          fullBodyHasTransparentPixels,
+          fullBodyCutoutImagePath: fullBodyHasTransparentPixels ? fullBodyPath : undefined,
+          fullBodyCutoutImageUrl: fullBodyHasTransparentPixels ? fullBodyUrl : undefined,
+        };
       }
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       const requestedViews = collectViewsForCharacter(character.id, character.preferredView);
@@ -376,7 +386,16 @@ export class CartoonAssetPipeline {
           views: rasterizedCached.views,
           expressions: cachedManifest.expressions,
           visemes: rasterizedCached.visemes,
-          ...(fullBodyReady ? { fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}) } : {}),
+          ...(fullBodyReady ? {
+            fullBodyImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+            ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+            fullBodyHasTransparentPixels,
+            ...(fullBodyHasTransparentPixels ? {
+              fullBodyCutoutImagePath: fullBodyPath,
+              ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+            } : {}),
+          } : {}),
         };
         character.rigAssetPack = attachedPack;
       characterPacks[character.id] = attachedPack;
@@ -407,7 +426,16 @@ export class CartoonAssetPipeline {
         views: rasterizedManifest.views,
         expressions: pack.manifest.expressions,
         visemes: rasterizedManifest.visemes,
-        ...(fullBodyReady ? { fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}) } : {}),
+        ...(fullBodyReady ? {
+          fullBodyImagePath: fullBodyPath,
+          ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+          ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+          fullBodyHasTransparentPixels,
+          ...(fullBodyHasTransparentPixels ? {
+            fullBodyCutoutImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+          } : {}),
+        } : {}),
       };
       character.rigAssetPack = attachedPack;
         characterPacks[character.id] = attachedPack;
