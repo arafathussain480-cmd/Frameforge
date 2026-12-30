@@ -122,7 +122,7 @@ export async function restoreCartoonArtworkFromLibrary(
     width: number;
     height: number;
   }>(
-    \`SELECT secure_url, checksum_sha256, width, height
+    `SELECT secure_url, checksum_sha256, width, height
        FROM cartoon_artwork_assets
       WHERE asset_kind = $1
         AND prompt = $2
@@ -132,7 +132,7 @@ export async function restoreCartoonArtworkFromLibrary(
         AND approval_status <> 'rejected'
       ORDER BY CASE WHEN approval_status = 'approved' THEN 0 ELSE 1 END,
                created_at DESC
-      LIMIT 1\`,
+      LIMIT 1`,
     [lookup.kind, lookup.prompt.slice(0, 12000), lookup.environmentType ?? null,
       lookup.timeOfDay ?? null, lookup.weather ?? null],
   );
