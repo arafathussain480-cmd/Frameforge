@@ -197,6 +197,12 @@ jobs:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          MEDIA_STORAGE_PROVIDER: cloudinary
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PERSISTENCE_BACKEND: ${{ secrets.DATABASE_URL != '' && 'postgres' || 'file' }}
+          SDXL_WORKER_URL: ${{ vars.SDXL_WORKER_URL }}
+          SDXL_WORKER_TOKEN: ${{ secrets.SDXL_WORKER_TOKEN }}
+          SDXL_WORKER_TIMEOUT_MS: '900000'
           REQUIRE_TTS: ${{ inputs.require_tts }}
           AUDIO_CACHE_DIR: out/audio-cache
           SCENE_CACHE_DIR: out/scene-cache

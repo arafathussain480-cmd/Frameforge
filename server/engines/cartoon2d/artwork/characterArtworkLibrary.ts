@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { MediaStorageAdapter } from '../../../storage/types.ts';
 import { queryDb } from '../../../db/client.ts';
-import type { CharacterDesign } from '../types.ts';
+import type { CharacterDesign, CharacterViewAngle } from '../types.ts';
 import { computeCharacterIdentityHash, type CharacterBodyPart } from '../rigs/rig-v2/characterRigSchema.ts';
 import { saveCartoonArtworkToLibrary } from './cartoonArtworkLibrary.ts';
 
@@ -12,6 +12,26 @@ export interface CharacterArtworkAsset {
   checksumSha256: string;
   secureUrl: string;
   reused: boolean;
+}
+
+
+/**
+ * Generated SDXL character parts are conditioned on the full-body three-quarter
+ * reference. Override only that view; front/profile/back retain their own
+ * separately materialized artwork until view-specific cutouts exist.
+ */
+export function attachGeneratedPartsToRigViews(
+  views: Partial<Record<CharacterViewAngle, Record<string, string>>>,
+  partUrls: Record<string, string>,
+): Partial<Record<CharacterViewAngle, Record<string, string>>> {
+  if (Object.keys(partUrls).length === 0) return views;
+  return {
+    ...views,
+    three_quarter: {
+      ...(views.three_quarter ?? {}),
+      ...partUrls,
+    },
+  };
 }
 
 export function buildFullCharacterReferencePrompt(character: CharacterDesign): string {

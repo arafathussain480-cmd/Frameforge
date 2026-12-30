@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
-import { computeCharacterIdentityHash } from './rigs/rig-v2/characterRigSchema.ts';
+import { CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
 import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
 import { materializePropAsset } from './environments/propLibrary.ts';
@@ -12,7 +12,7 @@ import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
-import { buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
+import { attachGeneratedPartsToRigViews, buildCharacterPartPrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 
 
@@ -292,6 +292,7 @@ export class CartoonAssetPipeline {
       const characterDir = path.join(this.cacheRootDir, 'characters', character.id, hash);
       const fullBodyPath = path.join(characterDir, 'full-body-reference.png');
       let fullBodyUrl: string | undefined;
+      let fullBodyReferenceUrl: string | undefined;
       let fullBodyChecksum: string | undefined;
       let fullBodyReady = false;
       if (fs.existsSync(fullBodyPath)) {
@@ -316,6 +317,7 @@ export class CartoonAssetPipeline {
               fs.renameSync(tempPath, fullBodyPath);
               fullBodyReady = true;
               fullBodyUrl = restored.secureUrl;
+              fullBodyReferenceUrl = restored.secureUrl;
               fullBodyChecksum = restored.checksumSha256;
               cacheHits++;
               cloudinaryReusedCount++;
@@ -347,6 +349,7 @@ export class CartoonAssetPipeline {
           fs.writeFileSync(tempPath, imageBytes);
           fs.renameSync(tempPath, fullBodyPath);
           fullBodyReady = true;
+          fullBodyReferenceUrl = generated.imageUrl;
           fullBodyChecksum = crypto.createHash('sha256').update(imageBytes).digest('hex');
           if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
             try {
@@ -360,6 +363,99 @@ export class CartoonAssetPipeline {
           generatedCount++;
           assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
+      }
+      // Generate real, identity-conditioned articulated raster parts. Each part is
+      // cached independently and accepted only when it is a valid transparent PNG.
+      // Missing/invalid parts are deliberately left to the existing procedural rig fallback.
+      const partUrls: Record<string, string> = {};
+      const partDir = path.join(characterDir, 'parts');
+      for (const part of CHARACTER_BODY_PARTS) {
+        const partPrompt = buildCharacterPartPrompt(character, part);
+        const partPath = path.join(partDir, `${part}.png`);
+        let partBytes: Buffer | null = null;
+        if (fs.existsSync(partPath)) {
+          try {
+            const cachedBytes = fs.readFileSync(partPath);
+            const cachedCheck = validateCartoonAssetBuffer(cachedBytes, 'png');
+            if (cachedCheck.ok && cachedCheck.width && cachedCheck.height &&
+                hasTransparentPngPixels(cachedBytes)) partBytes = cachedBytes;
+          } catch { /* Rebuild invalid cached part. */ }
+        }
+        if (!partBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+          try {
+            const restoredPart = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
+              kind: 'character_part',
+              prompt: partPrompt,
+            });
+            if (restoredPart && hasTransparentPngPixels(restoredPart.data)) {
+              const restoredCheck = validateCartoonAssetBuffer(restoredPart.data, 'png');
+              if (restoredCheck.ok && restoredCheck.width && restoredCheck.height) {
+                fs.mkdirSync(partDir, { recursive: true });
+                const restoreTemp = `${partPath}.${process.pid}.restore.tmp`;
+                fs.writeFileSync(restoreTemp, restoredPart.data);
+                fs.renameSync(restoreTemp, partPath);
+                partBytes = restoredPart.data;
+                cacheHits++;
+                cloudinaryReusedCount++;
+              }
+            }
+          } catch { cloudinaryFailedCount++; }
+        }
+        if (!partBytes && this.sdxlArtworkProvider?.getConfiguration().configured) {
+          try {
+            const generatedPart = await this.sdxlArtworkProvider.generate({
+              requestId: `character-part-${hash.slice(0, 20)}-${part}`,
+              kind: 'character_part',
+              characterPart: part as CharacterBodyPart,
+              characterId: character.id,
+              characterIdentityKey: hash,
+              prompt: partPrompt,
+              negativePrompt: 'multiple body parts, full person, extra limbs, duplicate component, opaque background, scenery, text, watermark, 3D, photorealistic',
+              width: 512,
+              height: 512,
+              ...(fullBodyReferenceUrl && /^https:\/\//i.test(fullBodyReferenceUrl)
+                ? { referenceImageUrls: [fullBodyReferenceUrl], referenceDenoiseStrength: 0.28 }
+                : {}),
+            });
+            const partResponse = await fetch(generatedPart.imageUrl, { signal: AbortSignal.timeout(60_000) });
+            if (!partResponse.ok) throw new Error(`SDXL part download failed with HTTP ${partResponse.status}`);
+            const generatedBytes = Buffer.from(await partResponse.arrayBuffer());
+            const partCheck = validateCartoonAssetBuffer(generatedBytes, 'png');
+            if (!partCheck.ok || !partCheck.width || !partCheck.height ||
+                generatedBytes.length > 10 * 1024 * 1024 || !hasTransparentPngPixels(generatedBytes)) {
+              throw new Error(`SDXL part ${part} failed PNG/transparency validation`);
+            }
+            fs.mkdirSync(partDir, { recursive: true });
+            const partTemp = `${partPath}.${process.pid}.tmp`;
+            fs.writeFileSync(partTemp, generatedBytes);
+            fs.renameSync(partTemp, partPath);
+            partBytes = generatedBytes;
+            generatedCount++;
+            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+              try {
+                const savedPart = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                  kind: 'character_part',
+                  data: generatedBytes,
+                  checksumSha256: crypto.createHash('sha256').update(generatedBytes).digest('hex'),
+                  width: partCheck.width,
+                  height: partCheck.height,
+                  prompt: partPrompt,
+                  characterIdentityKey: hash,
+                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'character-part', part],
+                  metadata: { characterId: character.id, characterName: character.name, characterPart: part, requestId: generatedPart.requestId, seed: generatedPart.seed, model: generatedPart.model },
+                });
+                if (savedPart.ok) {
+                  if (savedPart.uploaded) cloudinaryUploadedCount++;
+                  if (savedPart.reused) cloudinaryReusedCount++;
+                } else cloudinaryFailedCount++;
+              } catch { cloudinaryFailedCount++; }
+            }
+          } catch {
+            // Keep this rig slot on its tested procedural fallback; do not attach
+            // a malformed, opaque, or identity-unverified generated image.
+          }
+        }
+        if (partBytes) partUrls[part] = partPath;
       }
       const fullBodyHasTransparentPixels = fullBodyReady && hasTransparentPngPixels(fs.readFileSync(fullBodyPath));
       if (fullBodyReady) {
@@ -383,9 +479,10 @@ export class CartoonAssetPipeline {
           packId: cachedManifest.packId,
           version: cachedManifest.version,
           hash: cachedManifest.packHash ?? hash,
-          views: rasterizedCached.views,
+          views: attachGeneratedPartsToRigViews(rasterizedCached.views, partUrls),
           expressions: cachedManifest.expressions,
           visemes: rasterizedCached.visemes,
+          ...(Object.keys(partUrls).length ? { partUrls } : {}),
           ...(fullBodyReady ? {
             fullBodyImagePath: fullBodyPath,
             ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
@@ -423,9 +520,10 @@ export class CartoonAssetPipeline {
         packId: pack.manifest.packId,
         version: pack.manifest.version,
         hash: pack.manifest.packHash,
-        views: rasterizedManifest.views,
+        views: attachGeneratedPartsToRigViews(rasterizedManifest.views, partUrls),
         expressions: pack.manifest.expressions,
         visemes: rasterizedManifest.visemes,
+        ...(Object.keys(partUrls).length ? { partUrls } : {}),
         ...(fullBodyReady ? {
           fullBodyImagePath: fullBodyPath,
           ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
