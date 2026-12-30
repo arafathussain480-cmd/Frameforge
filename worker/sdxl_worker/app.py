@@ -50,6 +50,7 @@ class ArtworkRequest(BaseModel):
     seed: int | None = None
     sceneId: str | None = None
     characterId: str | None = None
+    characterPart: str | None = None
     characterIdentityKey: str | None = None
     referenceImageUrls: list[str] = Field(default_factory=list, max_length=1)
     referenceDenoiseStrength: float = Field(default=0.42, ge=0.15, le=0.75)
@@ -173,8 +174,13 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
     _authorized(authorization)
     if req.provider != "sdxl-comfyui" or req.model != "sdxl-base-1.0" or req.allowPaidFallback or req.allowFlux:
         raise HTTPException(status_code=403, detail="Only free-first SDXL generation is permitted")
-    if req.kind not in {"character_reference", "character_expression", "character_pose", "environment_background", "story_prop"}:
+    if req.kind not in {"character_reference", "character_expression", "character_pose", "character_part", "environment_background", "story_prop"}:
         raise HTTPException(status_code=400, detail="Unsupported artwork kind")
+    allowed_parts = {"head", "face", "hair_back", "hair_front", "eyes", "eyebrows", "eyelids", "nose", "mouth", "neck", "torso", "pelvis", "left_upper_arm", "left_forearm", "left_hand", "right_upper_arm", "right_forearm", "right_hand", "left_thigh", "left_shin", "left_foot", "right_thigh", "right_shin", "right_foot", "clothing", "accessories"}
+    if req.kind == "character_part" and req.characterPart not in allowed_parts:
+        raise HTTPException(status_code=400, detail="character_part requires a supported characterPart identifier")
+    if req.kind != "character_part" and req.characterPart is not None:
+        raise HTTPException(status_code=400, detail="characterPart is only valid for character_part requests")
     if not (512 <= req.width <= 1536 and 512 <= req.height <= 1536 and req.width % 64 == 0 and req.height % 64 == 0):
         raise HTTPException(status_code=400, detail="Dimensions must be multiples of 64 between 512 and 1536")
     ready, _, _ = _comfy_ready()
@@ -239,8 +245,9 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
             raise HTTPException(status_code=504, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"ComfyUI generation failed: {type(exc).__name__}") from exc
-    # Only character references enter segmentation; fail closed if OSS runtime is absent.
-    if req.kind == "character_reference" and not cached_background_removed:
+    # Full-character references and isolated articulated-part requests must be transparent cutouts.
+    # Fail closed if the local open-source segmentation runtime is absent.
+    if req.kind in {"character_reference", "character_part"} and not cached_background_removed:
         if remove_background is None:
             raise HTTPException(status_code=503, detail="Local background-removal runtime is not installed; character cutout generation is paused")
         try:
