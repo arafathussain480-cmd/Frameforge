@@ -40,11 +40,17 @@ jobs:
               raise SystemExit("Unexpected SDXL provider")
           if health.get("model") != "sdxl-base-1.0":
               raise SystemExit("Unexpected SDXL model")
+          if health.get("workerBuild") != "cutout-rgba-v2" or health.get("cutoutFormatVersion") != 2:
+              raise SystemExit("Outdated SDXL worker: update Kaggle app.py from FrameForge main and restart it")
+          if health.get("backgroundRemovalAvailable") is not True:
+              raise SystemExit("rembg background-removal runtime is unavailable")
           if health.get("paidFallbackEnabled") is not False:
               raise SystemExit("Paid fallback policy check failed")
           if health.get("fluxEnabled") is not False:
               raise SystemExit("FLUX policy check failed")
           print("SDXL WORKER READY")
+          print("Worker build:", health.get("workerBuild"))
+          print("Background removal:", health.get("backgroundRemovalAvailable"))
           print("GPU:", health.get("gpu", "not reported"))
           print("VRAM MB:", health.get("vramMb", "not reported"))
           print("Checkpoint:", health.get("checkpointAvailable"))
