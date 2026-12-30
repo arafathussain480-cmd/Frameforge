@@ -364,7 +364,6 @@ export class CartoonAssetPipeline {
         character.rigAssetPack = { ...(character.rigAssetPack ?? {}), fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}) };
       }
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
-      const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       const requestedViews = collectViewsForCharacter(character.id, character.preferredView);
       const cachedManifest = fs.existsSync(marker) ? readCachedPack(marker) : null;
       if (cachedManifest) {
