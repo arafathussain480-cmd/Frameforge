@@ -516,8 +516,15 @@ export class CartoonAssetPipeline {
               if (!response.ok) throw new Error(`SDXL ${view} turnaround download failed: HTTP ${response.status}`);
               const bytes = Buffer.from(await response.arrayBuffer());
               const check = validateCartoonAssetBuffer(bytes, 'png');
-              if (!check.ok || !check.width || !check.height || bytes.length > 10 * 1024 * 1024 || !hasTransparentPngPixels(bytes)) {
-                throw new Error(`SDXL ${view} turnaround failed transparent PNG validation for ${character.id}`);
+              // Match the SDXL worker's 15 MiB PNG delivery limit. The previous
+              // 10 MiB client-only cap rejected valid, transparent 1024px turnarounds.
+              const hasAlphaCutout = hasTransparentPngPixels(bytes);
+              if (!check.ok || !check.width || !check.height || bytes.length > 15 * 1024 * 1024 || !hasAlphaCutout) {
+                throw new Error(
+                  `SDXL ${view} turnaround failed PNG validation for ${character.id}: ` +
+                  `valid=${check.ok}, dimensions=${check.width ?? 0}x${check.height ?? 0}, ` +
+                  `bytes=${bytes.length}, alphaCutout=${hasAlphaCutout}`,
+                );
               }
               viewReferenceUrl = viewReference.imageUrl;
               const refPath = path.join(characterDir, 'views', `${view}-reference.png`);
