@@ -281,23 +281,21 @@ export function resolveCharacterPartAsset(
   // Legacy per-view SVGs (including rasterized PNG copies) are never accepted
   // as substitutes. Until separate SDXL views exist, unsupported angles fail closed.
   if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-    if (view !== 'three_quarter') {
+    const strictCandidate = (view === 'three_quarter' ? pack?.partUrls?.[part] : undefined)
+      ?? pack?.views?.[view]?.[part];
+    if (strictCandidate && isUsableAssetPathOrUrl(strictCandidate) && /\.png(?:$|[?#])/i.test(strictCandidate)) {
       return {
         part,
-        url: null,
-        source: 'fallback_procedural',
-        fallbackReason: `SDXL ${view} view artwork has not been generated; legacy SVG artwork is disabled`,
+        url: strictCandidate,
+        source: view === 'three_quarter' && pack?.partUrls?.[part] === strictCandidate ? 'part_override' : 'view_override',
+        fallbackReason: null,
       };
-    }
-    const strictCandidate = pack?.partUrls?.[part];
-    if (strictCandidate && isUsableAssetPathOrUrl(strictCandidate) && /\.png(?:$|[?#])/i.test(strictCandidate)) {
-      return { part, url: strictCandidate, source: 'part_override', fallbackReason: null };
     }
     return {
       part,
       url: null,
       source: 'fallback_procedural',
-      fallbackReason: `Missing native SDXL PNG part asset for ${part}`,
+      fallbackReason: `Missing native SDXL PNG part asset for ${view}/${part}; legacy SVG artwork is disabled`,
     };
   }
 
