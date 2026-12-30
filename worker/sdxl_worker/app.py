@@ -262,10 +262,16 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
             if cutout.getchannel("A").getextrema()[0] >= 255:
                 raise RuntimeError("Segmentation returned no transparent pixels")
             output_buffer = BytesIO()
-            cutout.save(output_buffer, format="PNG", optimize=True)
+            # Emit a canonical, non-interlaced 8-bit RGBA PNG. The render
+            # pipeline validates alpha pixels directly from PNG scanlines.
+            cutout.save(output_buffer, format="PNG", optimize=False, compress_level=6, interlace=0)
             raw = output_buffer.getvalue()
             if not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) > 15 * 1024 * 1024:
                 raise RuntimeError("Transparent cutout output failed PNG validation")
+            # Verify the encoded bytes, not just the in-memory segmentation result.
+            encoded = Image.open(BytesIO(raw)).convert("RGBA")
+            if encoded.getchannel("A").getextrema()[0] >= 255:
+                raise RuntimeError("Encoded PNG lost its transparent alpha channel")
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             temp = output.with_suffix(".tmp")
             temp.write_bytes(raw)
