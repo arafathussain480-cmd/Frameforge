@@ -63,3 +63,34 @@ The client rejects incomplete responses, non-HTTPS image URLs, mismatched provid
 ## Integration boundary
 
 This is the provider-client foundation only. It does not yet convert a single generated image into the separated character body-part, expression, viseme, and five-layer environment assets required by Synfig Rig V2. The worker service, layer extraction/segmentation, storage handoff, pipeline integration, and real MP4 quality gate must be completed before this can be called production-ready.
+
+
+## Self-hosted worker service (implemented foundation)
+
+The first runnable worker bridge is in `worker/sdxl_worker/`. It exposes the same health and generation routes consumed by `SdxlArtworkProvider` and submits a fixed SDXL Base workflow to an already-running ComfyUI instance.
+
+### Required environment
+
+- `COMFYUI_URL`: ComfyUI API URL, normally `http://127.0.0.1:8188`.
+- `SDXL_WORKER_TOKEN`: long random bearer token; required for generation.
+- `SDXL_PUBLIC_BASE_URL`: public HTTPS tunnel URL for this worker.
+- `SDXL_IMAGE_SIGNING_SECRET`: independent long random secret used to sign temporary image URLs.
+- `SDXL_CHECKPOINT`: installed ComfyUI checkpoint filename; defaults to `sd_xl_base_1.0.safetensors`.
+- Optional: `SDXL_OUTPUT_DIR`, `COMFY_TIMEOUT_SECONDS`, `COMFY_POLL_INTERVAL_SECONDS`.
+
+Install `worker/sdxl_worker/requirements.txt`, start ComfyUI with the configured SDXL checkpoint, then run:
+
+```bash
+uvicorn app:app --host 0.0.0.0 --port 8099
+```
+
+Run from `worker/sdxl_worker`. Expose port 8099 through an HTTPS tunnel and set that exact URL as `SDXL_PUBLIC_BASE_URL`. Configure the FrameForge client with the same public URL and bearer token. Never commit tokens or temporary tunnel URLs.
+
+### Safety and current limits
+
+- Worker rejects requests that enable paid fallback or FLUX.
+- It verifies the SDXL checkpoint exists before accepting generation.
+- Generated PNGs are returned through expiring HMAC-signed HTTPS URLs; the ComfyUI API itself is not exposed publicly.
+- Reference-image conditioning is explicitly rejected in this first worker version rather than silently ignored.
+- The worker currently creates a single flat SDXL image. It does **not** yet produce separated riggable character parts, expression/viseme assets, or layered environments. It also requires a live GPU/ComfyUI session and is not a guaranteed always-on free service.
+- This worker has not yet been deployed to a GPU session or verified with a real generated image. Do not treat it as production artwork until a real image and a complete rendered MP4 pass the visual quality gate.
