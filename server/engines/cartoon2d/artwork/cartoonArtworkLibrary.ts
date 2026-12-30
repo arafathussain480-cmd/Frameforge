@@ -94,3 +94,57 @@ export async function saveCartoonArtworkToLibrary(
 
   return { ok: true, reused: !uploaded, uploaded, publicId, secureUrl, message: uploaded ? 'Artwork uploaded to Cloudinary library.' : 'Existing Cloudinary artwork reused.' };
 }
+
+
+export interface CartoonArtworkLibraryLookup {
+  kind: CartoonArtworkLibraryInput['kind'];
+  prompt: string;
+  environmentType?: string;
+  timeOfDay?: string;
+  weather?: string;
+}
+
+/**
+ * Restores a previously generated image from Cloudinary when the temporary SDXL
+ * worker is unavailable. Rejected assets are never returned; downloaded bytes
+ * are SHA-256 checked before they can enter the local render cache.
+ */
+export async function restoreCartoonArtworkFromLibrary(
+  storage: MediaStorageAdapter,
+  lookup: CartoonArtworkLibraryLookup,
+): Promise<{ data: Buffer; width: number; height: number; checksumSha256: string } | null> {
+  if (!storage.getConfiguration().configured || storage.providerId !== 'cloudinary') return null;
+  if ((process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() !== 'postgres') return null;
+
+  const found = await queryDb<{
+    secure_url: string;
+    checksum_sha256: string;
+    width: number;
+    height: number;
+  }>(
+    \`SELECT secure_url, checksum_sha256, width, height
+       FROM cartoon_artwork_assets
+      WHERE asset_kind = $1
+        AND prompt = $2
+        AND COALESCE(environment_type, '') = COALESCE($3, '')
+        AND COALESCE(time_of_day, '') = COALESCE($4, '')
+        AND COALESCE(weather, '') = COALESCE($5, '')
+        AND approval_status <> 'rejected'
+      ORDER BY CASE WHEN approval_status = 'approved' THEN 0 ELSE 1 END,
+               created_at DESC
+      LIMIT 1\`,
+    [lookup.kind, lookup.prompt.slice(0, 12000), lookup.environmentType ?? null,
+      lookup.timeOfDay ?? null, lookup.weather ?? null],
+  );
+  const row = found.rows[0];
+  if (!row?.secure_url || !/^[a-f0-9]{64}$/i.test(row.checksum_sha256)) return null;
+
+  const downloaded = await storage.download(row.secure_url, row.checksum_sha256);
+  if (!downloaded.ok || !downloaded.data || downloaded.checksumMatched !== true) return null;
+  return {
+    data: downloaded.data,
+    width: Number(row.width),
+    height: Number(row.height),
+    checksumSha256: row.checksum_sha256.toLowerCase(),
+  };
+}
