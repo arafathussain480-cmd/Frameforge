@@ -77,6 +77,8 @@ import { CartoonAssetPipeline } from './server/engines/cartoon2d/assetPipeline.t
 import { planEpisodeAnimalInteractions } from './server/engines/cartoon2d/animals/sceneActionPlanner.ts';
 import { rasterizeManifestAssetsToPng } from './server/engines/cartoon2d/svgRasterizer.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
+import { SdxlArtworkProvider } from './server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
+import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 (async () => {
   const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
   const { manifest, report: continuity } = validateAndRepairEpisodeContinuity(rawManifest, { applyRepairs: true });
@@ -94,10 +96,22 @@ import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.
         console.log('Phase G planned ' + animalPlan.animalCount + ' animal(s) for v2 episode.');
       }
     }
+    // Free-first artwork providers: SDXL is self-hosted only; no paid/FLUX fallback.
+    const cloudinary = new CloudinaryStorageAdapter();
+    const cloudinaryReady = cloudinary.getConfiguration().configured;
+    const sdxlProvider = new SdxlArtworkProvider({
+      baseUrl: process.env.SDXL_WORKER_URL,
+      apiToken: process.env.SDXL_WORKER_TOKEN,
+      timeoutMs: Number(process.env.SDXL_WORKER_TIMEOUT_MS || 900000),
+    });
+    const sdxlReady = sdxlProvider.getConfiguration().configured;
+    console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
-      syncCloudinary: false,
+      cloudinary: cloudinaryReady ? cloudinary : undefined,
+      syncCloudinary: cloudinaryReady,
       enableOptionalFlux: false,
+      sdxlArtworkProvider: sdxlReady ? sdxlProvider : undefined,
     });
     const prepared = await assetPipeline.prepareEpisodeAssets(manifest);
     for (const character of manifest.characters) {
