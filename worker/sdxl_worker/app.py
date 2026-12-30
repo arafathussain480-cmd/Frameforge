@@ -36,7 +36,8 @@ CHECKPOINT = os.getenv("SDXL_CHECKPOINT", "sd_xl_base_1.0.safetensors")
 OUTPUT_DIR = Path(os.getenv("SDXL_OUTPUT_DIR", "./sdxl-output")).resolve()
 COMFY_TIMEOUT = max(120, int(os.getenv("COMFY_TIMEOUT_SECONDS", "900")))
 POLL_INTERVAL = max(1.0, float(os.getenv("COMFY_POLL_INTERVAL_SECONDS", "2")))
-app = FastAPI(title="FrameForge SDXL Worker", version="1.0.0")
+WORKER_BUILD = "cutout-rgba-v2"
+app = FastAPI(title="FrameForge SDXL Worker", version="1.1.0")
 session = requests.Session()
 
 
@@ -166,7 +167,7 @@ def _comfy_ready() -> tuple[bool, str | None, int | None]:
 def health() -> dict[str, Any]:
     ready, gpu, vram = _comfy_ready()
     configured = bool(WORKER_TOKEN and PUBLIC_BASE_URL.startswith("https://") and IMAGE_SIGNING_SECRET)
-    return {"ready": ready and configured, "gpu": gpu, "vramMb": vram, "provider": "sdxl-comfyui", "model": "sdxl-base-1.0", "paidFallbackEnabled": False, "fluxEnabled": False, "checkpointAvailable": ready, "publicImageDeliveryConfigured": bool(PUBLIC_BASE_URL.startswith("https://") and IMAGE_SIGNING_SECRET)}
+    return {"ready": ready and configured, "gpu": gpu, "vramMb": vram, "provider": "sdxl-comfyui", "model": "sdxl-base-1.0", "workerBuild": WORKER_BUILD, "cutoutFormatVersion": 2, "backgroundRemovalAvailable": remove_background is not None, "paidFallbackEnabled": False, "fluxEnabled": False, "checkpointAvailable": ready, "publicImageDeliveryConfigured": bool(PUBLIC_BASE_URL.startswith("https://") and IMAGE_SIGNING_SECRET)}
 
 
 @app.post("/v1/artwork/generate")
