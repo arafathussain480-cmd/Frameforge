@@ -77,12 +77,12 @@ console.log('PASS: full-body artwork requests alpha cutouts and PNG transparency
 
 
 const proceduralViews = {
-  front: { left_hand: '/cache/front-left-hand.svg' },
-  three_quarter: { left_hand: '/cache/three-quarter-left-hand.svg', torso: '/cache/three-quarter-torso.svg' },
-  profile: { left_hand: '/cache/profile-left-hand.svg' },
-  back: { left_hand: '/cache/back-left-hand.svg' },
+  front: { left_hand: 'assets/cache/front-left-hand.svg' },
+  three_quarter: { left_hand: 'assets/cache/three-quarter-left-hand.svg', torso: 'assets/cache/three-quarter-torso.svg' },
+  profile: { left_hand: 'assets/cache/profile-left-hand.svg' },
+  back: { left_hand: 'assets/cache/back-left-hand.svg' },
 };
-const generatedParts = { left_hand: '/cache/generated/left_hand.png', torso: '/cache/generated/torso.png' };
+const generatedParts = { left_hand: 'assets/cache/generated/left_hand.png', torso: 'assets/cache/generated/torso.png' };
 const attachedViews = attachGeneratedPartsToRigViews(proceduralViews, generatedParts);
 assert.equal(attachedViews.front?.left_hand, proceduralViews.front.left_hand, 'front view must keep its own artwork');
 assert.equal(attachedViews.profile?.left_hand, proceduralViews.profile.left_hand, 'profile view must keep its own artwork');
