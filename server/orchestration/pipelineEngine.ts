@@ -2132,7 +2132,7 @@ export class PipelineEngine {
               cacheRootDir: assetCacheRoot,
               cloudinary: new CloudinaryStorageAdapter(),
               fluxProvider: this.deps.fluxProvider ?? defaultFluxProvider,
-              syncCloudinary: false,
+              syncCloudinary: true,
               enableOptionalFlux: false,
               sdxlArtworkProvider,
             });
