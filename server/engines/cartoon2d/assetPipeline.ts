@@ -426,7 +426,16 @@ export class CartoonAssetPipeline {
         views: rasterizedManifest.views,
         expressions: pack.manifest.expressions,
         visemes: rasterizedManifest.visemes,
-        ...(fullBodyReady ? { fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}) } : {}),
+        ...(fullBodyReady ? {
+          fullBodyImagePath: fullBodyPath,
+          ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+          ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+          fullBodyHasTransparentPixels,
+          ...(fullBodyHasTransparentPixels ? {
+            fullBodyCutoutImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+          } : {}),
+        } : {}),
       };
       character.rigAssetPack = attachedPack;
         characterPacks[character.id] = attachedPack;
