@@ -305,7 +305,7 @@ export class CartoonAssetPipeline {
           }
         } catch { /* Rebuild invalid local reference. */ }
       }
-      if (!fullBodyReady && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+      if ((!fullBodyReady || !fullBodyReferenceUrl) && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
         try {
           const restored = await restoreFullCharacterReference(this.cloudinary, hash);
           if (restored) {
@@ -363,6 +363,13 @@ export class CartoonAssetPipeline {
           generatedCount++;
           assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
+      }
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+        const fullBodyBytes = fullBodyReady && fs.existsSync(fullBodyPath) ? fs.readFileSync(fullBodyPath) : null;
+        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) ||
+            !fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
+          throw new Error(`Strict SDXL character generation requires a verified transparent full-body PNG and HTTPS identity reference for ${character.id}. Refusing unconditioned character-part generation.`);
+        }
       }
       // Generate real, identity-conditioned articulated raster parts. Each part is
       // cached independently and accepted only when it is a valid transparent PNG.
@@ -617,7 +624,7 @@ export class CartoonAssetPipeline {
           version: cachedManifest.version,
           hash: cachedManifest.packHash ?? hash,
           views: attachGeneratedPartsToRigViews(rasterizedCached.views, partUrls),
-          expressions: { ...(cachedManifest.expressions ?? {}), ...expressionUrls },
+          expressions: { ...(cachedManifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(cachedManifest.expressions?.[expression] ?? {}), ...layers }])) },
           visemes: { ...(rasterizedCached.visemes ?? {}), ...visemeUrls },
           ...(Object.keys(partUrls).length ? { partUrls } : {}),
           ...(fullBodyReady ? {
@@ -658,7 +665,7 @@ export class CartoonAssetPipeline {
         version: pack.manifest.version,
         hash: pack.manifest.packHash,
         views: attachGeneratedPartsToRigViews(rasterizedManifest.views, partUrls),
-        expressions: { ...(pack.manifest.expressions ?? {}), ...expressionUrls },
+        expressions: { ...(pack.manifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(pack.manifest.expressions?.[expression] ?? {}), ...layers }])) },
         visemes: { ...(rasterizedManifest.visemes ?? {}), ...visemeUrls },
         ...(Object.keys(partUrls).length ? { partUrls } : {}),
         ...(fullBodyReady ? {
