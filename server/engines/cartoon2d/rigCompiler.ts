@@ -1310,6 +1310,12 @@ function compileCharacterRigLayerV2(
     if (missingVisemes.length) {
       throw new Error(`Strict SDXL lip artwork is incomplete for ${design.id}; missing PNG visemes: ${missingVisemes.join(', ')}. Procedural mouth fallback is disabled.`);
     }
+    const expressionLayers = (['eyebrows', 'eyelids', 'mouth'] as const)
+      .map((layer) => ({ layer, url: resolveExpressionAssetUrl(design, placement.expression, layer) }))
+      .filter((asset) => !asset.url || !/\.png(?:$|[?#])/i.test(asset.url));
+    if (expressionLayers.length) {
+      throw new Error(`Strict SDXL expression artwork is incomplete for ${design.id} (${placement.expression}); missing PNG layers: ${expressionLayers.map((asset) => asset.layer).join(', ')}.`);
+    }
   }
 
   // Separate ground-pinned directional cast shadow (NEVER inherits root bounce/jump Y).
