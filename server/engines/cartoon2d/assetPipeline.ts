@@ -11,7 +11,7 @@ import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
-import { saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
+import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -164,7 +164,6 @@ export class CartoonAssetPipeline {
     const environmentMetaByScene: Record<string, { environmentType: any; packId: string; packHash: string; layers: Record<string, string> }> = {};
 
     const materializeSdxlEnvironment = async (scene: EpisodeManifest['scenes'][number], environmentType: string, timeOfDay: string, weather: string): Promise<string | null> => {
-      if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
       const prompt = [
         'Cinematic highly detailed 2D animated film background, hand-painted layered environment art',
         `Setting: ${environmentType}`,
@@ -184,6 +183,29 @@ export class CartoonAssetPipeline {
         } catch { /* Rebuild a corrupt cache entry. */ }
       }
       try {
+        // Cloudinary is the durable fallback: restore verified artwork before
+        // checking whether the temporary Colab/T4 worker is online.
+        if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+          const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
+            kind: 'environment_background',
+            prompt,
+            environmentType,
+            timeOfDay,
+            weather,
+          });
+          if (restored) {
+            const validation = validateCartoonAssetBuffer(restored.data, 'png');
+            if (validation.ok && validation.width && validation.height) {
+              fs.mkdirSync(targetDir, { recursive: true });
+              const tempPath = `${targetPath}.${process.pid}.restore.tmp`;
+              fs.writeFileSync(tempPath, restored.data);
+              fs.renameSync(tempPath, targetPath);
+              cacheHits++;
+              return targetPath;
+            }
+          }
+        }
+        if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
         const result = await this.sdxlArtworkProvider.generate({
           requestId: `env-${identity.slice(0, 32)}`,
           kind: 'environment_background',
