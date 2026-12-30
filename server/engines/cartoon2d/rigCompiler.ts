@@ -1288,8 +1288,15 @@ function compileCharacterRigLayerV2(
   const rawDesc = `Char_${design.id}_${design.name}`;
   const desc = xmlEscape(rawDesc);
 
-  const partUrl = (part: Parameters<typeof resolveCharacterPartAsset>[2]): string | undefined =>
-    resolveCharacterPartAsset(design.rigAssetPack, view, part).url ?? undefined;
+  const partUrl = (part: Parameters<typeof resolveCharacterPartAsset>[2]): string | undefined => {
+    const resolved = resolveCharacterPartAsset(design.rigAssetPack, view, part);
+    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && resolved.source !== 'part_override') {
+      throw new Error(
+        `Strict SDXL rig-v2 render blocked: ${view}/${part} has no view-matched generated SDXL cutout.`,
+      );
+    }
+    return resolved.url ?? undefined;
+  };
 
   // Separate ground-pinned directional cast shadow (NEVER inherits root bounce/jump Y).
   const shadowOffsetX = lighting?.shadowOffsetX ?? 0;
