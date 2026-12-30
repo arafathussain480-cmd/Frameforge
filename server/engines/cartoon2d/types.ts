@@ -198,6 +198,15 @@ export interface CharacterRigAssetPack {
   expressions?: Partial<Record<CharacterExpression, Record<string, string>>>;
   /** Optional per-viseme mouth artwork paths/URLs mapped to all 8 visemes. */
   visemes?: Partial<Record<MouthViseme, string>>;
+  /** Complete SDXL full-body reference artwork; retained separately from articulated parts. */
+  fullBodyImagePath?: string;
+  fullBodyImageUrl?: string;
+  fullBodyChecksumSha256?: string;
+  /** True only when the cached PNG was decoded and transparent pixels were verified. */
+  fullBodyHasTransparentPixels?: boolean;
+  /** Set only when full-body PNG alpha pixels were verified; safe candidate for cutout animation. */
+  fullBodyCutoutImagePath?: string;
+  fullBodyCutoutImageUrl?: string;
 }
 
 export interface EnvironmentPropSpec {

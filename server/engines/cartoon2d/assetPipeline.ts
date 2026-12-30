@@ -12,6 +12,8 @@ import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
+import { buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
+import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -287,6 +289,90 @@ export class CartoonAssetPipeline {
 
     for (const character of episode.characters ?? []) {
       const hash = computeCharacterIdentityHash(character);
+      const characterDir = path.join(this.cacheRootDir, 'characters', character.id, hash);
+      const fullBodyPath = path.join(characterDir, 'full-body-reference.png');
+      let fullBodyUrl: string | undefined;
+      let fullBodyChecksum: string | undefined;
+      let fullBodyReady = false;
+      if (fs.existsSync(fullBodyPath)) {
+        try {
+          const localBytes = fs.readFileSync(fullBodyPath);
+          const check = validateCartoonAssetBuffer(localBytes, 'png');
+          if (check.ok && check.width && check.height) {
+            fullBodyReady = true;
+            fullBodyChecksum = crypto.createHash('sha256').update(localBytes).digest('hex');
+          }
+        } catch { /* Rebuild invalid local reference. */ }
+      }
+      if (!fullBodyReady && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+        try {
+          const restored = await restoreFullCharacterReference(this.cloudinary, hash);
+          if (restored) {
+            const check = validateCartoonAssetBuffer(restored.data, 'png');
+            if (check.ok && check.width && check.height) {
+              fs.mkdirSync(characterDir, { recursive: true });
+              const tempPath = fullBodyPath + '.' + process.pid + '.restore.tmp';
+              fs.writeFileSync(tempPath, restored.data);
+              fs.renameSync(tempPath, fullBodyPath);
+              fullBodyReady = true;
+              fullBodyUrl = restored.secureUrl;
+              fullBodyChecksum = restored.checksumSha256;
+              cacheHits++;
+              cloudinaryReusedCount++;
+            }
+          }
+        } catch { cloudinaryFailedCount++; }
+      }
+      if (!fullBodyReady && this.sdxlArtworkProvider?.getConfiguration().configured) {
+        try {
+          const prompt = buildFullCharacterReferencePrompt(character);
+          const identityRequestId = 'character-' + hash.slice(0, 32);
+          const generated = await this.sdxlArtworkProvider.generate({
+            requestId: identityRequestId,
+            kind: 'character_reference',
+            prompt,
+            negativePrompt: '3D, photorealistic, multiple people, cropped body, extra limbs, malformed hands, text, logo, watermark, busy background',
+            width: 1024,
+            height: 1024,
+            characterId: character.id,
+            characterIdentityKey: hash,
+          });
+          const imageResponse = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
+          if (!imageResponse.ok) throw new Error('SDXL character image download failed: HTTP ' + imageResponse.status);
+          const imageBytes = Buffer.from(await imageResponse.arrayBuffer());
+          const check = validateCartoonAssetBuffer(imageBytes, 'png');
+          if (!check.ok || !check.width || !check.height || imageBytes.length > 10 * 1024 * 1024) throw new Error('SDXL returned an invalid or oversized full-character PNG');
+          fs.mkdirSync(characterDir, { recursive: true });
+          const tempPath = fullBodyPath + '.' + process.pid + '.tmp';
+          fs.writeFileSync(tempPath, imageBytes);
+          fs.renameSync(tempPath, fullBodyPath);
+          fullBodyReady = true;
+          fullBodyChecksum = crypto.createHash('sha256').update(imageBytes).digest('hex');
+          if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+            try {
+              const saved = await saveFullCharacterReference(this.cloudinary, character, imageBytes, check.width, check.height, prompt);
+              if (saved.ok) {
+                fullBodyUrl = saved.secureUrl ?? undefined;
+                if (saved.reused) cloudinaryReusedCount++; else cloudinaryUploadedCount++;
+              } else cloudinaryFailedCount++;
+            } catch { cloudinaryFailedCount++; }
+          }
+          generatedCount++;
+          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
+        } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
+      }
+      const fullBodyHasTransparentPixels = fullBodyReady && hasTransparentPngPixels(fs.readFileSync(fullBodyPath));
+      if (fullBodyReady) {
+        character.rigAssetPack = {
+          ...(character.rigAssetPack ?? {}),
+          fullBodyImagePath: fullBodyPath,
+          ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+          ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+          fullBodyHasTransparentPixels,
+          fullBodyCutoutImagePath: fullBodyHasTransparentPixels ? fullBodyPath : undefined,
+          fullBodyCutoutImageUrl: fullBodyHasTransparentPixels ? fullBodyUrl : undefined,
+        };
+      }
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       const requestedViews = collectViewsForCharacter(character.id, character.preferredView);
       const cachedManifest = fs.existsSync(marker) ? readCachedPack(marker) : null;
@@ -300,6 +386,16 @@ export class CartoonAssetPipeline {
           views: rasterizedCached.views,
           expressions: cachedManifest.expressions,
           visemes: rasterizedCached.visemes,
+          ...(fullBodyReady ? {
+            fullBodyImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+            ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+            fullBodyHasTransparentPixels,
+            ...(fullBodyHasTransparentPixels ? {
+              fullBodyCutoutImagePath: fullBodyPath,
+              ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+            } : {}),
+          } : {}),
         };
         character.rigAssetPack = attachedPack;
       characterPacks[character.id] = attachedPack;
@@ -330,6 +426,16 @@ export class CartoonAssetPipeline {
         views: rasterizedManifest.views,
         expressions: pack.manifest.expressions,
         visemes: rasterizedManifest.visemes,
+        ...(fullBodyReady ? {
+          fullBodyImagePath: fullBodyPath,
+          ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+          ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+          fullBodyHasTransparentPixels,
+          ...(fullBodyHasTransparentPixels ? {
+            fullBodyCutoutImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+          } : {}),
+        } : {}),
       };
       character.rigAssetPack = attachedPack;
         characterPacks[character.id] = attachedPack;

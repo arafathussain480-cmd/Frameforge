@@ -23,6 +23,11 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+try:
+    from rembg import remove as remove_background
+except ImportError:
+    remove_background = None
+
 COMFY_URL = os.getenv("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 WORKER_TOKEN = os.getenv("SDXL_WORKER_TOKEN", "")
 PUBLIC_BASE_URL = os.getenv("SDXL_PUBLIC_BASE_URL", "").rstrip("/")
@@ -179,9 +184,12 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
     output = OUTPUT_DIR / f"{safe_id}.png"
     metadata_path = OUTPUT_DIR / f"{safe_id}.json"
     cached_seed: int | None = None
+    cached_background_removed = False
     if output.is_file() and metadata_path.is_file() and output.stat().st_size > 0:
         try:
-            cached_seed = int(json.loads(metadata_path.read_text(encoding="utf-8"))["seed"])
+            cached_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            cached_seed = int(cached_metadata["seed"])
+            cached_background_removed = cached_metadata.get("backgroundRemoved") is True
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             cached_seed = None
     actual_seed = cached_seed if cached_seed is not None else (req.seed if req.seed is not None else secrets.randbelow(2**31 - 1))
@@ -231,6 +239,36 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
             raise HTTPException(status_code=504, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"ComfyUI generation failed: {type(exc).__name__}") from exc
+    # Only character references enter segmentation; fail closed if OSS runtime is absent.
+    if req.kind == "character_reference" and not cached_background_removed:
+        if remove_background is None:
+            raise HTTPException(status_code=503, detail="Local background-removal runtime is not installed; character cutout generation is paused")
+        try:
+            from io import BytesIO
+            from PIL import Image
+            source = Image.open(BytesIO(raw)).convert("RGBA")
+            cutout = remove_background(source)
+            if not isinstance(cutout, Image.Image):
+                cutout = Image.open(BytesIO(cutout)).convert("RGBA")
+            else:
+                cutout = cutout.convert("RGBA")
+            if cutout.getchannel("A").getextrema()[0] >= 255:
+                raise RuntimeError("Segmentation returned no transparent pixels")
+            output_buffer = BytesIO()
+            cutout.save(output_buffer, format="PNG", optimize=True)
+            raw = output_buffer.getvalue()
+            if not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) > 15 * 1024 * 1024:
+                raise RuntimeError("Transparent cutout output failed PNG validation")
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            temp = output.with_suffix(".tmp")
+            temp.write_bytes(raw)
+            temp.replace(output)
+            metadata_temp = metadata_path.with_suffix(".json.tmp")
+            metadata_temp.write_text(json.dumps({"seed": actual_seed, "backgroundRemoved": True}), encoding="utf-8")
+            metadata_temp.replace(metadata_path)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Local character segmentation failed: {type(exc).__name__}") from exc
+
     expires = int(time.time()) + 7 * 24 * 60 * 60
     signature = _signature(safe_id, expires)
     image_url = f"{PUBLIC_BASE_URL}/v1/artwork/image/{safe_id}?expires={expires}&sig={signature}"
