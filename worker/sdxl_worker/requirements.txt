@@ -2,3 +2,5 @@ fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
 requests>=2.32,<3
 pydantic>=2.8,<3
+Pillow>=10.4,<13
+rembg[cpu]>=2.0.60,<3
