@@ -29,6 +29,8 @@ export interface SdxlArtworkRequest {
   characterIdentityKey?: string;
   /** HTTPS reference images for image-to-image / identity conditioning. */
   referenceImageUrls?: string[];
+  /** Lower values preserve more of the supplied character reference. */
+  referenceDenoiseStrength?: number;
 }
 
 export interface SdxlArtworkResult {
@@ -183,8 +185,13 @@ export class SdxlArtworkProvider {
     }
 
     const references = input.referenceImageUrls ?? [];
-    if (references.some((url) => !isValidReferenceUrl(url))) {
+    if (references.length > 1 || references.some((url) => !isValidReferenceUrl(url))) {
       throw new SdxlArtworkProviderError('Reference images must use credential-free HTTPS URLs.', 'invalid_request');
+    }
+
+    const denoise = input.referenceDenoiseStrength ?? 0.42;
+    if (!Number.isFinite(denoise) || denoise < 0.15 || denoise > 0.75) {
+      throw new SdxlArtworkProviderError('Reference denoise strength must be between 0.15 and 0.75.', 'invalid_request');
     }
 
     const result = await this.request<Partial<SdxlArtworkResult>>('/v1/artwork/generate', {
@@ -199,6 +206,7 @@ export class SdxlArtworkProvider {
         provider: 'sdxl-comfyui',
         allowPaidFallback: false,
         allowFlux: false,
+        referenceDenoiseStrength: denoise,
       }),
     });
 
