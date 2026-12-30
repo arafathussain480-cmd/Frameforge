@@ -202,6 +202,8 @@ export interface CharacterRigAssetPack {
   fullBodyImagePath?: string;
   fullBodyImageUrl?: string;
   fullBodyChecksumSha256?: string;
+  /** True only when the cached PNG was decoded and transparent pixels were verified. */
+  fullBodyHasTransparentPixels?: boolean;
 }
 
 export interface EnvironmentPropSpec {
