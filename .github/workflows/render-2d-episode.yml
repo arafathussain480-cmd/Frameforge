@@ -201,7 +201,7 @@ jobs:
           MEDIA_STORAGE_PROVIDER: cloudinary
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PERSISTENCE_BACKEND: ${{ secrets.DATABASE_URL != '' && 'postgres' || 'file' }}
-          SDXL_WORKER_URL: ${{ vars.SDXL_WORKER_URL }}
+          SDXL_WORKER_URL: ${{ secrets.SDXL_WORKER_URL }}
           SDXL_WORKER_TOKEN: ${{ secrets.SDXL_WORKER_TOKEN }}
           SDXL_WORKER_TIMEOUT_MS: '900000'
           REQUIRE_SDXL_ARTWORK: 'true'
