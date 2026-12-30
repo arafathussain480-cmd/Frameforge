@@ -22,6 +22,7 @@ on:
     branches: [fix/phase3-environment-engine]
     paths:
       - "server/engines/cartoon2d/**"
+      - "worker/sdxl_worker/**"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
