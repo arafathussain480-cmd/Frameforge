@@ -91,6 +91,26 @@ assert.equal(attachedViews.three_quarter?.left_hand, generatedParts.left_hand, '
 assert.equal(attachedViews.three_quarter?.torso, generatedParts.torso, 'generated torso must override procedural three-quarter torso');
 assert.equal(resolveCharacterPartAsset({ views: attachedViews }, 'three_quarter', 'left_hand').url, generatedParts.left_hand, 'Synfig rig resolver must select generated part');
 assert.equal(resolveCharacterPartAsset({ views: attachedViews }, 'front', 'left_hand').url, proceduralViews.front.left_hand, 'Synfig rig resolver must retain front fallback');
+assert.equal(
+  resolveCharacterPartAsset({ partUrls: generatedParts, views: attachedViews } as any, 'three_quarter', 'left_hand').url,
+  generatedParts.left_hand,
+  'SDXL parts must resolve for their source three-quarter view',
+);
+assert.equal(
+  resolveCharacterPartAsset({ partUrls: generatedParts, views: attachedViews } as any, 'front', 'left_hand').url,
+  proceduralViews.front.left_hand,
+  'three-quarter SDXL cutouts must never be reused for front view',
+);
+assert.equal(
+  resolveCharacterPartAsset({ partUrls: generatedParts, views: attachedViews } as any, 'profile', 'left_hand').url,
+  proceduralViews.profile.left_hand,
+  'three-quarter SDXL cutouts must never be reused for profile view',
+);
+assert.equal(
+  resolveCharacterPartAsset({ partUrls: generatedParts, views: attachedViews } as any, 'back', 'left_hand').url,
+  proceduralViews.back.left_hand,
+  'three-quarter SDXL cutouts must never be reused for back view',
+);
 assert.equal(attachGeneratedPartsToRigViews(proceduralViews, {}), proceduralViews, 'empty generated parts must not alter rig views');
 
 assert.equal(CHARACTER_BODY_PARTS.length, 26, 'the production part library must cover all 26 articulated slots');
