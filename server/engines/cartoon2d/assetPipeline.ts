@@ -563,6 +563,9 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
+        throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
+      }
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
 
       if (cachedEnv && cachedEnv.layers) {
