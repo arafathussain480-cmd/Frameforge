@@ -8,7 +8,7 @@ on:
         description: "Frameforge job ID"
         required: true
       manifest_url:
-        description: "Optional HTTPS URL to an episode manifest JSON (omit to use default 2-scene verification manifest)"
+        description: "Optional HTTPS URL to an episode manifest JSON (omit to use the small 3-second, one-character SDXL pilot)"
         required: false
         default: ""
       require_tts:
@@ -81,8 +81,8 @@ jobs:
           {
             "schemaVersion": 1,
             "rigCompilerVersion": "synfig-rig-v2",
-            "id": "pilot_default_2scene",
-            "title": "FrameForge 2-Scene Articulated Verification",
+            "id": "sdxl_single_scene_pilot",
+            "title": "FrameForge SDXL Single-Character Pilot",
             "width": 640,
             "height": 360,
             "fps": 24,
@@ -105,25 +105,6 @@ jobs:
                   "accentHex": "#F59E0B"
                 },
                 "rigVersion": "synfig-rig-v2"
-              },
-              {
-                "id": "leo",
-                "name": "Leo",
-                "role": "friend",
-                "description": "Thoughtful builder",
-                "personality": "Calm",
-                "voiceId": "Puck",
-                "voiceStyle": "Warm",
-                "heightScale": 1.05,
-                "buildScale": 1.0,
-                "palette": {
-                  "skinHex": "#D9A982",
-                  "hairHex": "#451A03",
-                  "shirtHex": "#10B981",
-                  "pantsHex": "#334155",
-                  "accentHex": "#E2E8F0"
-                },
-                "rigVersion": "synfig-rig-v2"
               }
             ],
             "scenes": [
@@ -131,33 +112,16 @@ jobs:
                 "id": "scene_01",
                 "index": 1,
                 "title": "Park Arrival",
-                "durationSeconds": 4,
+                "durationSeconds": 3,
                 "backgroundPreset": "sunny_park",
                 "cameraMove": "pan_right",
-                "transitionOut": "fade",
-                "transitionDurationSeconds": 0.45,
-                "characters": [
-                  { "characterId": "mira", "positionX": -1.2, "facing": "right", "expression": "happy", "action": "walk_in_left" },
-                  { "characterId": "leo", "positionX": 1.1, "facing": "left", "expression": "neutral", "action": "wave" }
-                ],
-                "dialogue": [],
-                "musicCues": [{ "mood": "upbeat", "intensity": 0.35, "startOffsetSeconds": 0, "durationSeconds": 4 }]
-              },
-              {
-                "id": "scene_02",
-                "index": 2,
-                "title": "The Plan",
-                "durationSeconds": 4,
-                "backgroundPreset": "studio_dusk",
-                "cameraMove": "zoom_in",
                 "transitionOut": "cut",
                 "transitionDurationSeconds": 0,
                 "characters": [
-                  { "characterId": "mira", "positionX": -0.9, "facing": "right", "expression": "thinking", "action": "talk" },
-                  { "characterId": "leo", "positionX": 0.9, "facing": "left", "expression": "happy", "action": "celebrate" }
+                  { "characterId": "mira", "positionX": -0.6, "facing": "right", "expression": "happy", "action": "wave" }
                 ],
                 "dialogue": [],
-                "musicCues": [{ "mood": "resolution", "intensity": 0.35, "startOffsetSeconds": 0, "durationSeconds": 4 }]
+                "musicCues": []
               }
             ]
           }
