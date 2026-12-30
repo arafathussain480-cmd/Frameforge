@@ -1828,6 +1828,22 @@ function buildEnvironmentPlanesV2(
     foreground: resolveEnvironmentLayerAsset(scene.environmentSpec, 'foreground').url,
   };
 
+  if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+    if (!urls.far) {
+      throw new Error(`Required SDXL background PNG is missing for scene ${scene.id}; refusing procedural SVG environment artwork.`);
+    }
+    return {
+      skyXml: '',
+      farXml: importImageLayer('SDXL_Environment_Background', urls.far, 1, 0, 0, ENV_LAYER_BOUNDS),
+      midXml: '',
+      actorGroundXml: '',
+      fgXml: '',
+      gradeXml: '',
+      hazeXml: '',
+      tod,
+    };
+  }
+
   // Soft edge vignette (replaces heavy flat alpha-washout rectangle).
   const vignetteXml = tod.vignetteAlpha > 0
     ? `${rectLayer('VignetteTop', '#020617', -hw, hh, hw, 1.95, tod.vignetteAlpha * 0.65)}`
