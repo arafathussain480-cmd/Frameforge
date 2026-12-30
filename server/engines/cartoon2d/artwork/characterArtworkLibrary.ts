@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { MediaStorageAdapter } from '../../../storage/types.ts';
 import { queryDb } from '../../../db/client.ts';
 import type { CharacterDesign } from '../types.ts';
+import { computeCharacterIdentityHash } from '../rigs/rig-v2/characterRigSchema.ts';
 import { saveCartoonArtworkToLibrary } from './cartoonArtworkLibrary.ts';
 
 export interface CharacterArtworkAsset {
@@ -86,7 +87,7 @@ export async function saveFullCharacterReference(
     width,
     height,
     prompt,
-    characterIdentityKey: character.characterProfileId ?? character.id,
+    characterIdentityKey: computeCharacterIdentityHash(character),
     tags: ['frameforge', 'sdxl', '2d-cartoon', 'full-character', character.role],
     metadata: {
       characterId: character.id,
