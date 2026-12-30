@@ -277,9 +277,31 @@ export function resolveCharacterPartAsset(
   view: CharacterViewAngle,
   part: CharacterBodyPart,
 ): ResolvedPartAsset {
-  // SDXL-generated articulated parts are currently authored for the
-  // three-quarter reference view only. Prefer them there; never stretch that
-  // perspective into front/profile/back views.
+  // Strict production mode may consume only native SDXL part URLs.
+  // Legacy per-view SVGs (including rasterized PNG copies) are never accepted
+  // as substitutes. Until separate SDXL views exist, unsupported angles fail closed.
+  if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+    if (view !== 'three_quarter') {
+      return {
+        part,
+        url: null,
+        source: 'fallback_procedural',
+        fallbackReason: `SDXL ${view} view artwork has not been generated; legacy SVG artwork is disabled`,
+      };
+    }
+    const strictCandidate = pack?.partUrls?.[part];
+    if (strictCandidate && isUsableAssetPathOrUrl(strictCandidate) && /\.png(?:$|[?#])/i.test(strictCandidate)) {
+      return { part, url: strictCandidate, source: 'part_override', fallbackReason: null };
+    }
+    return {
+      part,
+      url: null,
+      source: 'fallback_procedural',
+      fallbackReason: `Missing native SDXL PNG part asset for ${part}`,
+    };
+  }
+
+  // Non-strict compatibility mode preserves historical view-specific assets.
   if (view === 'three_quarter') {
     const directCandidate = pack?.partUrls?.[part];
     if (directCandidate) {
