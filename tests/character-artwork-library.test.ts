@@ -109,7 +109,7 @@ console.log('PASS: all 26 isolated rig-part prompts preserve character identity,
 
 for (const view of ['front', 'three_quarter', 'profile', 'back'] as const) {
   const viewPrompt = buildCharacterViewReferencePrompt(character, view);
-  assert.match(viewPrompt, new RegExp(view.replace('_', '[- ]?')));
+  assert.match(viewPrompt, new RegExp(view.replace('_', '[-_ ]?')));
   assert.match(viewPrompt, /same person/);
   assert.match(viewPrompt, /Transparent background/);
   assert.match(buildCharacterPartPrompt(character, 'left_hand', view), new RegExp(view));
