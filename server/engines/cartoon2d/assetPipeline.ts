@@ -3,16 +3,16 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
-import { CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
+import { ALL_CHARACTER_EXPRESSIONS, ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
 import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
 import { materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
-import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
+import type { AnimalRigAssetPack, CharacterExpression, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
-import { attachGeneratedPartsToRigViews, buildCharacterPartPrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
+import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 
 
@@ -457,6 +457,139 @@ export class CartoonAssetPipeline {
         }
         if (partBytes) partUrls[part] = partPath;
       }
+
+      // Materialize SDXL facial expression overlays and all eight lip-sync visemes.
+      // These are transparent PNGs conditioned on the same full-body identity reference.
+      const expressionUrls: Partial<Record<CharacterExpression, Record<'eyebrows' | 'eyelids' | 'mouth', string>>> = {};
+      const visemeUrls: Partial<Record<MouthViseme, string>> = {};
+      const requestedExpressions = Array.from(new Set(
+        (episode.scenes ?? []).flatMap((scene) =>
+          scene.characters.filter((placement) => placement.characterId === character.id).map((placement) => placement.expression),
+        ),
+      ));
+      const faceAssetDir = path.join(characterDir, 'face');
+      const materializeFacePng = async (
+        assetKey: string,
+        prompt: string,
+        requestId: string,
+        metadata: Record<string, unknown>,
+      ): Promise<string | null> => {
+        const assetPath = path.join(faceAssetDir, `${assetKey}.png`);
+        let bytes: Buffer | null = null;
+        if (fs.existsSync(assetPath)) {
+          try {
+            const cached = fs.readFileSync(assetPath);
+            const check = validateCartoonAssetBuffer(cached, 'png');
+            if (check.ok && check.width && check.height && hasTransparentPngPixels(cached)) bytes = cached;
+          } catch { /* Rebuild invalid facial PNGs. */ }
+        }
+        if (!bytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+          try {
+            const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, { kind: 'character_expression', prompt });
+            if (restored && hasTransparentPngPixels(restored.data)) {
+              const check = validateCartoonAssetBuffer(restored.data, 'png');
+              if (check.ok && check.width && check.height) {
+                bytes = restored.data;
+                cacheHits++;
+                cloudinaryReusedCount++;
+              }
+            }
+          } catch { cloudinaryFailedCount++; }
+        }
+        if (!bytes && this.sdxlArtworkProvider?.getConfiguration().configured) {
+          if (!fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) return null;
+          try {
+            const generated = await this.sdxlArtworkProvider.generate({
+              requestId,
+              kind: 'character_expression',
+              prompt,
+              negativePrompt: 'full face, full body, opaque background, extra facial parts, duplicate features, scenery, text, watermark, 3D, photorealistic',
+              width: 512,
+              height: 512,
+              characterId: character.id,
+              characterIdentityKey: hash,
+              referenceImageUrls: [fullBodyReferenceUrl],
+              referenceDenoiseStrength: 0.24,
+            });
+            const response = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
+            if (!response.ok) throw new Error(`SDXL facial asset download failed: HTTP ${response.status}`);
+            const generatedBytes = Buffer.from(await response.arrayBuffer());
+            const check = validateCartoonAssetBuffer(generatedBytes, 'png');
+            if (!check.ok || !check.width || !check.height || generatedBytes.length > 10 * 1024 * 1024 ||
+                !hasTransparentPngPixels(generatedBytes)) throw new Error('SDXL facial asset failed transparent PNG validation');
+            bytes = generatedBytes;
+            generatedCount++;
+            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+              try {
+                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                  kind: 'character_expression',
+                  data: generatedBytes,
+                  checksumSha256: crypto.createHash('sha256').update(generatedBytes).digest('hex'),
+                  width: check.width,
+                  height: check.height,
+                  prompt,
+                  characterIdentityKey: hash,
+                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'character-face'],
+                  metadata: { characterId: character.id, characterName: character.name, requestId: generated.requestId, seed: generated.seed, model: generated.model, ...metadata },
+                });
+                if (saved.ok) {
+                  if (saved.uploaded) cloudinaryUploadedCount++;
+                  if (saved.reused) cloudinaryReusedCount++;
+                } else cloudinaryFailedCount++;
+              } catch { cloudinaryFailedCount++; }
+            }
+          } catch {
+            return null;
+          }
+        }
+        if (!bytes) return null;
+        fs.mkdirSync(faceAssetDir, { recursive: true });
+        if (!fs.existsSync(assetPath)) {
+          const temp = `${assetPath}.${process.pid}.tmp`;
+          fs.writeFileSync(temp, bytes);
+          fs.renameSync(temp, assetPath);
+        }
+        return assetPath;
+      };
+
+      for (const expression of requestedExpressions) {
+        const layers: Record<'eyebrows' | 'eyelids' | 'mouth', string> = {} as Record<'eyebrows' | 'eyelids' | 'mouth', string>;
+        for (const layer of ['eyebrows', 'eyelids', 'mouth'] as const) {
+          const prompt = buildCharacterExpressionPrompt(character, expression, layer);
+          const assetPath = await materializeFacePng(
+            `expression-${expression}-${layer}`,
+            prompt,
+            `character-expression-${hash.slice(0, 16)}-${expression}-${layer}`,
+            { characterExpression: expression, facialLayer: layer },
+          );
+          if (assetPath) layers[layer] = assetPath;
+        }
+        if (Object.keys(layers).length) expressionUrls[expression] = layers;
+      }
+
+      for (const viseme of ALL_MOUTH_VISEMES) {
+        const prompt = buildCharacterVisemePrompt(character, viseme);
+        const assetPath = await materializeFacePng(
+          `viseme-${viseme}`,
+          prompt,
+          `character-viseme-${hash.slice(0, 16)}-${viseme}`,
+          { mouthViseme: viseme, facialLayer: 'viseme' },
+        );
+        if (assetPath) visemeUrls[viseme] = assetPath;
+      }
+
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+        const missingExpressions = requestedExpressions.flatMap((expression) =>
+          (['eyebrows', 'eyelids', 'mouth'] as const)
+            .filter((layer) => !expressionUrls[expression]?.[layer])
+            .map((layer) => `${expression}/${layer}`),
+        );
+        const missingVisemes = ALL_MOUTH_VISEMES.filter((viseme) => !visemeUrls[viseme]);
+        if (missingExpressions.length || missingVisemes.length) {
+          throw new Error(`Required SDXL facial artwork incomplete for ${character.id}; missing expressions: ${missingExpressions.join(', ') || 'none'}; missing visemes: ${missingVisemes.join(', ') || 'none'}. Refusing procedural facial fallback.`);
+        }
+      }
+
       if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
         const missingParts = CHARACTER_BODY_PARTS.filter((part) => !partUrls[part]);
         throw new Error(`Required SDXL character rig artwork incomplete for ${character.id}: ${Object.keys(partUrls).length}/${CHARACTER_BODY_PARTS.length} valid transparent parts; missing: ${missingParts.join(', ')}. Refusing procedural SVG fallback.`);
@@ -484,8 +617,8 @@ export class CartoonAssetPipeline {
           version: cachedManifest.version,
           hash: cachedManifest.packHash ?? hash,
           views: attachGeneratedPartsToRigViews(rasterizedCached.views, partUrls),
-          expressions: cachedManifest.expressions,
-          visemes: rasterizedCached.visemes,
+          expressions: { ...(cachedManifest.expressions ?? {}), ...expressionUrls },
+          visemes: { ...(rasterizedCached.visemes ?? {}), ...visemeUrls },
           ...(Object.keys(partUrls).length ? { partUrls } : {}),
           ...(fullBodyReady ? {
             fullBodyImagePath: fullBodyPath,
@@ -525,8 +658,8 @@ export class CartoonAssetPipeline {
         version: pack.manifest.version,
         hash: pack.manifest.packHash,
         views: attachGeneratedPartsToRigViews(rasterizedManifest.views, partUrls),
-        expressions: pack.manifest.expressions,
-        visemes: rasterizedManifest.visemes,
+        expressions: { ...(pack.manifest.expressions ?? {}), ...expressionUrls },
+        visemes: { ...(rasterizedManifest.visemes ?? {}), ...visemeUrls },
         ...(Object.keys(partUrls).length ? { partUrls } : {}),
         ...(fullBodyReady ? {
           fullBodyImagePath: fullBodyPath,
