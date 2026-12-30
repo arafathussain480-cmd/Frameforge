@@ -6,14 +6,17 @@ The ComfyUI checkpoint must be installed separately by the operator.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import hmac
 import os
 import re
 import secrets
+import socket
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -43,7 +46,8 @@ class ArtworkRequest(BaseModel):
     sceneId: str | None = None
     characterId: str | None = None
     characterIdentityKey: str | None = None
-    referenceImageUrls: list[str] = Field(default_factory=list)
+    referenceImageUrls: list[str] = Field(default_factory=list, max_length=1)
+    referenceDenoiseStrength: float = Field(default=0.42, ge=0.15, le=0.75)
     provider: str
     model: str
     allowPaidFallback: bool
@@ -67,20 +71,73 @@ def _signature(request_id: str, expires: int) -> str:
     return hmac.new(IMAGE_SIGNING_SECRET.encode(), message, hashlib.sha256).hexdigest()
 
 
+def _download_reference_image(url: str, safe_id: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Reference image must be a credential-free HTTPS URL")
+    host = parsed.hostname.lower()
+    if host in {"localhost", "metadata.google.internal"} or host.endswith((".local", ".internal")):
+        raise HTTPException(status_code=400, detail="Reference image host is not allowed")
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+        if not addresses or any(not ipaddress.ip_address(addr).is_global for addr in addresses):
+            raise HTTPException(status_code=400, detail="Reference image host must resolve to public IP addresses")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Reference image host could not be verified") from exc
+    try:
+        response = session.get(url, timeout=30, allow_redirects=False, stream=True)
+        if response.status_code != 200:
+            raise HTTPException(status_code=400, detail="Reference image download failed")
+        content_type = response.headers.get("content-type", "").split(";")[0].lower()
+        if content_type not in {"image/png", "image/jpeg", "image/webp"}:
+            raise HTTPException(status_code=400, detail="Reference must be PNG, JPEG, or WebP")
+        raw = response.content
+        if not raw or len(raw) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Reference image is empty or exceeds 15 MB")
+        uploaded = session.post(
+            f"{COMFY_URL}/upload/image",
+            files={"image": (f"frameforge-{safe_id}.png", raw, content_type)},
+            data={"type": "input", "overwrite": "true"},
+            timeout=60,
+        )
+        uploaded.raise_for_status()
+        data = uploaded.json()
+        name = data.get("name")
+        if not isinstance(name, str) or not name:
+            raise RuntimeError("ComfyUI did not return an uploaded image name")
+        return f"{data.get('subfolder', '')}/{name}".lstrip("/")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Reference image could not be loaded by ComfyUI") from exc
+
+
 def _workflow(req: ArtworkRequest, filename_prefix: str) -> dict[str, Any]:
     seed = req.seed if req.seed is not None else secrets.randbelow(2**31 - 1)
     positive = req.prompt
     if req.characterIdentityKey:
         positive += f"\nConsistent character identity reference key: {req.characterIdentityKey}."
-    return {
+    workflow = {
         "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": CHECKPOINT}},
         "2": {"class_type": "CLIPTextEncode", "inputs": {"text": positive, "clip": ["1", 1]}},
         "3": {"class_type": "CLIPTextEncode", "inputs": {"text": req.negativePrompt or "low quality, blurry, malformed anatomy, extra limbs, text, watermark, photorealism, 3d render", "clip": ["1", 1]}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": req.width, "height": req.height, "batch_size": 1}},
-        "5": {"class_type": "KSampler", "inputs": {"seed": seed, "steps": 28, "cfg": 7.0, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1.0, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0]}},
         "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
         "7": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["6", 0]}},
     }
+    if req.referenceImageUrls:
+        workflow["4"] = {"class_type": "LoadImage", "inputs": {"image": req.referenceImageUrls[0]}}
+        workflow["8"] = {"class_type": "ImageScale", "inputs": {"image": ["4", 0], "upscale_method": "lanczos", "width": req.width, "height": req.height, "crop": "center"}}
+        workflow["9"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["8", 0], "vae": ["1", 2]}}
+        latent = ["9", 0]
+        denoise = req.referenceDenoiseStrength
+    else:
+        workflow["4"] = {"class_type": "EmptyLatentImage", "inputs": {"width": req.width, "height": req.height, "batch_size": 1}}
+        latent = ["4", 0]
+        denoise = 1.0
+    workflow["5"] = {"class_type": "KSampler", "inputs": {"seed": seed, "steps": 28, "cfg": 7.0, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": denoise, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": latent}}
+    return workflow
 
 
 def _comfy_ready() -> tuple[bool, str | None, int | None]:
@@ -115,8 +172,6 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
         raise HTTPException(status_code=400, detail="Unsupported artwork kind")
     if not (512 <= req.width <= 1536 and 512 <= req.height <= 1536 and req.width % 64 == 0 and req.height % 64 == 0):
         raise HTTPException(status_code=400, detail="Dimensions must be multiples of 64 between 512 and 1536")
-    if req.referenceImageUrls:
-        raise HTTPException(status_code=422, detail="Reference conditioning is not implemented in this worker version; refusing to ignore reference images")
     ready, _, _ = _comfy_ready()
     if not ready:
         raise HTTPException(status_code=503, detail=f"ComfyUI or checkpoint {CHECKPOINT} is not ready")
@@ -135,6 +190,9 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
         raw = output.read_bytes()
     else:
         client_id = secrets.token_hex(16)
+        if req.referenceImageUrls:
+            uploaded_name = _download_reference_image(req.referenceImageUrls[0], safe_id)
+            req = req.model_copy(update={"referenceImageUrls": [uploaded_name]})
         workflow = _workflow(req, safe_id)
         try:
             queued = session.post(f"{COMFY_URL}/prompt", json={"prompt": workflow, "client_id": client_id}, timeout=20)
