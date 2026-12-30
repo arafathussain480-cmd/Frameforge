@@ -88,7 +88,7 @@ const report = {
   provider: config.provider, model: config.model, execution: config.execution,
   paidFallbackEnabled: config.paidFallbackEnabled,
   gpu: health.gpu, vramMb: health.vramMb,
-  assets: [reference, part, environment],
+  assets: [reference, part, environment].map(({ imageUrl: _imageUrl, ...asset }) => asset),
   note: 'Live worker-generated PNGs only. This verifies SDXL generation and PNG delivery, not full episode animation or cinematic quality.',
 };
 await fs.writeFile(path.join(out, 'report.json'), JSON.stringify(report, null, 2));
