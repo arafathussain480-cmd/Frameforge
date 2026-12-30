@@ -16,6 +16,12 @@ export type SdxlArtworkKind =
   | 'environment_background'
   | 'story_prop';
 
+const CHARACTER_PART_IDS = new Set([
+  'head', 'face', 'hair_back', 'hair_front', 'eyes', 'eyebrows', 'eyelids', 'nose', 'mouth', 'neck', 'torso', 'pelvis',
+  'left_upper_arm', 'left_forearm', 'left_hand', 'right_upper_arm', 'right_forearm', 'right_hand',
+  'left_thigh', 'left_shin', 'left_foot', 'right_thigh', 'right_shin', 'right_foot', 'clothing', 'accessories',
+]);
+
 export interface SdxlArtworkRequest {
   requestId: string;
   kind: SdxlArtworkKind;
@@ -187,8 +193,15 @@ export class SdxlArtworkProvider {
       throw new SdxlArtworkProviderError('SDXL dimensions must be multiples of 64 between 512 and 1536.', 'invalid_request');
     }
 
-    if (input.kind === 'character_part' && !input.characterPart) {
-      throw new SdxlArtworkProviderError('characterPart is required for character_part artwork.', 'invalid_request');
+    if (input.kind === 'character_part') {
+      if (!input.characterPart || !CHARACTER_PART_IDS.has(input.characterPart)) {
+        throw new SdxlArtworkProviderError('characterPart must be one of the 26 supported rig identifiers.', 'invalid_request');
+      }
+      if (!input.characterId?.trim() || !input.characterIdentityKey?.trim()) {
+        throw new SdxlArtworkProviderError('characterId and characterIdentityKey are required for identity-consistent character parts.', 'invalid_request');
+      }
+    } else if (input.characterPart !== undefined) {
+      throw new SdxlArtworkProviderError('characterPart is only valid for character_part artwork.', 'invalid_request');
     }
 
     const references = input.referenceImageUrls ?? [];
