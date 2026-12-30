@@ -63,7 +63,28 @@ export function buildFullCharacterReferencePrompt(character: CharacterDesign): s
  * This does not infer pivots or prove segmentation; callers must validate
  * the generated silhouette and alignment before adding it to a live rig.
  */
-export function buildCharacterPartPrompt(character: CharacterDesign, part: CharacterBodyPart): string {
+
+export function buildCharacterViewReferencePrompt(character: CharacterDesign, view: CharacterViewAngle): string {
+  const palette = character.palette;
+  const viewDirection: Record<CharacterViewAngle, string> = {
+    front: 'exact straight-on front view, both eyes and shoulders visible symmetrically',
+    three_quarter: 'three-quarter view facing camera, both eyes visible with natural perspective',
+    profile: 'exact 90-degree side profile facing right, only one eye visible, nose and chin in clear profile',
+    back: 'exact rear view facing away from camera, back of head and clothing visible, no face visible',
+  };
+  return [
+    'Create a full-body character turnaround reference for a professional 2D animated feature.',
+    `Character identity: ${character.name}, ${character.role}. ${character.description}.`,
+    `Required camera angle: ${viewDirection[view]}.`,
+    `Hair: ${character.appearance?.hairStyle ?? 'match master reference'}; face: ${character.appearance?.faceShape ?? 'match master reference'}; clothing: ${character.appearance?.clothingStyle ?? 'match master reference'}.`,
+    `Palette lock: skin ${palette.skinHex}, hair ${palette.hairHex}, shirt ${palette.shirtHex}, trousers ${palette.pantsHex}, accent ${palette.accentHex}.`,
+    'Use the supplied master character image as the only identity and design reference. Preserve the exact same person, age, proportions, hairstyle, clothing design, accessories, painted texture, line weight and colors. Change only the viewing angle.',
+    'Show one complete character from head to shoes in a neutral relaxed standing pose. Entire silhouette inside frame, centered, same scale and proportions as master reference.',
+    'Transparent background, clean alpha cutout, no floor, shadow, scenery, text, labels, watermark, extra people or duplicate limbs. Highly detailed cinematic hand-painted 2D family animation, never 3D or photorealistic.',
+  ].join(' ').slice(0, 11500);
+}
+
+export function buildCharacterPartPrompt(character: CharacterDesign, part: CharacterBodyPart, view: CharacterViewAngle = 'three_quarter'): string {
   const palette = character.palette;
   const appearance = character.appearance ?? {};
   const partDescription: Record<CharacterBodyPart, string> = {
@@ -103,6 +124,7 @@ export function buildCharacterPartPrompt(character: CharacterDesign, part: Chara
   ].filter(Boolean).join('; ');
   return [
     'Create exactly ONE isolated, production-ready 2D animated character rig component.',
+    `Required viewing angle: ${view}. Match the exact perspective of the supplied ${view} turnaround reference; do not rotate or reinterpret the angle.`,
     `Component: ${part}. Draw ${partDescription[part]}.`,
     `Character identity must match exactly: ${character.name}, ${character.role}; ${identity}.`,
     `Palette lock: skin ${palette.skinHex}, hair ${palette.hairHex}, shirt ${palette.shirtHex}, trousers ${palette.pantsHex}, accent ${palette.accentHex}.`,
