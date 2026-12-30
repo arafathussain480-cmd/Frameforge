@@ -9,6 +9,7 @@ on:
       - "server/engines/cartoon2d/rigCompiler.ts"
       - "server/engines/cartoon2d/rigs/rig-v2/**"
       - "worker/sdxl_worker/**"
+      - "tests/character-artwork-library.test.ts"
       - ".github/workflows/sdxl-strict-cartoon-gate.yml"
   pull_request:
     branches: [main]
@@ -18,6 +19,7 @@ on:
       - "server/engines/cartoon2d/rigCompiler.ts"
       - "server/engines/cartoon2d/rigs/rig-v2/**"
       - "worker/sdxl_worker/**"
+      - "tests/character-artwork-library.test.ts"
       - ".github/workflows/sdxl-strict-cartoon-gate.yml"
 
 permissions:
