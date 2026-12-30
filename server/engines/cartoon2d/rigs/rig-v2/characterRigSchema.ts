@@ -272,11 +272,29 @@ export interface ResolvedPartAsset {
  * Deterministic part asset resolver with strict missing-asset fallback.
  * Never crashes an episode when an optional artwork file is absent or unreadable.
  */
+/**
+ * Resolve generated SDXL parts before cached procedural view artwork.
+ * The view pack is a legacy compatibility layer and must never shadow a
+ * verified generated part for the same rig slot.
+ */
 export function resolveCharacterPartAsset(
   pack: CharacterRigAssetPack | undefined,
   view: CharacterViewAngle,
   part: CharacterBodyPart,
 ): ResolvedPartAsset {
+  const directCandidate = pack?.partUrls?.[part];
+  if (directCandidate) {
+    if (isUsableAssetPathOrUrl(directCandidate)) {
+      return { part, url: directCandidate, source: 'part_override', fallbackReason: null };
+    }
+    return {
+      part,
+      url: null,
+      source: 'fallback_procedural',
+      fallbackReason: `Missing or unreadable generated part asset for ${part}`,
+    };
+  }
+
   const viewCandidate = pack?.views?.[view]?.[part];
   if (viewCandidate) {
     if (isUsableAssetPathOrUrl(viewCandidate)) {
@@ -287,19 +305,6 @@ export function resolveCharacterPartAsset(
       url: null,
       source: 'fallback_procedural',
       fallbackReason: `Missing or unreadable view asset for ${view}/${part}`,
-    };
-  }
-
-  const directCandidate = pack?.partUrls?.[part];
-  if (directCandidate) {
-    if (isUsableAssetPathOrUrl(directCandidate)) {
-      return { part, url: directCandidate, source: 'part_override', fallbackReason: null };
-    }
-    return {
-      part,
-      url: null,
-      source: 'fallback_procedural',
-      fallbackReason: `Missing or unreadable part asset for ${part}`,
     };
   }
 
