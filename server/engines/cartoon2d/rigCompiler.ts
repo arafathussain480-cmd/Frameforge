@@ -6,6 +6,7 @@ import {
   type CharacterFramePose,
 } from './motionSolver.ts';
 import {
+  CHARACTER_BODY_PARTS,
   deriveHighlightHex,
   deriveShadeHex,
   getPartPivotAnchor,
@@ -1052,6 +1053,9 @@ function buildEightVisemeSwitchXml(
   // Prefer illustrated SVG mouth artwork from rigAssetPack.visemes when available; fall back safely.
   const visemeLayers = ALL_VISEMES.map((v) => {
     const resolved = resolveCharacterVisemeAsset(design.rigAssetPack, v);
+    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !resolved.url) {
+      throw new Error(`Strict SDXL render cannot use procedural mouth artwork for ${design.id}/${v}.`);
+    }
     const content = resolved.url
       ? importImageLayer(`Viseme_${v}_Art`, resolved.url, 0.24, 0, 0)
       : fallbackVisemeArtwork[v];
@@ -1290,6 +1294,23 @@ function compileCharacterRigLayerV2(
 
   const partUrl = (part: Parameters<typeof resolveCharacterPartAsset>[2]): string | undefined =>
     resolveCharacterPartAsset(design.rigAssetPack, view, part).url ?? undefined;
+
+  if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+    const missingParts = CHARACTER_BODY_PARTS.filter((part) => {
+      const resolved = resolveCharacterPartAsset(design.rigAssetPack, view, part);
+      return !resolved.url || !/\\.png(?:$|[?#])/i.test(resolved.url);
+    });
+    if (missingParts.length) {
+      throw new Error(`Strict SDXL character artwork is incomplete for ${design.id} (${view}); missing transparent PNG body parts: ${missingParts.join(', ')}. SVG/procedural character fallback is disabled.`);
+    }
+    const missingVisemes = ALL_VISEMES.filter((viseme) => {
+      const resolved = resolveCharacterVisemeAsset(design.rigAssetPack, viseme);
+      return !resolved.url || !/\\.png(?:$|[?#])/i.test(resolved.url);
+    });
+    if (missingVisemes.length) {
+      throw new Error(`Strict SDXL lip artwork is incomplete for ${design.id}; missing PNG visemes: ${missingVisemes.join(', ')}. Procedural mouth fallback is disabled.`);
+    }
+  }
 
   // Separate ground-pinned directional cast shadow (NEVER inherits root bounce/jump Y).
   const shadowOffsetX = lighting?.shadowOffsetX ?? 0;
