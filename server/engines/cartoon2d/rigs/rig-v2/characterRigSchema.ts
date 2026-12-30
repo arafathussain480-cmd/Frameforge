@@ -282,7 +282,10 @@ export function resolveCharacterPartAsset(
   view: CharacterViewAngle,
   part: CharacterBodyPart,
 ): ResolvedPartAsset {
-  const directCandidate = pack?.partUrls?.[part];
+  // SDXL partUrls are generated from the three-quarter master reference.
+  // Never reuse those cutouts for front/profile/back: their anatomy and pivots
+  // are view-dependent. Those views must use their own view-specific assets.
+  const directCandidate = view === 'three_quarter' ? pack?.partUrls?.[part] : undefined;
   if (directCandidate) {
     if (isUsableAssetPathOrUrl(directCandidate)) {
       return { part, url: directCandidate, source: 'part_override', fallbackReason: null };
