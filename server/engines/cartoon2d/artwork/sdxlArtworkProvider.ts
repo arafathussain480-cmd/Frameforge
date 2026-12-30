@@ -12,6 +12,7 @@ export type SdxlArtworkKind =
   | 'character_reference'
   | 'character_expression'
   | 'character_pose'
+  | 'character_part'
   | 'environment_background'
   | 'story_prop';
 
@@ -25,6 +26,8 @@ export interface SdxlArtworkRequest {
   seed?: number;
   sceneId?: string;
   characterId?: string;
+  /** Required for character_part; one articulated body-part identifier. */
+  characterPart?: 'head' | 'face' | 'hair_back' | 'hair_front' | 'eyes' | 'eyebrows' | 'eyelids' | 'nose' | 'mouth' | 'neck' | 'torso' | 'pelvis' | 'left_upper_arm' | 'left_forearm' | 'left_hand' | 'right_upper_arm' | 'right_forearm' | 'right_hand' | 'left_thigh' | 'left_shin' | 'left_foot' | 'right_thigh' | 'right_shin' | 'right_foot' | 'clothing' | 'accessories';
   /** Stable identity key reused across scenes for the same character. */
   characterIdentityKey?: string;
   /** HTTPS reference images for image-to-image / identity conditioning. */
@@ -182,6 +185,10 @@ export class SdxlArtworkProvider {
       width % 64 !== 0 || height % 64 !== 0
     ) {
       throw new SdxlArtworkProviderError('SDXL dimensions must be multiples of 64 between 512 and 1536.', 'invalid_request');
+    }
+
+    if (input.kind === 'character_part' && !input.characterPart) {
+      throw new SdxlArtworkProviderError('characterPart is required for character_part artwork.', 'invalid_request');
     }
 
     const references = input.referenceImageUrls ?? [];
