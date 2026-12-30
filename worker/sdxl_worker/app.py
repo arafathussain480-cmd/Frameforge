@@ -257,7 +257,7 @@ def generate(req: ArtworkRequest, authorization: str | None = Header(default=Non
             output_buffer = BytesIO()
             cutout.save(output_buffer, format="PNG", optimize=True)
             raw = output_buffer.getvalue()
-            if not raw.startswith(b"\\x89PNG\\r\\n\\x1a\\n") or len(raw) > 15 * 1024 * 1024:
+            if not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) > 15 * 1024 * 1024:
                 raise RuntimeError("Transparent cutout output failed PNG validation")
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             temp = output.with_suffix(".tmp")
