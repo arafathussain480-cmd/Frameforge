@@ -56,4 +56,18 @@ assert.equal(hasTransparentPngPixels(onePixelRgbaPng(0)), true, 'transparent RGB
 assert.equal(hasTransparentPngPixels(onePixelRgbaPng(128)), true, 'partially transparent RGBA pixel must be detected');
 assert.equal(hasTransparentPngPixels(onePixelRgbaPng(255)), false, 'opaque RGBA pixel must not be called a cutout');
 assert.equal(hasTransparentPngPixels(Buffer.from('not a png')), false, 'invalid data must fail closed');
+
+function pngWithInvalidSecondRow(): Buffer {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(2, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  // First row is transparent; second row uses unsupported filter 5.
+  const idat = deflateSync(Buffer.from([0, 40, 90, 120, 0, 5, 20, 30, 40]));
+  return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+assert.equal(hasTransparentPngPixels(pngWithInvalidSecondRow()), false, 'later malformed rows must invalidate the entire PNG');
 console.log('PASS: full-body artwork requests alpha cutouts and PNG transparency is verified from decoded pixels.');
