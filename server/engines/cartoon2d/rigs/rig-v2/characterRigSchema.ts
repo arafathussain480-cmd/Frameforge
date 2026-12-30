@@ -277,6 +277,24 @@ export function resolveCharacterPartAsset(
   view: CharacterViewAngle,
   part: CharacterBodyPart,
 ): ResolvedPartAsset {
+  // SDXL-generated articulated parts are currently authored for the
+  // three-quarter reference view only. Prefer them there; never stretch that
+  // perspective into front/profile/back views.
+  if (view === 'three_quarter') {
+    const directCandidate = pack?.partUrls?.[part];
+    if (directCandidate) {
+      if (isUsableAssetPathOrUrl(directCandidate)) {
+        return { part, url: directCandidate, source: 'part_override', fallbackReason: null };
+      }
+      return {
+        part,
+        url: null,
+        source: 'fallback_procedural',
+        fallbackReason: `Missing or unreadable SDXL part asset for ${part}`,
+      };
+    }
+  }
+
   const viewCandidate = pack?.views?.[view]?.[part];
   if (viewCandidate) {
     if (isUsableAssetPathOrUrl(viewCandidate)) {
@@ -287,19 +305,6 @@ export function resolveCharacterPartAsset(
       url: null,
       source: 'fallback_procedural',
       fallbackReason: `Missing or unreadable view asset for ${view}/${part}`,
-    };
-  }
-
-  const directCandidate = pack?.partUrls?.[part];
-  if (directCandidate) {
-    if (isUsableAssetPathOrUrl(directCandidate)) {
-      return { part, url: directCandidate, source: 'part_override', fallbackReason: null };
-    }
-    return {
-      part,
-      url: null,
-      source: 'fallback_procedural',
-      fallbackReason: `Missing or unreadable part asset for ${part}`,
     };
   }
 
