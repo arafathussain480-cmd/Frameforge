@@ -457,6 +457,10 @@ export class CartoonAssetPipeline {
         }
         if (partBytes) partUrls[part] = partPath;
       }
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
+        const missingParts = CHARACTER_BODY_PARTS.filter((part) => !partUrls[part]);
+        throw new Error(`Required SDXL character rig artwork incomplete for ${character.id}: ${Object.keys(partUrls).length}/${CHARACTER_BODY_PARTS.length} valid transparent parts; missing: ${missingParts.join(', ')}. Refusing procedural SVG fallback.`);
+      }
       const fullBodyHasTransparentPixels = fullBodyReady && hasTransparentPngPixels(fs.readFileSync(fullBodyPath));
       if (fullBodyReady) {
         character.rigAssetPack = {
