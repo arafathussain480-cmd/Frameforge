@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import type { MediaStorageAdapter } from '../../storage/types.ts';
-import { queryDb } from '../../db/client.ts';
+import type { MediaStorageAdapter } from '../../../storage/types.ts';
+import { queryDb } from '../../../db/client.ts';
 
 export interface CartoonArtworkLibraryInput {
   kind: 'character_reference' | 'character_expression' | 'character_pose' | 'environment_background' | 'story_prop' | 'animal_reference';
