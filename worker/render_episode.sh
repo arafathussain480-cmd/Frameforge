@@ -105,6 +105,9 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       timeoutMs: Number(process.env.SDXL_WORKER_TIMEOUT_MS || 900000),
     });
     const sdxlReady = sdxlProvider.getConfiguration().configured;
+    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlReady) {
+      throw new Error('SDXL artwork is required for this v2 verification, but SDXL_WORKER_URL or SDXL_WORKER_TOKEN is missing/invalid. Refusing SVG/procedural fallback.');
+    }
     console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
