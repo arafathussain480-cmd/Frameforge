@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 import { hasTransparentPngPixels } from '../server/engines/cartoon2d/artwork/pngTransparency.ts';
-import { buildCharacterPartPrompt, buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
+import { attachGeneratedPartsToRigViews, buildCharacterPartPrompt, buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
+import { resolveCharacterPartAsset } from '../server/engines/cartoon2d/rigs/rig-v2/characterRigSchema.ts';
 import { SdxlArtworkProvider, SdxlArtworkProviderError } from '../server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import type { CharacterDesign } from '../server/engines/cartoon2d/types.ts';
+import { CHARACTER_BODY_PARTS } from '../server/engines/cartoon2d/rigs/rig-v2/characterRigSchema.ts';
 
 const character: CharacterDesign = {
   id: 'amina', name: 'Amina', role: 'lead',
@@ -74,7 +76,25 @@ assert.equal(hasTransparentPngPixels(pngWithInvalidSecondRow()), false, 'later m
 console.log('PASS: full-body artwork requests alpha cutouts and PNG transparency is verified from decoded pixels.');
 
 
-for (const part of ['head', 'left_hand', 'right_foot', 'torso', 'mouth'] as const) {
+const proceduralViews = {
+  front: { left_hand: '/cache/front-left-hand.svg' },
+  three_quarter: { left_hand: '/cache/three-quarter-left-hand.svg', torso: '/cache/three-quarter-torso.svg' },
+  profile: { left_hand: '/cache/profile-left-hand.svg' },
+  back: { left_hand: '/cache/back-left-hand.svg' },
+};
+const generatedParts = { left_hand: '/cache/generated/left_hand.png', torso: '/cache/generated/torso.png' };
+const attachedViews = attachGeneratedPartsToRigViews(proceduralViews, generatedParts);
+assert.equal(attachedViews.front?.left_hand, proceduralViews.front.left_hand, 'front view must keep its own artwork');
+assert.equal(attachedViews.profile?.left_hand, proceduralViews.profile.left_hand, 'profile view must keep its own artwork');
+assert.equal(attachedViews.back?.left_hand, proceduralViews.back.left_hand, 'back view must keep its own artwork');
+assert.equal(attachedViews.three_quarter?.left_hand, generatedParts.left_hand, 'three-quarter view must use generated SDXL part');
+assert.equal(attachedViews.three_quarter?.torso, generatedParts.torso, 'generated torso must override procedural three-quarter torso');
+assert.equal(resolveCharacterPartAsset({ views: attachedViews }, 'three_quarter', 'left_hand').url, generatedParts.left_hand, 'Synfig rig resolver must select generated part');
+assert.equal(resolveCharacterPartAsset({ views: attachedViews }, 'front', 'left_hand').url, proceduralViews.front.left_hand, 'Synfig rig resolver must retain front fallback');
+assert.equal(attachGeneratedPartsToRigViews(proceduralViews, {}), proceduralViews, 'empty generated parts must not alter rig views');
+
+assert.equal(CHARACTER_BODY_PARTS.length, 26, 'the production part library must cover all 26 articulated slots');
+for (const part of CHARACTER_BODY_PARTS) {
   const partPrompt = buildCharacterPartPrompt(character, part);
   assert.match(partPrompt, new RegExp(part));
   assert.match(partPrompt, /Amina/);
@@ -85,7 +105,7 @@ for (const part of ['head', 'left_hand', 'right_foot', 'torso', 'mouth'] as cons
 }
 assert.match(buildCharacterPartPrompt(character, 'left_hand'), /left hand only/);
 assert.match(buildCharacterPartPrompt(character, 'right_hand'), /right hand only/);
-console.log('PASS: isolated rig-part prompts preserve character identity, palette and per-part scope.');
+console.log('PASS: all 26 isolated rig-part prompts preserve character identity, palette and per-part scope.');
 
 const provider = new SdxlArtworkProvider();
 async function expectInvalidArtworkRequest(request: Record<string, unknown>, message: string): Promise<void> {
