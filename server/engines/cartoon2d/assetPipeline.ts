@@ -369,10 +369,8 @@ export class CartoonAssetPipeline {
           ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
           ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
           fullBodyHasTransparentPixels,
-          ...(fullBodyHasTransparentPixels ? {
-            fullBodyCutoutImagePath: fullBodyPath,
-            ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
-          } : {}),
+          fullBodyCutoutImagePath: fullBodyHasTransparentPixels ? fullBodyPath : undefined,
+          fullBodyCutoutImageUrl: fullBodyHasTransparentPixels ? fullBodyUrl : undefined,
         };
       }
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
