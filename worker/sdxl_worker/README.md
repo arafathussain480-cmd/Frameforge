@@ -35,7 +35,9 @@ This authenticated HTTP bridge runs beside a separately hosted ComfyUI instance 
 - `GET /health` checks ComfyUI, the configured checkpoint, and public image delivery configuration.
 - `POST /v1/artwork/generate` accepts only SDXL Base requests with paid fallback and FLUX disabled.
 - Optional reference-image conditioning downloads one credential-free public HTTPS image and feeds it to ComfyUI; private IPs, redirects, unsupported media types, and oversized inputs are rejected.
-- Only `character_reference` requests enter background removal. The worker uses the open-source `rembg[cpu]` package, verifies that output contains transparent pixels, and fails closed if the runtime is unavailable or segmentation produces an opaque result.
+- `character_reference` and `character_part` requests enter background removal. The worker uses the open-source `rembg[cpu]` package, verifies that output contains transparent pixels, and fails closed if the runtime is unavailable or segmentation produces an opaque result.
+- `character_part` requires a `characterPart` identifier from the supported 26-part rig vocabulary and may use one HTTPS full-character reference image for SDXL image conditioning. The caller must prompt for one isolated part and preserve its intended pivot/alignment.
+- Background removal only removes the generated image background; it does **not** split a full-body image into limbs or guarantee that the requested part is isolated, correctly aligned, or animation-ready. Those properties must be checked before any part is adopted by the Synfig rig.
 - Other artwork kinds remain ordinary PNGs and do not run segmentation.
 - `GET /v1/artwork/image/{requestId}` serves PNG output through a seven-day HMAC-signed URL.
 - ComfyUI should stay on localhost; do not expose port 8188 publicly.
@@ -44,6 +46,6 @@ This authenticated HTTP bridge runs beside a separately hosted ComfyUI instance 
 
 - A GPU session must remain alive during generation. Colab availability and daily access are not guaranteed; this worker does not keep a GPU alive.
 - Background removal runs on CPU and may be slow. Its visual quality has not yet been validated on real FrameForge character generations.
-- Output is still a single PNG reference/cutout, not an articulated character rig or proof of natural limb animation.
+- Output is still a single PNG reference/cutout per request, not an articulated character rig or proof of natural limb animation. This change adds the request contract only; the episode pipeline does not yet generate, validate, cache, or connect all 26 part assets.
 - Cloudinary persistence, production deployment, identity consistency across a full episode, and final MP4 quality require live end-to-end verification.
 - No paid provider or FLUX fallback is enabled.
