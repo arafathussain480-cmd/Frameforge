@@ -94,3 +94,15 @@ Run from `worker/sdxl_worker`. Expose port 8099 through an HTTPS tunnel and set 
 - Reference-image conditioning is explicitly rejected in this first worker version rather than silently ignored.
 - The worker currently creates a single flat SDXL image. It does **not** yet produce separated riggable character parts, expression/viseme assets, or layered environments. It also requires a live GPU/ComfyUI session and is not a guaranteed always-on free service.
 - This worker has not yet been deployed to a GPU session or verified with a real generated image. Do not treat it as production artwork until a real image and a complete rendered MP4 pass the visual quality gate.
+
+
+## Pipeline integration (opt-in)
+
+The Rig V2 asset pipeline now accepts an optional `SdxlArtworkProvider`. The orchestration layer configures it only when both runtime variables are present:
+
+- `SDXL_WORKER_URL`: HTTPS base URL of the currently running SDXL worker.
+- `SDXL_WORKER_TOKEN`: the worker bearer token (store only in deployment secrets; never commit it).
+
+When configured, the pipeline generates a scene-specific 1024×1024 environment image and uses it as the environment **far plane**. The existing procedural sky, mid, ground, and foreground planes remain in place. The image is cached locally by prompt hash. If the worker is not configured or generation/download/PNG validation fails, the existing procedural environment remains the fallback; episode preparation does not fail solely because the temporary GPU worker is offline.
+
+This first integration is deliberately limited to environment backgrounds. It does not yet generate identity-consistent characters, riggable body parts, expressions, visemes, or story props. The SDXL worker's temporary Colab tunnel must remain online during generation. The current 1024×1024 worker output is placed into the Synfig environment far-plane import and is not a true five-layer SDXL scene.
