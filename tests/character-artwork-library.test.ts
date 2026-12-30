@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 import { hasTransparentPngPixels } from '../server/engines/cartoon2d/artwork/pngTransparency.ts';
 import { buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
+import { SdxlArtworkProvider, SdxlArtworkProviderError } from '../server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import type { CharacterDesign } from '../server/engines/cartoon2d/types.ts';
 
 const character: CharacterDesign = {
@@ -71,3 +72,25 @@ function pngWithInvalidSecondRow(): Buffer {
 
 assert.equal(hasTransparentPngPixels(pngWithInvalidSecondRow()), false, 'later malformed rows must invalidate the entire PNG');
 console.log('PASS: full-body artwork requests alpha cutouts and PNG transparency is verified from decoded pixels.');
+
+const provider = new SdxlArtworkProvider();
+async function expectInvalidArtworkRequest(request: Record<string, unknown>, message: string): Promise<void> {
+  try {
+    await provider.generate({ requestId: 'part-contract-test', kind: 'character_part', prompt: 'isolated cartoon part', ...request } as any);
+    assert.fail(message);
+  } catch (error) {
+    assert.ok(error instanceof SdxlArtworkProviderError, message);
+    assert.equal((error as SdxlArtworkProviderError).code, 'invalid_request', message);
+  }
+}
+await expectInvalidArtworkRequest({ characterPart: 'wing', characterId: 'amina', characterIdentityKey: 'stable-amina-key' }, 'unknown body parts must be rejected');
+await expectInvalidArtworkRequest({ characterPart: 'left_hand', characterId: 'amina' }, 'character parts must include a stable identity key');
+await expectInvalidArtworkRequest({ characterPart: 'left_hand', characterIdentityKey: 'stable-amina-key' }, 'character parts must include a character id');
+try {
+  await provider.generate({ requestId: 'wrong-kind', kind: 'character_reference', prompt: 'full character', characterPart: 'left_hand' } as any);
+  assert.fail('characterPart must not leak into non-part requests');
+} catch (error) {
+  assert.ok(error instanceof SdxlArtworkProviderError);
+  assert.equal((error as SdxlArtworkProviderError).code, 'invalid_request');
+}
+console.log('PASS: SDXL character-part requests reject unknown parts and require stable character identity.');
