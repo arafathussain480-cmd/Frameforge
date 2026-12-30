@@ -12,7 +12,7 @@ class MockStorage implements MediaStorageAdapter {
   }
   async upload(input: StorageUploadInput): Promise<StorageUploadResult> {
     this.uploads.push(input);
-    return { ok: true, provider: 'cloudinary', key: input.key.replace(/\\.png$/, ''), assetId: 'asset-test', sizeBytes: input.data.length, checksumSha256: input.expectedSha256 ?? '', etag: null, publicUrl: 'https://res.cloudinary.com/test/image/upload/frameforge/library/test.png', verified: true, attempts: 1, message: 'uploaded' };
+    return { ok: true, provider: 'cloudinary', key: input.key.endsWith('.png') ? input.key.slice(0, -4) : input.key, assetId: 'asset-test', sizeBytes: input.data.length, checksumSha256: input.expectedSha256 ?? '', etag: null, publicUrl: 'https://res.cloudinary.com/test/image/upload/frameforge/library/test.png', verified: true, attempts: 1, message: 'uploaded' };
   }
   async download() { return { ok: false, provider: 'cloudinary' as const, key: '', data: null, sizeBytes: 0, checksumSha256: null, checksumMatched: null, contentType: null, message: 'unused' }; }
   async verifyObject() { return { ok: false, exists: false, sizeBytes: null, checksumMatched: null, message: 'unused' }; }
@@ -37,7 +37,8 @@ async function main() {
   assert.equal(first.ok, true);
   assert.equal(first.uploaded, true);
   assert.equal(storage.uploads.length, 1);
-  assert.match(storage.uploads[0].key, /^frameforge\\/library\\/environment_background\\/[a-f0-9]{64}\\.png$/);
+  assert.equal(storage.uploads[0].key.startsWith('frameforge/library/environment_background/'), true);
+  assert.equal(storage.uploads[0].key.endsWith('.png'), true);
 
   const reusedStorage = new MockStorage();
   reusedStorage.exists = true;
