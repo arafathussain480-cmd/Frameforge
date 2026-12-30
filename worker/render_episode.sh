@@ -86,6 +86,9 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     manifest.rigCompilerVersion === 'synfig-rig-v2' ||
     manifest.characters.some((c) => c.rigVersion === 'synfig-rig-v2') ||
     manifest.scenes.some((s) => s.rigCompilerVersion === 'synfig-rig-v2');
+  // Production v2 must never silently emit procedural SVG/shape artwork.
+  // Legacy v1 remains backward compatible; v2 requires a live SDXL worker or verified cached artwork.
+  if (usesV2) process.env.REQUIRE_SDXL_ARTWORK = 'true';
   const outDir = process.argv[2];
   if (usesV2) {
     if (!Array.isArray(manifest.animals) || manifest.animals.length === 0) {

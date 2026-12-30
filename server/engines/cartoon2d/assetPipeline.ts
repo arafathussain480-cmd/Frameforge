@@ -457,6 +457,9 @@ export class CartoonAssetPipeline {
         }
         if (partBytes) partUrls[part] = partPath;
       }
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !fullBodyReady) {
+        throw new Error(`Required SDXL full-character reference unavailable for ${character.id}. Refusing to generate identity-conditioned rig parts without the reference.`);
+      }
       if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
         const missingParts = CHARACTER_BODY_PARTS.filter((part) => !partUrls[part]);
         throw new Error(`Required SDXL character rig artwork incomplete for ${character.id}: ${Object.keys(partUrls).length}/${CHARACTER_BODY_PARTS.length} valid transparent parts; missing: ${missingParts.join(', ')}. Refusing procedural SVG fallback.`);
@@ -563,6 +566,9 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
+        throw new Error(`Required SDXL environment artwork unavailable for scene ${scene.id}. Refusing procedural environment fallback.`);
+      }
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
 
       if (cachedEnv && cachedEnv.layers) {
