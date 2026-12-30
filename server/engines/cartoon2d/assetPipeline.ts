@@ -566,72 +566,107 @@ export class CartoonAssetPipeline {
       if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
         throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
       }
-      const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-
-      if (cachedEnv && cachedEnv.layers) {
-        cacheHits++;
-        const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
-        if (sdxlEnvironmentPath) rasterizedCachedEnv.layers = { ...rasterizedCachedEnv.layers, far: sdxlEnvironmentPath };
-        environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
-        const cachedPackId = cachedEnv.packId ?? `${envType}-${hash}`;
-        const cachedPackHash = cachedEnv.packHash ?? hash;
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+        // Strict production mode: SDXL supplies the complete background image.
+        // Do not materialize, restore, or rasterize the legacy procedural SVG planes.
+        const sdxlLayers: Record<string, string> = {
+          sky: '',
+          far: sdxlEnvironmentPath!,
+          mid: '',
+          ground: '',
+          foreground: '',
+        };
+        const sdxlPackHash = crypto.createHash('sha256')
+          .update(`sdxl-background:${scene.id}:${sdxlEnvironmentPath}`)
+          .digest('hex').slice(0, 16);
+        environmentLayersByScene[scene.id] = sdxlLayers;
         scene.environmentSpec = {
           ...(scene.environmentSpec ?? {}),
           environmentType: envType,
-          packId: cachedPackId,
-          packHash: cachedPackHash,
-          layerAssetUrls: rasterizedCachedEnv.layers,
+          packId: `sdxl-${envType}-${sdxlPackHash}`,
+          packHash: sdxlPackHash,
+          layerAssetUrls: sdxlLayers,
         };
         environmentMetaByScene[scene.id] = {
           environmentType: envType,
-          packId: cachedPackId,
-          packHash: cachedPackHash,
-          layers: rasterizedCachedEnv.layers,
-        };
-        assets.push({
-          type: 'environment',
-          sceneId: scene.id,
-          environmentType: envType,
-          cached: true,
-          packHash: cachedEnv.packHash ?? hash,
-          layerAssetUrls: rasterizedCachedEnv.layers,
-        });
-      } else {
-        const { manifest } = materializeEnvironmentPack({
-          environmentType: envType,
-          timeOfDay,
-          weather,
-          cacheRootDir: this.cacheRootDir,
-          lightingTintHex: scene.environmentSpec?.lightingTintHex,
-          parallaxDepths: scene.environmentSpec?.parallaxDepths,
-        });
-        fs.mkdirSync(path.dirname(marker), { recursive: true });
-        fs.writeFileSync(marker, JSON.stringify(manifest));
-        generatedCount++;
-        const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
-        if (sdxlEnvironmentPath) rasterizedManifest.layers = { ...rasterizedManifest.layers, far: sdxlEnvironmentPath };
-        environmentLayersByScene[scene.id] = rasterizedManifest.layers;
-        scene.environmentSpec = {
-          ...(scene.environmentSpec ?? {}),
-          environmentType: envType,
-          packId: manifest.packId,
-          packHash: manifest.packHash,
-          layerAssetUrls: rasterizedManifest.layers,
-        };
-        environmentMetaByScene[scene.id] = {
-          environmentType: envType,
-          packId: manifest.packId,
-          packHash: manifest.packHash,
-          layers: rasterizedManifest.layers,
+          packId: `sdxl-${envType}-${sdxlPackHash}`,
+          packHash: sdxlPackHash,
+          layers: sdxlLayers,
         };
         assets.push({
           type: 'environment',
           sceneId: scene.id,
           environmentType: envType,
           cached: false,
-          packHash: manifest.packHash,
-          layerAssetUrls: rasterizedManifest.layers,
+          source: 'sdxl-comfyui',
+          imagePath: sdxlEnvironmentPath,
+          layerAssetUrls: sdxlLayers,
         });
+      } else {
+        const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
+        if (cachedEnv && cachedEnv.layers) {
+          cacheHits++;
+          const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
+          environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
+          const cachedPackId = cachedEnv.packId ?? `${envType}-${hash}`;
+          const cachedPackHash = cachedEnv.packHash ?? hash;
+          scene.environmentSpec = {
+            ...(scene.environmentSpec ?? {}),
+            environmentType: envType,
+            packId: cachedPackId,
+            packHash: cachedPackHash,
+            layerAssetUrls: rasterizedCachedEnv.layers,
+          };
+          environmentMetaByScene[scene.id] = {
+            environmentType: envType,
+            packId: cachedPackId,
+            packHash: cachedPackHash,
+            layers: rasterizedCachedEnv.layers,
+          };
+          assets.push({
+            type: 'environment',
+            sceneId: scene.id,
+            environmentType: envType,
+            cached: true,
+            packHash: cachedEnv.packHash ?? hash,
+            layerAssetUrls: rasterizedCachedEnv.layers,
+          });
+        } else {
+          const { manifest } = materializeEnvironmentPack({
+            environmentType: envType,
+            timeOfDay,
+            weather,
+            cacheRootDir: this.cacheRootDir,
+            lightingTintHex: scene.environmentSpec?.lightingTintHex,
+            parallaxDepths: scene.environmentSpec?.parallaxDepths,
+          });
+          fs.mkdirSync(path.dirname(marker), { recursive: true });
+          fs.writeFileSync(marker, JSON.stringify(manifest));
+          generatedCount++;
+          const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
+          environmentLayersByScene[scene.id] = rasterizedManifest.layers;
+          scene.environmentSpec = {
+            ...(scene.environmentSpec ?? {}),
+            environmentType: envType,
+            packId: manifest.packId,
+            packHash: manifest.packHash,
+            layerAssetUrls: rasterizedManifest.layers,
+          };
+          environmentMetaByScene[scene.id] = {
+            environmentType: envType,
+            packId: manifest.packId,
+            packHash: manifest.packHash,
+            layers: rasterizedManifest.layers,
+          };
+          assets.push({
+            type: 'environment',
+            sceneId: scene.id,
+            environmentType: envType,
+            cached: false,
+            packHash: manifest.packHash,
+            layerAssetUrls: rasterizedManifest.layers,
+          });
+        }
       }
     }
 
