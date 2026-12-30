@@ -263,15 +263,18 @@ export class CartoonAssetPipeline {
       }
     };
 
-    const collectViewsForCharacter = (characterId: string, preferredView?: string): string[] => {
-      const views = new Set<string>();
-      if (preferredView) views.add(preferredView);
+    const isCharacterViewAngle = (value: string): value is CharacterViewAngle =>
+      value === 'front' || value === 'three_quarter' || value === 'profile' || value === 'back';
+
+    const collectViewsForCharacter = (characterId: string, preferredView?: string): CharacterViewAngle[] => {
+      const views = new Set<CharacterViewAngle>();
+      if (preferredView && isCharacterViewAngle(preferredView)) views.add(preferredView);
       for (const scene of episode.scenes ?? []) {
         for (const placement of scene.characters ?? []) {
           if (placement.characterId !== characterId) continue;
-          if (placement.view) views.add(placement.view);
+          if (placement.view && isCharacterViewAngle(placement.view)) views.add(placement.view);
           for (const beat of placement.beats ?? []) {
-            if (beat.targetView) views.add(beat.targetView);
+            if (beat.targetView && isCharacterViewAngle(beat.targetView)) views.add(beat.targetView);
           }
         }
       }
