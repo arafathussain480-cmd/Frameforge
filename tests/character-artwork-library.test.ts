@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 import { hasTransparentPngPixels } from '../server/engines/cartoon2d/artwork/pngTransparency.ts';
-import { attachGeneratedPartsToRigViews, buildCharacterPartPrompt, buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
+import { attachGeneratedPartsToRigViews, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
 import { resolveCharacterPartAsset } from '../server/engines/cartoon2d/rigs/rig-v2/characterRigSchema.ts';
 import { SdxlArtworkProvider, SdxlArtworkProviderError } from '../server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import type { CharacterDesign } from '../server/engines/cartoon2d/types.ts';
@@ -106,6 +106,47 @@ for (const part of CHARACTER_BODY_PARTS) {
 assert.match(buildCharacterPartPrompt(character, 'left_hand'), /left hand only/);
 assert.match(buildCharacterPartPrompt(character, 'right_hand'), /right hand only/);
 console.log('PASS: all 26 isolated rig-part prompts preserve character identity, palette and per-part scope.');
+
+for (const view of ['front', 'three_quarter', 'profile', 'back'] as const) {
+  const viewPrompt = buildCharacterViewReferencePrompt(character, view);
+  assert.match(viewPrompt, new RegExp(view.replace('_', '[- ]?')));
+  assert.match(viewPrompt, /same person/);
+  assert.match(viewPrompt, /Transparent background/);
+  assert.match(buildCharacterPartPrompt(character, 'left_hand', view), new RegExp(view));
+}
+assert.match(buildCharacterViewReferencePrompt(character, 'profile'), /90-degree side profile/);
+assert.match(buildCharacterViewReferencePrompt(character, 'back'), /rear view facing away/);
+console.log('PASS: four camera-view prompts preserve character identity and specify distinct turnaround angles.');
+
+const originalStrictMode = process.env.REQUIRE_SDXL_ARTWORK;
+process.env.REQUIRE_SDXL_ARTWORK = 'true';
+try {
+  const strictViews = {
+    front: { left_hand: 'assets/generated/front-left-hand.png' },
+    three_quarter: { left_hand: 'assets/generated/three-quarter-left-hand.png' },
+    profile: { left_hand: 'assets/generated/profile-left-hand.png' },
+    back: { left_hand: 'assets/generated/back-left-hand.png' },
+  };
+  for (const view of ['front', 'three_quarter', 'profile', 'back'] as const) {
+    const resolved = resolveCharacterPartAsset({ views: strictViews }, view, 'left_hand');
+    assert.equal(resolved.url, strictViews[view].left_hand);
+    assert.equal(resolved.fallbackReason, null);
+  }
+  const blockedLegacy = resolveCharacterPartAsset({
+    views: {
+      front: { left_hand: 'assets/legacy/front-left-hand.svg' },
+      three_quarter: { left_hand: 'assets/legacy/three-quarter-left-hand.png' },
+      profile: { left_hand: 'assets/legacy/profile-left-hand.svg' },
+      back: { left_hand: 'assets/legacy/back-left-hand.svg' },
+    },
+  }, 'front', 'left_hand');
+  assert.equal(blockedLegacy.url, null, 'strict mode must reject legacy SVG view artwork');
+} finally {
+  if (originalStrictMode === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
+  else process.env.REQUIRE_SDXL_ARTWORK = originalStrictMode;
+}
+console.log('PASS: strict rig resolver selects native SDXL PNG parts across all four views and rejects SVG.');
+
 
 const provider = new SdxlArtworkProvider();
 async function expectInvalidArtworkRequest(request: Record<string, unknown>, message: string): Promise<void> {
