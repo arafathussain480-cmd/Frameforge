@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { deflateSync } from 'node:zlib';
+import { hasTransparentPngPixels } from '../server/engines/cartoon2d/artwork/pngTransparency.ts';
 import { buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
 import type { CharacterDesign } from '../server/engines/cartoon2d/types.ts';
 
@@ -21,5 +23,37 @@ assert.match(prompt, /long_wavy/);
 assert.match(prompt, /#A66F48/);
 assert.match(prompt, /not 3D/);
 assert.match(prompt, /no watermark/);
+assert.match(prompt, /Transparent background/);
 assert.ok(prompt.length <= 11500);
 console.log('PASS: complete character SDXL prompt preserves character identity, appearance and palette.');
+
+function pngChunk(type: string, payload: Buffer): Buffer {
+  const out = Buffer.alloc(12 + payload.length);
+  out.writeUInt32BE(payload.length, 0);
+  out.write(type, 4, 4, 'ascii');
+  payload.copy(out, 8);
+  // CRC is not needed by the decoder under test; retain the correct PNG chunk layout.
+  return out;
+}
+
+function onePixelRgbaPng(alpha: number): Buffer {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const idat = deflateSync(Buffer.from([0, 40, 90, 120, alpha]));
+  return Buffer.concat([
+    signature,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+assert.equal(hasTransparentPngPixels(onePixelRgbaPng(0)), true, 'transparent RGBA pixel must be detected');
+assert.equal(hasTransparentPngPixels(onePixelRgbaPng(128)), true, 'partially transparent RGBA pixel must be detected');
+assert.equal(hasTransparentPngPixels(onePixelRgbaPng(255)), false, 'opaque RGBA pixel must not be called a cutout');
+assert.equal(hasTransparentPngPixels(Buffer.from('not a png')), false, 'invalid data must fail closed');
+console.log('PASS: full-body artwork requests alpha cutouts and PNG transparency is verified from decoded pixels.');
