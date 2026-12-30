@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 import { hasTransparentPngPixels } from '../server/engines/cartoon2d/artwork/pngTransparency.ts';
-import { buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
+import { buildCharacterPartPrompt, buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
 import { SdxlArtworkProvider, SdxlArtworkProviderError } from '../server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import type { CharacterDesign } from '../server/engines/cartoon2d/types.ts';
 
@@ -72,6 +72,20 @@ function pngWithInvalidSecondRow(): Buffer {
 
 assert.equal(hasTransparentPngPixels(pngWithInvalidSecondRow()), false, 'later malformed rows must invalidate the entire PNG');
 console.log('PASS: full-body artwork requests alpha cutouts and PNG transparency is verified from decoded pixels.');
+
+
+for (const part of ['head', 'left_hand', 'right_foot', 'torso', 'mouth'] as const) {
+  const partPrompt = buildCharacterPartPrompt(character, part);
+  assert.match(partPrompt, new RegExp(part));
+  assert.match(partPrompt, /Amina/);
+  assert.match(partPrompt, /#A66F48/);
+  assert.match(partPrompt, /exactly ONE isolated/);
+  assert.match(partPrompt, /Transparent background/);
+  assert.ok(partPrompt.length <= 11500);
+}
+assert.match(buildCharacterPartPrompt(character, 'left_hand'), /left hand only/);
+assert.match(buildCharacterPartPrompt(character, 'right_hand'), /right hand only/);
+console.log('PASS: isolated rig-part prompts preserve character identity, palette and per-part scope.');
 
 const provider = new SdxlArtworkProvider();
 async function expectInvalidArtworkRequest(request: Record<string, unknown>, message: string): Promise<void> {
