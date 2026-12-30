@@ -3,16 +3,16 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
-import { ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
+import { ALL_CHARACTER_VIEWS, ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
 import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
 import { materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
-import type { AnimalRigAssetPack, CharacterExpression, EpisodeManifest, MouthViseme } from './types.ts';
+import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
-import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
+import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 
 
@@ -465,6 +465,143 @@ export class CartoonAssetPipeline {
         if (partBytes) partUrls[part] = partPath;
       }
 
+
+      // Build independent SDXL PNG part sets for every camera angle. Each angle
+      // is first conditioned on a transparent identity-locked turnaround reference.
+      const viewPartUrls: Partial<Record<CharacterViewAngle, Record<string, string>>> = {
+        three_quarter: { ...partUrls },
+      };
+      for (const view of ALL_CHARACTER_VIEWS) {
+        if (view === 'three_quarter') continue;
+        const viewPartDir = path.join(characterDir, 'views', view);
+        const viewAssets: Record<string, string> = {};
+        const isValidCachedPart = (partPath: string): boolean => {
+          try {
+            const data = fs.readFileSync(partPath);
+            const check = validateCartoonAssetBuffer(data, 'png');
+            return check.ok && Boolean(check.width && check.height) && hasTransparentPngPixels(data);
+          } catch { return false; }
+        };
+        const missingBeforeReference = CHARACTER_BODY_PARTS.filter((part) =>
+          !isValidCachedPart(path.join(viewPartDir, `${part}.png`)),
+        );
+        let viewReferenceUrl: string | undefined;
+        if (missingBeforeReference.length) {
+          if (!fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
+            if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+              throw new Error(`SDXL ${view} turnaround for ${character.id} requires a public HTTPS master identity reference.`);
+            }
+          } else {
+            const viewPrompt = buildCharacterViewReferencePrompt(character, view);
+            const viewRequestId = `character-view-${hash.slice(0, 16)}-${view}`;
+            const viewReference = await this.sdxlArtworkProvider?.generate({
+              requestId: viewRequestId,
+              kind: 'character_pose',
+              prompt: viewPrompt,
+              negativePrompt: 'wrong camera angle, three-quarter view, front view, duplicate person, multiple people, cropped body, missing feet, opaque background, scenery, text, watermark, 3D, photorealistic',
+              width: 1024,
+              height: 1024,
+              characterId: character.id,
+              characterIdentityKey: hash,
+              referenceImageUrls: [fullBodyReferenceUrl],
+              referenceDenoiseStrength: 0.48,
+            });
+            if (viewReference) {
+              const response = await fetch(viewReference.imageUrl, { signal: AbortSignal.timeout(60000) });
+              if (!response.ok) throw new Error(`SDXL ${view} turnaround download failed: HTTP ${response.status}`);
+              const bytes = Buffer.from(await response.arrayBuffer());
+              const check = validateCartoonAssetBuffer(bytes, 'png');
+              if (!check.ok || !check.width || !check.height || bytes.length > 10 * 1024 * 1024 || !hasTransparentPngPixels(bytes)) {
+                throw new Error(`SDXL ${view} turnaround failed transparent PNG validation for ${character.id}`);
+              }
+              viewReferenceUrl = viewReference.imageUrl;
+              const refPath = path.join(characterDir, 'views', `${view}-reference.png`);
+              fs.mkdirSync(path.dirname(refPath), { recursive: true });
+              const temp = `${refPath}.${process.pid}.tmp`;
+              fs.writeFileSync(temp, bytes);
+              fs.renameSync(temp, refPath);
+              generatedCount++;
+              assets.push({
+                type: 'character_view_reference',
+                id: character.id,
+                view,
+                source: 'sdxl-comfyui',
+                checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                imagePath: refPath,
+                seed: viewReference.seed,
+              });
+            }
+          }
+        }
+        for (const part of CHARACTER_BODY_PARTS) {
+          const partPath = path.join(viewPartDir, `${part}.png`);
+          if (isValidCachedPart(partPath)) {
+            viewAssets[part] = partPath;
+            continue;
+          }
+          if (!viewReferenceUrl || !this.sdxlArtworkProvider?.getConfiguration().configured) continue;
+          const prompt = buildCharacterPartPrompt(character, part, view);
+          try {
+            const generated = await this.sdxlArtworkProvider.generate({
+              requestId: `character-part-${hash.slice(0, 16)}-${view}-${part}`,
+              kind: 'character_part',
+              characterPart: part as CharacterBodyPart,
+              characterId: character.id,
+              characterIdentityKey: hash,
+              prompt,
+              negativePrompt: 'wrong camera angle, multiple body parts, full person, extra limbs, duplicate component, opaque background, scenery, text, watermark, 3D, photorealistic',
+              width: 512,
+              height: 512,
+              referenceImageUrls: [viewReferenceUrl],
+              referenceDenoiseStrength: 0.28,
+            });
+            const response = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
+            if (!response.ok) throw new Error(`SDXL ${view}/${part} download failed: HTTP ${response.status}`);
+            const bytes = Buffer.from(await response.arrayBuffer());
+            const check = validateCartoonAssetBuffer(bytes, 'png');
+            if (!check.ok || !check.width || !check.height || bytes.length > 10 * 1024 * 1024 || !hasTransparentPngPixels(bytes)) {
+              throw new Error(`SDXL ${view}/${part} failed transparent PNG validation`);
+            }
+            fs.mkdirSync(viewPartDir, { recursive: true });
+            const temp = `${partPath}.${process.pid}.tmp`;
+            fs.writeFileSync(temp, bytes);
+            fs.renameSync(temp, partPath);
+            viewAssets[part] = partPath;
+            generatedCount++;
+            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+              try {
+                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                  kind: 'character_part',
+                  data: bytes,
+                  checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                  width: check.width,
+                  height: check.height,
+                  prompt,
+                  characterIdentityKey: hash,
+                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'character-part', view, part],
+                  metadata: { characterId: character.id, characterName: character.name, characterView: view, characterPart: part, requestId: generated.requestId, seed: generated.seed, model: generated.model },
+                });
+                if (saved.ok) {
+                  if (saved.uploaded) cloudinaryUploadedCount++;
+                  if (saved.reused) cloudinaryReusedCount++;
+                } else cloudinaryFailedCount++;
+              } catch { cloudinaryFailedCount++; }
+            }
+          } catch (error) {
+            if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+              throw new Error(`Required SDXL character view asset failed for ${character.id} ${view}/${part}: ${error instanceof Error ? error.message : 'unknown error'}`);
+            }
+          }
+        }
+        viewPartUrls[view] = viewAssets;
+        if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+          const missing = CHARACTER_BODY_PARTS.filter((part) => !viewAssets[part]);
+          if (missing.length) {
+            throw new Error(`Required SDXL ${view} character rig incomplete for ${character.id}: ${viewAssets ? Object.keys(viewAssets).length : 0}/${CHARACTER_BODY_PARTS.length}; missing: ${missing.join(', ')}. Refusing legacy artwork fallback.`);
+          }
+        }
+      }
+
       // Materialize SDXL facial expression overlays and all eight lip-sync visemes.
       // These are transparent PNGs conditioned on the same full-body identity reference.
       const expressionUrls: Partial<Record<CharacterExpression, Record<'eyebrows' | 'eyelids' | 'mouth', string>>> = {};
@@ -623,7 +760,13 @@ export class CartoonAssetPipeline {
           packId: cachedManifest.packId,
           version: cachedManifest.version,
           hash: cachedManifest.packHash ?? hash,
-          views: attachGeneratedPartsToRigViews(rasterizedCached.views, partUrls),
+          views: {
+            ...attachGeneratedPartsToRigViews(rasterizedCached.views, partUrls),
+            ...Object.fromEntries(Object.entries(viewPartUrls).map(([view, parts]) => [
+              view,
+              { ...(rasterizedCached.views?.[view] ?? {}), ...(parts ?? {}) },
+            ])),
+          },
           expressions: { ...(cachedManifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(cachedManifest.expressions?.[expression as CharacterExpression] ?? {}), ...layers }])) },
           visemes: { ...(rasterizedCached.visemes ?? {}), ...visemeUrls },
           ...(Object.keys(partUrls).length ? { partUrls } : {}),
@@ -664,7 +807,13 @@ export class CartoonAssetPipeline {
         packId: pack.manifest.packId,
         version: pack.manifest.version,
         hash: pack.manifest.packHash,
-        views: attachGeneratedPartsToRigViews(rasterizedManifest.views, partUrls),
+        views: {
+          ...attachGeneratedPartsToRigViews(rasterizedManifest.views, partUrls),
+          ...Object.fromEntries(Object.entries(viewPartUrls).map(([view, parts]) => [
+            view,
+            { ...(rasterizedManifest.views?.[view] ?? {}), ...(parts ?? {}) },
+          ])),
+        },
         expressions: { ...(pack.manifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(pack.manifest.expressions?.[expression as CharacterExpression] ?? {}), ...layers }])) },
         visemes: { ...(rasterizedManifest.visemes ?? {}), ...visemeUrls },
         ...(Object.keys(partUrls).length ? { partUrls } : {}),
