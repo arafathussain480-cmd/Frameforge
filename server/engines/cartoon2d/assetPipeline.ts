@@ -179,25 +179,31 @@ export class CartoonAssetPipeline {
           if (cached.ok && cached.width && cached.height) return targetPath;
         } catch { /* Rebuild a corrupt cache entry. */ }
       }
-      const result = await this.sdxlArtworkProvider.generate({
-        requestId: `env-${identity.slice(0, 32)}`,
-        kind: 'environment_background',
-        prompt,
-        negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
-        width: 1024,
-        height: 1024,
-        sceneId: scene.id,
-      });
-      const response = await fetch(result.imageUrl, { signal: AbortSignal.timeout(60_000) });
-      if (!response.ok) throw new Error(`SDXL image download failed with HTTP ${response.status}`);
-      const bytes = Buffer.from(await response.arrayBuffer());
-      const validation = validateCartoonAssetBuffer(bytes, 'png');
-      if (!validation.ok || !validation.width || !validation.height) throw new Error('SDXL worker returned an invalid PNG environment asset');
-      fs.mkdirSync(targetDir, { recursive: true });
-      const tempPath = `${targetPath}.${process.pid}.tmp`;
-      fs.writeFileSync(tempPath, bytes);
-      fs.renameSync(tempPath, targetPath);
-      return targetPath;
+      try {
+        const result = await this.sdxlArtworkProvider.generate({
+          requestId: `env-${identity.slice(0, 32)}`,
+          kind: 'environment_background',
+          prompt,
+          negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
+          width: 1024,
+          height: 1024,
+          sceneId: scene.id,
+        });
+        const response = await fetch(result.imageUrl, { signal: AbortSignal.timeout(60_000) });
+        if (!response.ok) throw new Error(`SDXL image download failed with HTTP ${response.status}`);
+        const bytes = Buffer.from(await response.arrayBuffer());
+        const validation = validateCartoonAssetBuffer(bytes, 'png');
+        if (!validation.ok || !validation.width || !validation.height) throw new Error('SDXL worker returned an invalid PNG environment asset');
+        fs.mkdirSync(targetDir, { recursive: true });
+        const tempPath = `${targetPath}.${process.pid}.tmp`;
+        fs.writeFileSync(tempPath, bytes);
+        fs.renameSync(tempPath, targetPath);
+        return targetPath;
+  
+      } catch {
+        // Keep the existing procedural environment when the temporary GPU worker is offline.
+        return null;
+      }
     };
 
     const collectViewsForCharacter = (characterId: string, preferredView?: string): string[] => {
@@ -299,8 +305,8 @@ export class CartoonAssetPipeline {
       if (cachedEnv && cachedEnv.layers) {
         cacheHits++;
         const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
-        environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
         if (sdxlEnvironmentPath) rasterizedCachedEnv.layers = { ...rasterizedCachedEnv.layers, far: sdxlEnvironmentPath };
+        environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
         const cachedPackId = cachedEnv.packId ?? `${envType}-${hash}`;
         const cachedPackHash = cachedEnv.packHash ?? hash;
         scene.environmentSpec = {
@@ -337,8 +343,8 @@ export class CartoonAssetPipeline {
         fs.writeFileSync(marker, JSON.stringify(manifest));
         generatedCount++;
         const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
-        environmentLayersByScene[scene.id] = rasterizedManifest.layers;
         if (sdxlEnvironmentPath) rasterizedManifest.layers = { ...rasterizedManifest.layers, far: sdxlEnvironmentPath };
+        environmentLayersByScene[scene.id] = rasterizedManifest.layers;
         scene.environmentSpec = {
           ...(scene.environmentSpec ?? {}),
           environmentType: envType,
