@@ -106,7 +106,16 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     });
     const sdxlReady = sdxlProvider.getConfiguration().configured;
     if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlReady) {
-      throw new Error('SDXL artwork is required for this v2 verification, but SDXL_WORKER_URL or SDXL_WORKER_TOKEN is missing/invalid. Refusing SVG/procedural fallback.');
+      throw new Error('SDXL artwork is required for this v2 render, but SDXL_WORKER_URL or SDXL_WORKER_TOKEN is missing/invalid. Refusing SVG/procedural fallback.');
+    }
+    if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      // Fail before any artwork generation if the temporary GPU worker is asleep or unhealthy.
+      const health = await sdxlProvider.checkHealth();
+      if (!health.ready) {
+        throw new Error('SDXL worker is configured but not READY. No artwork generation was started; enable the Kaggle GPU worker and retry.');
+      }
+      console.log('SDXL preflight READY: ' + (health.gpu || 'GPU details unavailable') +
+        (health.vramMb ? ', VRAM=' + health.vramMb + 'MB' : ''));
     }
     console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
     const assetPipeline = new CartoonAssetPipeline({
