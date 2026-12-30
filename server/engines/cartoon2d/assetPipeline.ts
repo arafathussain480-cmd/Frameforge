@@ -624,7 +624,7 @@ export class CartoonAssetPipeline {
           version: cachedManifest.version,
           hash: cachedManifest.packHash ?? hash,
           views: attachGeneratedPartsToRigViews(rasterizedCached.views, partUrls),
-          expressions: { ...(cachedManifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(cachedManifest.expressions?.[expression] ?? {}), ...layers }])) },
+          expressions: { ...(cachedManifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(cachedManifest.expressions?.[expression as CharacterExpression] ?? {}), ...layers }])) },
           visemes: { ...(rasterizedCached.visemes ?? {}), ...visemeUrls },
           ...(Object.keys(partUrls).length ? { partUrls } : {}),
           ...(fullBodyReady ? {
@@ -665,7 +665,7 @@ export class CartoonAssetPipeline {
         version: pack.manifest.version,
         hash: pack.manifest.packHash,
         views: attachGeneratedPartsToRigViews(rasterizedManifest.views, partUrls),
-        expressions: { ...(pack.manifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(pack.manifest.expressions?.[expression] ?? {}), ...layers }])) },
+        expressions: { ...(pack.manifest.expressions ?? {}), ...Object.fromEntries(Object.entries(expressionUrls).map(([expression, layers]) => [expression, { ...(pack.manifest.expressions?.[expression as CharacterExpression] ?? {}), ...layers }])) },
         visemes: { ...(rasterizedManifest.visemes ?? {}), ...visemeUrls },
         ...(Object.keys(partUrls).length ? { partUrls } : {}),
         ...(fullBodyReady ? {
