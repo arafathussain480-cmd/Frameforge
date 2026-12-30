@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
@@ -9,6 +10,7 @@ import { materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, EpisodeManifest } from './types.ts';
+import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -110,6 +112,7 @@ export class CartoonAssetPipeline {
   private syncCloudinary: boolean;
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
+  private sdxlArtworkProvider?: SdxlArtworkProvider;
 
   constructor(options: {
     cacheRootDir: string;
@@ -118,6 +121,7 @@ export class CartoonAssetPipeline {
     syncCloudinary?: boolean;
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
+    sdxlArtworkProvider?: SdxlArtworkProvider;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -125,6 +129,7 @@ export class CartoonAssetPipeline {
     this.syncCloudinary = options.syncCloudinary ?? false;
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
+    this.sdxlArtworkProvider = options.sdxlArtworkProvider;
   }
 
   public getServiceStatus() {
@@ -134,6 +139,7 @@ export class CartoonAssetPipeline {
       cloudinaryConfigured: Boolean(cloud.configured),
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
+      sdxlArtworkConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
     };
   }
 
@@ -152,6 +158,53 @@ export class CartoonAssetPipeline {
     const characterPacks: Record<string, any> = {};
     const environmentLayersByScene: Record<string, Record<string, string>> = {};
     const environmentMetaByScene: Record<string, { environmentType: any; packId: string; packHash: string; layers: Record<string, string> }> = {};
+
+    const materializeSdxlEnvironment = async (scene: EpisodeManifest['scenes'][number], environmentType: string, timeOfDay: string, weather: string): Promise<string | null> => {
+      if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
+      const prompt = [
+        'Cinematic highly detailed 2D animated film background, hand-painted layered environment art',
+        `Setting: ${environmentType}`,
+        `Scene: ${scene.title}`,
+        `Story action: ${scene.actionSummary || scene.backgroundDescription || scene.title}`,
+        `Visual description: ${scene.backgroundDescription || scene.title}`,
+        `Time: ${timeOfDay}; weather: ${weather}`,
+        'Bangladeshi visual authenticity when the scene is rural or local, rich natural textures, atmospheric perspective, carefully composed wide establishing background, no characters, no lettering, no watermark, strictly 2D animation, not 3D, not photorealistic',
+      ].join('. ').slice(0, 11_500);
+      const identity = crypto.createHash('sha256').update(prompt).digest('hex');
+      const targetDir = path.join(this.cacheRootDir, 'environments', 'sdxl');
+      const targetPath = path.join(targetDir, `${identity}.png`);
+      if (fs.existsSync(targetPath)) {
+        try {
+          const cached = validateCartoonAssetBuffer(fs.readFileSync(targetPath), 'png');
+          if (cached.ok && cached.width && cached.height) return targetPath;
+        } catch { /* Rebuild a corrupt cache entry. */ }
+      }
+      try {
+        const result = await this.sdxlArtworkProvider.generate({
+          requestId: `env-${identity.slice(0, 32)}`,
+          kind: 'environment_background',
+          prompt,
+          negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
+          width: 1024,
+          height: 1024,
+          sceneId: scene.id,
+        });
+        const response = await fetch(result.imageUrl, { signal: AbortSignal.timeout(60_000) });
+        if (!response.ok) throw new Error(`SDXL image download failed with HTTP ${response.status}`);
+        const bytes = Buffer.from(await response.arrayBuffer());
+        const validation = validateCartoonAssetBuffer(bytes, 'png');
+        if (!validation.ok || !validation.width || !validation.height) throw new Error('SDXL worker returned an invalid PNG environment asset');
+        fs.mkdirSync(targetDir, { recursive: true });
+        const tempPath = `${targetPath}.${process.pid}.tmp`;
+        fs.writeFileSync(tempPath, bytes);
+        fs.renameSync(tempPath, targetPath);
+        return targetPath;
+  
+      } catch {
+        // Keep the existing procedural environment when the temporary GPU worker is offline.
+        return null;
+      }
+    };
 
     const collectViewsForCharacter = (characterId: string, preferredView?: string): string[] => {
       const views = new Set<string>();
@@ -246,11 +299,13 @@ export class CartoonAssetPipeline {
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
+      const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
 
       if (cachedEnv && cachedEnv.layers) {
         cacheHits++;
         const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
+        if (sdxlEnvironmentPath) rasterizedCachedEnv.layers = { ...rasterizedCachedEnv.layers, far: sdxlEnvironmentPath };
         environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
         const cachedPackId = cachedEnv.packId ?? `${envType}-${hash}`;
         const cachedPackHash = cachedEnv.packHash ?? hash;
@@ -288,6 +343,7 @@ export class CartoonAssetPipeline {
         fs.writeFileSync(marker, JSON.stringify(manifest));
         generatedCount++;
         const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
+        if (sdxlEnvironmentPath) rasterizedManifest.layers = { ...rasterizedManifest.layers, far: sdxlEnvironmentPath };
         environmentLayersByScene[scene.id] = rasterizedManifest.layers;
         scene.environmentSpec = {
           ...(scene.environmentSpec ?? {}),

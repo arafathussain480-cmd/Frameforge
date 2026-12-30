@@ -21,6 +21,7 @@ import { validateAndRepairEpisodeContinuity } from '../engines/cartoon2d/continu
 import { runEpisodeQualityControl } from '../engines/cartoon2d/episodeQualityControl.ts';
 import { bindEpisodeCharactersToLibrary } from '../engines/cartoon2d/characterLibraryBridge.ts';
 import { CartoonAssetPipeline } from '../engines/cartoon2d/assetPipeline.ts';
+import { SdxlArtworkProvider } from '../engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import {
   buildSubtitleBundle,
   resolveSubtitleLanguageForMode,
@@ -2122,12 +2123,18 @@ export class PipelineEngine {
 
         if (usesRigV2) {
           try {
+            const sdxlArtworkProvider = new SdxlArtworkProvider({
+              baseUrl: process.env.SDXL_WORKER_URL,
+              apiToken: process.env.SDXL_WORKER_TOKEN,
+              timeoutMs: 900_000,
+            });
             const assetPipeline = new CartoonAssetPipeline({
               cacheRootDir: assetCacheRoot,
               cloudinary: new CloudinaryStorageAdapter(),
               fluxProvider: this.deps.fluxProvider ?? defaultFluxProvider,
               syncCloudinary: false,
               enableOptionalFlux: false,
+              sdxlArtworkProvider,
             });
             const resolved = await assetPipeline.prepareEpisodeAssets(manifest);
             const characterPackCount = resolved.assets.filter((asset) => asset.type === 'character').length;
