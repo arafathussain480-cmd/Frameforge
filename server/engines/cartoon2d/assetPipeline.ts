@@ -361,8 +361,19 @@ export class CartoonAssetPipeline {
           assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
       }
+      const fullBodyHasTransparentPixels = fullBodyReady && hasTransparentPngPixels(fs.readFileSync(fullBodyPath));
       if (fullBodyReady) {
-        character.rigAssetPack = { ...(character.rigAssetPack ?? {}), fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}), fullBodyHasTransparentPixels: hasTransparentPngPixels(fs.readFileSync(fullBodyPath)) };
+        character.rigAssetPack = {
+          ...(character.rigAssetPack ?? {}),
+          fullBodyImagePath: fullBodyPath,
+          ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+          ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+          fullBodyHasTransparentPixels,
+          ...(fullBodyHasTransparentPixels ? {
+            fullBodyCutoutImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+          } : {}),
+        };
       }
       const marker = path.join(this.cacheRootDir, 'characters', character.id, hash, 'pack.json');
       const requestedViews = collectViewsForCharacter(character.id, character.preferredView);
@@ -377,7 +388,16 @@ export class CartoonAssetPipeline {
           views: rasterizedCached.views,
           expressions: cachedManifest.expressions,
           visemes: rasterizedCached.visemes,
-          ...(fullBodyReady ? { fullBodyImagePath: fullBodyPath, ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}), ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}) } : {}),
+          ...(fullBodyReady ? {
+            fullBodyImagePath: fullBodyPath,
+            ...(fullBodyUrl ? { fullBodyImageUrl: fullBodyUrl } : {}),
+            ...(fullBodyChecksum ? { fullBodyChecksumSha256: fullBodyChecksum } : {}),
+            fullBodyHasTransparentPixels,
+            ...(fullBodyHasTransparentPixels ? {
+              fullBodyCutoutImagePath: fullBodyPath,
+              ...(fullBodyUrl ? { fullBodyCutoutImageUrl: fullBodyUrl } : {}),
+            } : {}),
+          } : {}),
         };
         character.rigAssetPack = attachedPack;
       characterPacks[character.id] = attachedPack;
