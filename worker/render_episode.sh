@@ -111,10 +111,14 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
       // Fail before any artwork generation if the temporary GPU worker is asleep or unhealthy.
       const health = await sdxlProvider.checkHealth();
+      if (!health.compatible) {
+        throw new Error('SDXL worker is outdated or missing CPU background removal. Update Kaggle worker from FrameForge main (cutout-rgba-v2), restart app.py, then retry. No artwork generation was started.');
+      }
       if (!health.ready) {
         throw new Error('SDXL worker is configured but not READY. No artwork generation was started; enable the Kaggle GPU worker and retry.');
       }
-      console.log('SDXL preflight READY: ' + (health.gpu || 'GPU details unavailable') +
+      console.log('SDXL preflight READY: build=' + (health.workerBuild || 'unknown') + ', ' +
+        (health.gpu || 'GPU details unavailable') +
         (health.vramMb ? ', VRAM=' + health.vramMb + 'MB' : ''));
     }
     console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
