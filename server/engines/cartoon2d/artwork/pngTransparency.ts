@@ -54,6 +54,7 @@ export function hasTransparentPngPixels(data: Buffer): boolean {
 
   let previous = Buffer.alloc(rowBytes);
   let cursor = 0;
+  let foundTransparency = false;
   for (let y = 0; y < height; y++) {
     const filter = raw[cursor++];
     const row = Buffer.from(raw.subarray(cursor, cursor + rowBytes));
@@ -81,9 +82,9 @@ export function hasTransparentPngPixels(data: Buffer): boolean {
 
     const alphaOffset = colorType === 6 ? 3 : 1;
     for (let x = alphaOffset; x < rowBytes; x += bytesPerPixel) {
-      if (row[x] < 255) return true;
+      if (row[x] < 255) foundTransparency = true;
     }
     previous = row;
   }
-  return false;
+  return foundTransparency;
 }
