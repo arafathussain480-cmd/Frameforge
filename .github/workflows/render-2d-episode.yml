@@ -80,6 +80,7 @@ jobs:
             cat <<'JSON' > out/manifest.json
           {
             "schemaVersion": 1,
+            "rigCompilerVersion": "synfig-rig-v2",
             "id": "pilot_default_2scene",
             "title": "FrameForge 2-Scene Articulated Verification",
             "width": 640,
@@ -103,7 +104,7 @@ jobs:
                   "pantsHex": "#1E293B",
                   "accentHex": "#F59E0B"
                 },
-                "rigVersion": "synfig-rig-v1"
+                "rigVersion": "synfig-rig-v2"
               },
               {
                 "id": "leo",
@@ -122,7 +123,7 @@ jobs:
                   "pantsHex": "#334155",
                   "accentHex": "#E2E8F0"
                 },
-                "rigVersion": "synfig-rig-v1"
+                "rigVersion": "synfig-rig-v2"
               }
             ],
             "scenes": [
@@ -203,6 +204,7 @@ jobs:
           SDXL_WORKER_URL: ${{ vars.SDXL_WORKER_URL }}
           SDXL_WORKER_TOKEN: ${{ secrets.SDXL_WORKER_TOKEN }}
           SDXL_WORKER_TIMEOUT_MS: '900000'
+          REQUIRE_SDXL_ARTWORK: 'true'
           REQUIRE_TTS: ${{ inputs.require_tts }}
           AUDIO_CACHE_DIR: out/audio-cache
           SCENE_CACHE_DIR: out/scene-cache
