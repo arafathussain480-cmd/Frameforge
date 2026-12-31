@@ -361,3 +361,24 @@ test('SenseNova quota exhaustion may fall back to free AI Horde for non-referenc
   assert.equal(generated.providerId, 'ai-horde');
   assert.equal(hordeCalls, 1);
 });
+
+
+test('character body parts, views, facial expressions and visemes use reference-conditioned raster generation', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/assetPipeline.ts', 'utf8');
+  assert.match(source, /kind: 'character_part'[\s\S]*?referenceImageUrl:/);
+  assert.match(source, /kind: 'character_pose'[\s\S]*?referenceImageUrl:/);
+  assert.match(source, /kind: 'character_expression'[\s\S]*?referenceImageUrl:/);
+  assert.match(source, /hasTransparentPngPixels\(generatedPart\.data\)/);
+  assert.match(source, /hasTransparentPngPixels\(generatedViewPart\.data\)/);
+});
+
+test('strict environment and prop artwork paths generate hosted raster assets instead of SVG fallbacks', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/assetPipeline.ts', 'utf8');
+  assert.match(source, /kind: 'environment_layer'/);
+  assert.match(source, /kind: 'story_prop'/);
+  assert.match(source, /manifest\.layers\[layer\] = layerPath/);
+  assert.match(source, /hasTransparentPngPixels\(generatedProp\.data\)/);
+  assert.match(source, /hasTransparentPngPixels\(generatedLayer\.data\)/);
+  assert.match(source, /Hosted raster environment artwork is unavailable/);
+  assert.match(source, /Hosted raster prop artwork is unavailable/);
+});
