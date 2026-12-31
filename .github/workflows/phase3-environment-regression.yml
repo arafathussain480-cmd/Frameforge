@@ -1,0 +1,42 @@
+name: Phase 3 Environment Regression
+
+on:
+  pull_request:
+    branches:
+      - feat/phase3-prop-assets-and-interactions
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/phase3-environment-engine.test.ts"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/phase3-environment-regression.yml"
+  push:
+    branches:
+      - feat/phase3-scene-prop-attachment
+    paths:
+      - "server/engines/cartoon2d/**"
+      - "tests/phase3-environment-engine.test.ts"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/phase3-environment-regression.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  phase3-environment:
+    name: Phase 3 environment and prop regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Phase 3 regression suite
+        run: npx tsx tests/phase3-environment-engine.test.ts

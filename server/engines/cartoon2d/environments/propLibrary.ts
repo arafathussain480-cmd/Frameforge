@@ -247,16 +247,20 @@ export function resolveCharacterPropInteraction(
   propStateOverride?: string;
 } {
   const interaction = placement.interaction;
-  if (!interaction) return null;
-  const prop = props.find((p) => p.id === interaction.propId);
+  // Explicit scene interaction wins; otherwise honor the prop's heldByCharacterId
+  // so story/environment plans can declare ownership once without duplicating it
+  // in both the character placement and prop specification.
+  const prop = interaction
+    ? props.find((p) => p.id === interaction.propId)
+    : props.find((candidate) => candidate.heldByCharacterId === placement.characterId);
   if (!prop) return null;
-  const kind = interaction.kind;
+  const kind = interaction?.kind ?? 'hold';
   const supported = ['hold', 'pick_up', 'sit', 'open_door', 'stand_near', 'point'].includes(kind);
   const attach = kind === 'hold' || kind === 'pick_up';
   return {
     kind,
     propId: prop.id,
-    hand: interaction.hand ?? 'right',
+    hand: interaction?.hand ?? 'right',
     attachToCharacterHand: attach,
     supported,
     targetPositionX: kind === 'sit' ? prop.positionX : placement.positionX,
