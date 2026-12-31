@@ -5,16 +5,15 @@ import path from 'node:path';
 import { CartoonAssetPipeline } from '../server/engines/cartoon2d/assetPipeline.ts';
 
 async function main() {
-  const previous = process.env.REQUIRE_SDXL_ARTWORK;
+  const previous = process.env.REQUIRE_HOSTED_RASTER_ARTWORK;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frameforge-strict-raster-gate-'));
-  process.env.REQUIRE_SDXL_ARTWORK = 'true';
+  process.env.REQUIRE_HOSTED_RASTER_ARTWORK = 'true';
   try {
     const pipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(tmp, 'cache'),
       syncCloudinary: false,
       enableOptionalFlux: false,
       requireRasterized: true,
-      sdxlArtworkProvider: undefined,
     });
 
     const episode = {
@@ -55,8 +54,8 @@ async function main() {
 
     await assert.rejects(
       () => pipeline.prepareEpisodeAssets(episode),
-      /Required SDXL environment artwork is unavailable/,
-      'Strict mode must stop when approved raster environment artwork is unavailable',
+      /Hosted raster environment artwork is unavailable/,
+      'Strict mode must stop when hosted raster environment artwork is unavailable',
     );
 
     assert.equal(
@@ -64,10 +63,10 @@ async function main() {
       false,
       'Strict mode must not materialize procedural SVG environment planes as a fallback',
     );
-    console.log('PASS: strict raster mode fails closed when AI environment artwork is unavailable; no procedural environment fallback is materialized.');
+    console.log('PASS: strict raster mode fails closed when hosted raster environment artwork is unavailable; no procedural environment fallback is materialized.');
   } finally {
-    if (previous === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
-    else process.env.REQUIRE_SDXL_ARTWORK = previous;
+    if (previous === undefined) delete process.env.REQUIRE_HOSTED_RASTER_ARTWORK;
+    else process.env.REQUIRE_HOSTED_RASTER_ARTWORK = previous;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
