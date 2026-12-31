@@ -603,6 +603,9 @@ async function runSuite(params: {
 }
 
 async function main(): Promise<void> {
+  // This CI runner validates Synfig rig/render compatibility with local deterministic fixtures.
+  // It is not a production artwork-readiness check and must not weaken runtime production gates.
+  process.env.REQUIRE_HOSTED_RASTER_ARTWORK = 'false';
   const args = parseArgs(process.argv.slice(2));
   const outDir = path.resolve(args.outDir);
   fs.mkdirSync(outDir, { recursive: true });
@@ -622,6 +625,7 @@ async function main(): Promise<void> {
     'This diagnostic runner does not modify production defaults, database state, Cloudinary, or AI provider quota.',
     'Representative frames are saved under inspection-frames/ for manual human visual review.',
     'Automated rendering success does NOT substitute for actual visual inspection of generated frames or video.',
+    'Diagnostic-only legacy artwork fixtures are enabled for this CI render check; production hosted-raster requirements remain unchanged.',
   ];
   if (!synfigProbe.available) {
     notes.push('Synfig CLI is not installed in this environment; only .sif generation and XML syntax validation ran.');
