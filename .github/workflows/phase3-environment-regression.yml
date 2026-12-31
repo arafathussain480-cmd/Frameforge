@@ -3,6 +3,7 @@ name: Phase 3 Environment Regression
 on:
   pull_request:
     branches:
+      - main
       - feat/phase3-prop-assets-and-interactions
     paths:
       - "server/engines/cartoon2d/**"
@@ -12,6 +13,7 @@ on:
       - ".github/workflows/phase3-environment-regression.yml"
   push:
     branches:
+      - main
       - feat/phase3-scene-prop-attachment
     paths:
       - "server/engines/cartoon2d/**"
