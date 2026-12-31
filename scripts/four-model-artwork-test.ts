@@ -121,8 +121,8 @@ async function main(): Promise<void> {
         kind: 'character_reference',
         prompt,
         negativePrompt,
-        width: 1024,
-        height: 1024,
+        width: 576,
+        height: 576,
       }),
     },
   ];
