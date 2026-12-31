@@ -40,9 +40,30 @@ function rasterizeCharacterPack(pack: any, required = false): any {
   const views = pack.views ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>, required)])) : pack.views;
   return { ...pack, views, visemes: rasterizeAssetMap(pack.visemes, required) };
 }
+function hasCompleteEnvironmentLayerMap(pack: any): boolean {
+  if (!pack || typeof pack !== 'object' || !pack.layers || typeof pack.layers !== 'object' || Array.isArray(pack.layers)) return false;
+  return ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) =>
+    typeof pack.layers[name] === 'string' && pack.layers[name].trim().length > 0,
+  );
+}
+
 function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
-  if (!pack?.layers) return pack;
-  return { ...pack, layers: rasterizeAssetMap(pack.layers, required, width, height) };
+  if (!pack || typeof pack !== 'object') {
+    throw new Error('Invalid environment pack: expected a manifest object.');
+  }
+  if (!pack.layers || typeof pack.layers !== 'object' || Array.isArray(pack.layers)) {
+    throw new Error('Invalid environment pack manifest: required layers map is missing.');
+  }
+  const requiredLayers = ['sky', 'far', 'mid', 'ground', 'foreground'] as const;
+  const missing = requiredLayers.filter((name) => typeof pack.layers[name] !== 'string' || !pack.layers[name].trim());
+  if (missing.length > 0) {
+    throw new Error(`Invalid environment pack manifest: missing layer paths (${missing.join(', ')}).`);
+  }
+  const layers = rasterizeAssetMap(pack.layers, required, width, height);
+  if (!layers || requiredLayers.some((name) => !layers[name])) {
+    throw new Error('Environment pack rasterization produced an incomplete five-layer manifest.');
+  }
+  return { ...pack, layers };
 }
 
 export function validateCartoonAssetBuffer(
@@ -905,7 +926,7 @@ export class CartoonAssetPipeline {
         });
       } else {
         const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-        if (cachedEnv && cachedEnv.layers) {
+        if (hasCompleteEnvironmentLayerMap(cachedEnv)) {
           cacheHits++;
           const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
           environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
