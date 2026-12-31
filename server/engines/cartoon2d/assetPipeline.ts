@@ -182,6 +182,7 @@ export class CartoonAssetPipeline {
       hostedRasterArtworkConfigured: Boolean(hostedArtwork.configured),
       cloudflareLeonardoConfigured: Boolean((hostedArtwork as any).cloudflareConfigured ?? hostedArtwork.configured),
       aiHordeConfigured: Boolean((hostedArtwork as any).aiHordeConfigured),
+      senseNovaConfigured: Boolean((hostedArtwork as any).senseNovaConfigured),
     };
   }
 
