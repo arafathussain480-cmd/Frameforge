@@ -70,3 +70,14 @@ test('missing hosted raster assets fail closed without legacy artwork fallback',
   assert.match(source, /Hosted raster environment artwork is unavailable/);
   assert.match(source, /Hosted raster prop artwork is unavailable/);
 });
+
+
+test('episode render runner has no local GPU artwork worker wiring', () => {
+  const source = fs.readFileSync('worker/render_episode.sh', 'utf8');
+  assert.doesNotMatch(source, /SDXL|ComfyUI|Colab|Kaggle|GPU worker|sdxlArtworkProvider/i);
+});
+
+test('voice GPU support remains present and separate from cartoon artwork removal', () => {
+  assert.equal(fs.existsSync('scripts/voice/deploy_notebook_gpu.py'), true);
+  assert.equal(fs.existsSync('server/engines/voice/gpuManager.ts'), true);
+});
