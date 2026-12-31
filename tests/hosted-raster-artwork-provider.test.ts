@@ -382,3 +382,61 @@ test('strict environment and prop artwork paths generate hosted raster assets in
   assert.match(source, /Hosted raster environment artwork is unavailable/);
   assert.match(source, /Hosted raster prop artwork is unavailable/);
 });
+
+
+test('Cloudflare Phoenix and Lucid can be selected and validated independently', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedModels: string[] = [];
+  const png = Buffer.alloc(24);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png, 0);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(512, 16);
+  png.writeUInt32BE(512, 20);
+  globalThis.fetch = (async (input: any) => {
+    const url = String(input);
+    requestedModels.push(url.slice(url.lastIndexOf('/ai/run/') + '/ai/run/'.length));
+    return new Response(JSON.stringify({ success: true, result: { image: png.toString('base64') } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  try {
+    for (const model of ['@cf/leonardo/phoenix-1.0', '@cf/leonardo/lucid-origin'] as const) {
+      const provider = new LeonardoArtworkProvider({
+        accountId: 'test-account',
+        apiToken: 'test-token',
+        enabled: true,
+        zeroCostConfirmed: true,
+        primaryModel: model,
+      });
+      const result = await provider.generate({
+        requestId: `model-test-${model.split('/').at(-1)}`,
+        kind: 'environment_background',
+        prompt: 'A detailed cinematic 2D cartoon environment',
+        width: 512,
+        height: 512,
+      });
+      assert.equal(result.modelId, model);
+      assert.equal(result.contentType, 'image/png');
+      assert.equal(result.width, 512);
+      assert.equal(result.height, 512);
+      assert.equal(result.sha256.length, 64);
+    }
+    assert.deepEqual(requestedModels, ['@cf/leonardo/phoenix-1.0', '@cf/leonardo/lucid-origin']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Cloudflare model environment setting selects Lucid explicitly and rejects unknown model IDs', () => {
+  const previous = process.env.CLOUDFLARE_AI_MODEL;
+  try {
+    process.env.CLOUDFLARE_AI_MODEL = '@cf/leonardo/lucid-origin';
+    assert.equal(new LeonardoArtworkProvider().getConfiguration().primaryModel, '@cf/leonardo/lucid-origin');
+    process.env.CLOUDFLARE_AI_MODEL = '@cf/leonardo/unknown';
+    assert.throws(() => new LeonardoArtworkProvider(), /CLOUDFLARE_AI_MODEL must be/);
+  } finally {
+    if (previous === undefined) delete process.env.CLOUDFLARE_AI_MODEL;
+    else process.env.CLOUDFLARE_AI_MODEL = previous;
+  }
+});
