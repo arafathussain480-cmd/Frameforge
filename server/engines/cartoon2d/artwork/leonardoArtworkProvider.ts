@@ -110,7 +110,11 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
     this.enabled = options.enabled ?? process.env.CLOUDFLARE_AI_ENABLE === 'true';
     this.zeroCostConfirmed = options.zeroCostConfirmed ?? process.env.CLOUDFLARE_AI_ZERO_COST_CONFIRMED === 'true';
     this.timeoutMs = Math.max(5_000, Math.min(180_000, options.timeoutMs ?? 90_000));
-    this.primaryModel = options.primaryModel ?? '@cf/leonardo/phoenix-1.0';
+    const configuredModel = process.env.CLOUDFLARE_AI_MODEL?.trim();
+    if (configuredModel && configuredModel !== '@cf/leonardo/phoenix-1.0' && configuredModel !== '@cf/leonardo/lucid-origin') {
+      throw new Error('CLOUDFLARE_AI_MODEL must be @cf/leonardo/phoenix-1.0 or @cf/leonardo/lucid-origin.');
+    }
+    this.primaryModel = options.primaryModel ?? (configuredModel as LeonardoArtworkModel | undefined) ?? '@cf/leonardo/phoenix-1.0';
   }
 
   /** Current Cloudflare request adapter has no verified reference-image input support. */
