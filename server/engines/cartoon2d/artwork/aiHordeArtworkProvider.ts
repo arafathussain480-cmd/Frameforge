@@ -101,7 +101,7 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
     this.baseUrl = (options.baseUrl ?? process.env.AI_HORDE_API_URL ?? DEFAULT_BASE_URL).replace(/\/$/, '');
     this.modelAllowlist = options.modelAllowlist ??
       (process.env.AI_HORDE_MODELS ?? '').split(',').map((value) => value.trim()).filter(Boolean);
-    this.timeoutMs = Math.max(30_000, Math.min(540_000, options.timeoutMs ?? 480_000));
+    this.timeoutMs = Math.max(30_000, Math.min(900_000, options.timeoutMs ?? 840_000));
     this.pollIntervalMs = Math.max(2_000, Math.min(15_000, options.pollIntervalMs ?? 5_000));
   }
 
