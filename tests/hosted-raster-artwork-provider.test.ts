@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import fs from 'node:fs';
 import {
   HostedRasterArtworkProviderError,
   isTerminalHostedRasterError,
@@ -39,4 +40,15 @@ test('Cloudflare adapter rejects reference URLs rather than silently ignoring id
     provider.generate({ requestId: 'reference-check', kind: 'character_part', prompt: 'test', referenceImageUrl: 'https://example.com/master.png' }),
     (error: unknown) => error instanceof Error && 'code' in error && error.code === 'invalid_request',
   );
+});
+
+test('production orchestration does not construct or configure an SDXL/GPU artwork worker', () => {
+  const source = fs.readFileSync('server/orchestration/pipelineEngine.ts', 'utf8');
+  assert.doesNotMatch(source, /SdxlArtworkProvider|SDXL_WORKER_URL|SDXL_WORKER_TOKEN|sdxlArtworkProvider/);
+});
+
+test('Rig V2 artwork policy is provider-neutral and fail-closed by default', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/assetPipeline.ts', 'utf8');
+  assert.match(source, /REQUIRE_HOSTED_RASTER_ARTWORK/);
+  assert.doesNotMatch(source, /REQUIRE_SDXL_ARTWORK/);
 });
