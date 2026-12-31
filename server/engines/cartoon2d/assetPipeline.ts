@@ -761,7 +761,8 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-      const legacyDiagnosticCacheAllowed = process.env.REQUIRE_HOSTED_RASTER_ARTWORK === 'false' && hasValidLegacyEnvironmentLayerMap(cachedEnv);\n      if (hasVerifiedRasterEnvironmentLayerMap(cachedEnv) || legacyDiagnosticCacheAllowed) {
+      const legacyDiagnosticCacheAllowed = process.env.REQUIRE_HOSTED_RASTER_ARTWORK === 'false' && hasValidLegacyEnvironmentLayerMap(cachedEnv);
+      if (hasVerifiedRasterEnvironmentLayerMap(cachedEnv) || legacyDiagnosticCacheAllowed) {
           cacheHits++;
           const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
           environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
