@@ -7,12 +7,11 @@
  * bytes so callers can persist them through the existing Cloudinary library.
  */
 import { createHash } from 'node:crypto';
-import type { HostedRasterArtworkProvider } from './hostedRasterArtworkProvider.ts';
+import type { HostedRasterArtworkProvider, HostedRasterArtworkRequest, HostedRasterArtworkResult } from './hostedRasterArtworkProvider.ts';
 
 export type LeonardoArtworkModel = '@cf/leonardo/phoenix-1.0' | '@cf/leonardo/lucid-origin';
 
-export interface LeonardoArtworkRequest {
-  requestId: string;
+export interface LeonardoArtworkRequest extends HostedRasterArtworkRequest {
   prompt: string;
   negativePrompt?: string;
   width?: number;
@@ -22,8 +21,11 @@ export interface LeonardoArtworkRequest {
   seed?: number;
 }
 
-export interface LeonardoArtworkResult {
+export interface LeonardoArtworkResult extends HostedRasterArtworkResult {
   status: 'completed';
+  providerId: 'cloudflare-workers-ai';
+  modelId: LeonardoArtworkModel;
+  costUsd: 0;
   provider: 'cloudflare-workers-ai';
   model: LeonardoArtworkModel;
   requestId: string;
@@ -189,7 +191,10 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
       return {
         status: 'completed',
         provider: 'cloudflare-workers-ai',
+        providerId: 'cloudflare-workers-ai',
         model,
+        modelId: model,
+        costUsd: 0,
         requestId: input.requestId,
         data: bytes,
         contentType: info.contentType,
