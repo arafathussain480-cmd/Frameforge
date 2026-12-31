@@ -6,7 +6,7 @@ import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
 import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
-import { materializePropAsset } from './environments/propLibrary.ts';
+import { getPropAssetPath, materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
@@ -1000,7 +1000,7 @@ export class CartoonAssetPipeline {
       if (sceneProps.length === 0) continue;
       propAssetsByScene[scene.id] = {};
       for (const prop of sceneProps) {
-        const expectedPath = path.join(this.cacheRootDir, 'props', `${String(prop.kind).replace(/[^a-z0-9_-]/gi, '_')}.svg`);
+        const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
         const existed = fs.existsSync(expectedPath);
         const materialized = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
         const rasterizedPropPath = rasterizeSvgAsset(materialized.filePath, this.requireRasterized);
