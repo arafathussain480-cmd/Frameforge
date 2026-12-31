@@ -117,6 +117,11 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
     this.fallbackModel = options.fallbackModel ?? '@cf/leonardo/lucid-origin';
   }
 
+  /** Current Cloudflare request adapter has no verified reference-image input support. */
+  getCapabilities() {
+    return { referenceImageConditioning: false as const };
+  }
+
   getConfiguration() {
     const accountId = this.accountId ?? process.env.CLOUDFLARE_ACCOUNT_ID;
     const apiToken = this.apiToken ?? process.env.CLOUDFLARE_API_TOKEN;
@@ -214,6 +219,12 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
   }
 
   async generate(input: LeonardoArtworkRequest): Promise<LeonardoArtworkResult> {
+    if (input.referenceImageUrl) {
+      throw new LeonardoArtworkProviderError(
+        'Reference-image conditioning is not supported by this adapter; refusing a text-only identity substitute.',
+        'invalid_request',
+      );
+    }
     if (!input.requestId?.trim() || !input.prompt?.trim() || input.prompt.length > 12_000) {
       throw new LeonardoArtworkProviderError('A requestId and prompt of 1–12000 characters are required.', 'invalid_request');
     }
