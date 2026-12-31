@@ -35,7 +35,7 @@ jobs:
       SENSENOVA_ENABLE: ${{ vars.SENSENOVA_ENABLE || secrets.SENSENOVA_ENABLE }}
       SENSENOVA_ZERO_COST_CONFIRMED: ${{ secrets.SENSENOVA_ZERO_COST_CONFIRMED }}
       SENSENOVA_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
-      SENSENOVA_BASE_URL: ${{ vars.SENSENOVA_BASE_URL || secrets.SENSENOVA_BASE_URL }}
+      SENSENOVA_BASE_URL: ${{ vars.SENSENOVA_BASE_URL || secrets.SENSENOVA_BASE_URL || 'https://token.sensenova.ai/v1' }}
       AI_HORDE_ENABLE: ${{ secrets.AI_HORDE_ENABLE }}
       AI_HORDE_API_KEY: ${{ secrets.AI_HORDE_API_KEY }}
       FRAMEFORGE_FOUR_MODEL_TEST_SCOPE: failed-only
