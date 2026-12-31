@@ -33,17 +33,18 @@ function assertPreflight(): void {
   if (process.env.FRAMEFORGE_RUN_FOUR_MODEL_TEST !== 'true') {
     throw new Error('Blocked. Set FRAMEFORGE_RUN_FOUR_MODEL_TEST=true only for an intentional manual run.');
   }
-  for (const name of [
-    'CLOUDFLARE_AI_ENABLE',
-    'CLOUDFLARE_AI_ZERO_COST_CONFIRMED',
-    'SENSENOVA_ENABLE',
-    'SENSENOVA_ZERO_COST_CONFIRMED',
-    'AI_HORDE_ENABLE',
-  ]) {
+  const scope = process.env.FRAMEFORGE_FOUR_MODEL_TEST_SCOPE ?? 'all';
+  if (!['all', 'failed-only'].includes(scope)) throw new Error('FRAMEFORGE_FOUR_MODEL_TEST_SCOPE must be all or failed-only.');
+  const requiredFlags = scope === 'failed-only'
+    ? ['SENSENOVA_ENABLE', 'SENSENOVA_ZERO_COST_CONFIRMED', 'AI_HORDE_ENABLE']
+    : ['CLOUDFLARE_AI_ENABLE', 'CLOUDFLARE_AI_ZERO_COST_CONFIRMED', 'SENSENOVA_ENABLE', 'SENSENOVA_ZERO_COST_CONFIRMED', 'AI_HORDE_ENABLE'];
+  for (const name of requiredFlags) {
     if (process.env[name] !== 'true') throw new Error(`Blocked: ${name}=true is required.`);
   }
-  required('CLOUDFLARE_ACCOUNT_ID');
-  required('CLOUDFLARE_API_TOKEN');
+  if (scope === 'all') {
+    required('CLOUDFLARE_ACCOUNT_ID');
+    required('CLOUDFLARE_API_TOKEN');
+  }
   required('SENSENOVA_API_KEY');
 }
 
@@ -126,9 +127,13 @@ async function main(): Promise<void> {
     },
   ];
 
+  const scope = process.env.FRAMEFORGE_FOUR_MODEL_TEST_SCOPE ?? 'all';
+  const selectedModels = scope === 'failed-only'
+    ? models.filter((model) => model.name === 'sensenova-u1.6-lite' || model.name === 'ai-horde')
+    : models;
   const results: Array<Record<string, unknown>> = [];
   let stopCloudflareSiblings = false;
-  for (const model of models) {
+  for (const model of selectedModels) {
     if (model.name === 'cloudflare-lucid-origin' && stopCloudflareSiblings) {
       results.push({ model: model.name, status: 'skipped', reason: 'Phoenix reported Cloudflare account quota/billing exhaustion; Lucid shares the same account allocation.' });
       continue;
@@ -167,7 +172,8 @@ async function main(): Promise<void> {
   }
 
   const report = {
-    test: 'FrameForge four-model same-prompt artwork comparison',
+    test: 'FrameForge same-prompt artwork provider comparison',
+    scope,
     prompt,
     negativePrompt,
     generatedAt: new Date().toISOString(),
