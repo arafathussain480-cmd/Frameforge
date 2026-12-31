@@ -37,6 +37,8 @@ export interface HostedRasterArtworkRequest {
   characterIdentityKey?: string;
   /** Reference URL only when the provider explicitly supports conditioning. */
   referenceImageUrl?: string;
+  /** True when the downstream asset contract requires genuine transparent pixels. */
+  requiresTransparentBackground?: boolean;
   metadata?: Record<string, string | number | boolean>;
 }
 
@@ -57,7 +59,10 @@ export interface HostedRasterArtworkProvider<
   TResult = HostedRasterArtworkResult,
 > {
   getConfiguration(): { configured: boolean };
-  getCapabilities?(): { referenceImageConditioning: boolean };
+  getCapabilities?(): {
+    referenceImageConditioning: boolean;
+    transparentBackground: boolean;
+  };
   generate(input: TRequest): Promise<TResult>;
 }
 
