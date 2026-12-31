@@ -73,7 +73,7 @@ test('temporary primary failure may use the configured secondary model and valid
   const models: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    models.push(url.slice(url.lastIndexOf('/') + 1));
+    models.push(url.split('/ai/run/')[1] ?? '');
     if (models.length === 1) return new Response('temporarily unavailable', { status: 503 });
     return new Response(minimalPng(), { status: 200, headers: { 'content-type': 'image/png' } });
   }) as typeof fetch;
