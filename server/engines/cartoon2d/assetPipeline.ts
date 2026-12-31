@@ -48,6 +48,20 @@ function hasCompleteEnvironmentLayerMap(pack: any): boolean {
   );
 }
 
+function hasVerifiedRasterEnvironmentLayerMap(pack: any): boolean {
+  if (!hasCompleteEnvironmentLayerMap(pack)) return false;
+  return ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) => {
+    const assetPath = pack.layers[name];
+    if (!assetPath.toLowerCase().endsWith('.png') || !fs.existsSync(assetPath)) return false;
+    try {
+      const validation = validateCartoonAssetBuffer(fs.readFileSync(assetPath), 'png');
+      return validation.ok && Boolean(validation.width && validation.height);
+    } catch {
+      return false;
+    }
+  });
+}
+
 function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
   if (!pack || typeof pack !== 'object') {
     throw new Error('Invalid environment pack: expected a manifest object.');
@@ -585,7 +599,7 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false' && !hasCompleteEnvironmentLayerMap(cachedEnv)) {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false' && !hasVerifiedRasterEnvironmentLayerMap(cachedEnv)) {
         throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved provider has produced it.`);
       }
       if (hasCompleteEnvironmentLayerMap(cachedEnv)) {
