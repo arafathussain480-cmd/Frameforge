@@ -25,3 +25,18 @@ test('provider outages and rejections are not classified as quota-terminal', () 
 test('unknown errors are not treated as hosted-provider policy errors', () => {
   assert.equal(isTerminalHostedRasterError(new Error('unexpected')), false);
 });
+
+import { LeonardoArtworkProvider } from '../server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
+
+test('Cloudflare adapter declares reference conditioning unsupported until verified', () => {
+  const provider = new LeonardoArtworkProvider({ enabled: false, zeroCostConfirmed: false });
+  assert.deepEqual(provider.getCapabilities(), { referenceImageConditioning: false });
+});
+
+test('Cloudflare adapter rejects reference URLs rather than silently ignoring identity conditioning', async () => {
+  const provider = new LeonardoArtworkProvider({ enabled: false, zeroCostConfirmed: false });
+  await assert.rejects(
+    provider.generate({ requestId: 'reference-check', kind: 'character_part', prompt: 'test', referenceImageUrl: 'https://example.com/master.png' }),
+    (error: unknown) => error instanceof Error && 'code' in error && error.code === 'invalid_request',
+  );
+});
