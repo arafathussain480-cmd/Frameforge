@@ -254,3 +254,110 @@ test('SenseNova quota and billing responses fail closed without retrying another
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test('SenseNova is wired into the production fallback provider chain', async () => {
+  let cloudflareCalls = 0;
+  let senseNovaCalls = 0;
+  let hordeCalls = 0;
+  const result = {
+    status: 'completed' as const,
+    providerId: 'sensenova',
+    modelId: 'sensenova-u1.5-lite',
+    requestId: 'sensenova-chain',
+    data: Buffer.from('image'),
+    contentType: 'image/png' as const,
+    width: 1024,
+    height: 1024,
+    sha256: 'test',
+  };
+  const cloudflare = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { cloudflareCalls++; throw Object.assign(new Error('quota'), { code: 'quota_exhausted' }); },
+  };
+  const senseNova = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { senseNovaCalls++; return result; },
+  };
+  const horde = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { hordeCalls++; return { ...result, providerId: 'ai-horde' }; },
+  };
+  const provider = new QuotaFallbackArtworkProvider(cloudflare as any, horde as any, senseNova as any);
+  const generated = await provider.generate({ requestId: 'sensenova-chain', kind: 'character_reference', prompt: 'test' });
+  assert.equal(generated.providerId, 'sensenova');
+  assert.equal(cloudflareCalls, 1);
+  assert.equal(senseNovaCalls, 1);
+  assert.equal(hordeCalls, 0);
+});
+
+test('reference-conditioned artwork routes only to SenseNova and never degrades to text-only Horde', async () => {
+  let cloudflareCalls = 0;
+  let senseNovaCalls = 0;
+  let hordeCalls = 0;
+  const result = {
+    status: 'completed' as const,
+    providerId: 'sensenova',
+    modelId: 'sensenova-u1.5-lite',
+    requestId: 'identity-route',
+    data: Buffer.from('image'),
+    contentType: 'image/png' as const,
+    width: 1024,
+    height: 1024,
+    sha256: 'test',
+  };
+  const cloudflare = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { cloudflareCalls++; throw new Error('must not be called'); },
+  };
+  const senseNova = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async (input: any) => { senseNovaCalls++; assert.ok(input.referenceImageUrl); return result; },
+  };
+  const horde = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { hordeCalls++; throw new Error('must not be called'); },
+  };
+  const provider = new QuotaFallbackArtworkProvider(cloudflare as any, horde as any, senseNova as any);
+  const generated = await provider.generate({
+    requestId: 'identity-route',
+    kind: 'character_expression',
+    prompt: 'preserve identity',
+    referenceImageUrl: 'https://assets.example.test/master.png',
+  });
+  assert.equal(generated.providerId, 'sensenova');
+  assert.equal(cloudflareCalls, 0);
+  assert.equal(senseNovaCalls, 1);
+  assert.equal(hordeCalls, 0);
+});
+
+test('SenseNova quota exhaustion may fall back to free AI Horde for non-reference artwork only', async () => {
+  let hordeCalls = 0;
+  const result = {
+    status: 'completed' as const,
+    providerId: 'ai-horde',
+    modelId: 'test-model',
+    requestId: 'sense-quota-horde',
+    data: Buffer.from('image'),
+    contentType: 'image/png' as const,
+    width: 1024,
+    height: 1024,
+    sha256: 'test',
+  };
+  const cloudflare = {
+    getConfiguration: () => ({ configured: false }),
+    generate: async () => { throw new Error('must not be called'); },
+  };
+  const senseNova = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { throw Object.assign(new Error('quota'), { code: 'quota_exhausted' }); },
+  };
+  const horde = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { hordeCalls++; return result; },
+  };
+  const provider = new QuotaFallbackArtworkProvider(cloudflare as any, horde as any, senseNova as any);
+  const generated = await provider.generate({ requestId: 'sense-quota-horde', kind: 'story_prop', prompt: 'test' });
+  assert.equal(generated.providerId, 'ai-horde');
+  assert.equal(hordeCalls, 1);
+});
