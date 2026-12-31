@@ -69,6 +69,21 @@ function hasVerifiedRasterEnvironmentLayerMap(pack: any): boolean {
   });
 }
 
+function hasValidLegacyEnvironmentLayerMap(pack: any): boolean {
+  if (!hasCompleteEnvironmentLayerMap(pack)) return false;
+  return ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) => {
+    const assetPath = pack.layers[name];
+    if (!fs.existsSync(assetPath)) return false;
+    try {
+      const format = assetPath.toLowerCase().endsWith('.png') ? 'png' : 'svg';
+      const validation = validateCartoonAssetBuffer(fs.readFileSync(assetPath), format);
+      return validation.ok && Boolean(validation.width && validation.height);
+    } catch {
+      return false;
+    }
+  });
+}
+
 function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
   if (!pack || typeof pack !== 'object') {
     throw new Error('Invalid environment pack: expected a manifest object.');
@@ -746,7 +761,8 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-      if (hasVerifiedRasterEnvironmentLayerMap(cachedEnv)) {
+      const legacyDiagnosticCacheAllowed = process.env.REQUIRE_HOSTED_RASTER_ARTWORK === 'false' && hasValidLegacyEnvironmentLayerMap(cachedEnv);
+      if (hasVerifiedRasterEnvironmentLayerMap(cachedEnv) || legacyDiagnosticCacheAllowed) {
           cacheHits++;
           const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
           environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
