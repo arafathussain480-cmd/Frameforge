@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "server/engines/cartoon2d/artwork/**"
+      - "server/engines/cartoon2d/environments/environmentArtworkPrompt.ts"
+      - "tests/environment-artwork-prompt.test.ts"
       - "server/engines/cartoon2d/assetPipeline.ts"
       - "server/engines/cartoon2d/rigCompiler.ts"
       - "server/engines/cartoon2d/rigs/rig-v2/**"
@@ -14,15 +16,18 @@ on:
       - "tests/leonardo-artwork-provider.test.ts"
       - ".github/workflows/sdxl-strict-cartoon-gate.yml"
   pull_request:
-    branches: [main]
+    branches: [main, feat/cloudflare-leonardo-artwork]
     paths:
       - "server/engines/cartoon2d/artwork/**"
+      - "server/engines/cartoon2d/environments/environmentArtworkPrompt.ts"
+      - "tests/environment-artwork-prompt.test.ts"
       - "server/engines/cartoon2d/assetPipeline.ts"
       - "server/engines/cartoon2d/rigCompiler.ts"
       - "server/engines/cartoon2d/rigs/rig-v2/**"
       - "worker/sdxl_worker/**"
       - "worker/render_episode.sh"
       - "tests/character-artwork-library.test.ts"
+      - "tests/leonardo-artwork-provider.test.ts"
       - ".github/workflows/sdxl-strict-cartoon-gate.yml"
 
 permissions:
@@ -54,4 +59,5 @@ jobs:
         run: |
           node --import tsx tests/character-artwork-library.test.ts
           node --import tsx tests/rig-v2-realistic-artwork.test.ts
+          node --import tsx tests/environment-artwork-prompt.test.ts
           node --import tsx tests/leonardo-artwork-provider.test.ts
