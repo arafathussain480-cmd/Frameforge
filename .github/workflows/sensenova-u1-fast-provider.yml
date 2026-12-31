@@ -4,7 +4,9 @@ on:
   pull_request:
     paths:
       - "server/engines/cartoon2d/artwork/senseNovaU1FastArtworkProvider.ts"
+      - "server/engines/cartoon2d/artwork/senseNovaU16LiteArtworkProvider.ts"
       - "tests/sensenova-u1-fast-provider.test.ts"
+      - "tests/sensenova-u16-lite-artwork-provider.test.ts"
       - "scripts/sensenova-u1-fast-live-test.ts"
       - "package.json"
       - "package-lock.json"
@@ -41,6 +43,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:sensenova-u1-fast
+      - run: npm run test:sensenova-u16-lite
       - run: npm run lint
 
   live-single-image:
@@ -53,7 +56,6 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-      - run: npm ci
       - name: Generate exactly one U1 Fast test image
         env:
           SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
