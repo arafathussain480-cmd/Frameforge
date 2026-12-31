@@ -174,11 +174,14 @@ export class CartoonAssetPipeline {
   public getServiceStatus() {
     const cloud = this.cloudinary?.getConfiguration?.() ?? { configured: false };
     const flux = this.fluxProvider?.getConfiguration?.() ?? { configured: false };
+    const hostedArtwork = this.leonardoArtworkProvider?.getConfiguration?.() ?? { configured: false };
     return {
       cloudinaryConfigured: Boolean(cloud.configured),
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
-      cloudflareLeonardoConfigured: Boolean(this.leonardoArtworkProvider?.getConfiguration().configured),
+      hostedRasterArtworkConfigured: Boolean(hostedArtwork.configured),
+      cloudflareLeonardoConfigured: Boolean((hostedArtwork as any).cloudflareConfigured ?? hostedArtwork.configured),
+      aiHordeConfigured: Boolean((hostedArtwork as any).aiHordeConfigured),
     };
   }
 
