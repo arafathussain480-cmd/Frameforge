@@ -10,4 +10,4 @@ export {
   resolveParallaxDepths,
 } from './environmentSchema.ts';
 export { materializeEnvironmentPack, buildWeatherEffectsXml } from './environmentArtwork.ts';
-export { materializePropAsset, resolveCharacterPropInteraction } from './propLibrary.ts';
+export { getPropAssetPath, materializePropAsset, resolveCharacterPropInteraction } from './propLibrary.ts';
