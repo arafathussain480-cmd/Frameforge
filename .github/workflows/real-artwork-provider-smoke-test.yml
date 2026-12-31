@@ -1,6 +1,14 @@
 name: Real Artwork Provider Smoke Test
 
 on:
+  push:
+    branches:
+      - feat/remove-gpu-sdxl-cartoon-artwork
+    paths:
+      - '.github/workflows/real-artwork-provider-smoke-test.yml'
+      - 'scripts/artwork/real-provider-image-test.ts'
+      - 'server/engines/cartoon2d/artwork/senseNovaArtworkProvider.ts'
+      - 'server/engines/cartoon2d/artwork/aiHordeArtworkProvider.ts'
   workflow_dispatch:
     inputs:
       confirm_sensenova_zero_cost:
@@ -14,7 +22,7 @@ permissions:
 
 jobs:
   real-provider-image-test:
-    if: ${{ inputs.confirm_sensenova_zero_cost == true }}
+    if: ${{ github.event_name == 'push' || inputs.confirm_sensenova_zero_cost == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
