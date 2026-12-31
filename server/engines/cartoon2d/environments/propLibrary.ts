@@ -189,6 +189,10 @@ function resolvePropTint(kind: string, requested?: string): string {
     : fallback;
 }
 
+function resolvePropState(requested?: string): 'default' | 'open' | 'closed' {
+  return requested === 'open' || requested === 'closed' ? requested : 'default';
+}
+
 export function getPropAssetPath(input: {
   prop?: EnvironmentPropSpec;
   kind?: string;
@@ -201,7 +205,7 @@ export function getPropAssetPath(input: {
     throw new Error(`Unsupported environment prop kind: ${rawKind || '(empty)'}`);
   }
   const tint = resolvePropTint(kind, input.prop?.tintHex ?? input.tintHex);
-  const state = input.prop?.state ?? 'default';
+  const state = resolvePropState(input.prop?.state);
   const key = crypto.createHash('sha256').update(`${kind}| ${tint}| ${state}`).digest('hex').slice(0, 12);
   return path.join(input.cacheRootDir, 'props', `${kind}-${key}.svg`);
 }
@@ -215,7 +219,7 @@ export function materializePropAsset(input: {
   const rawKind = String(input.prop?.kind ?? input.kind ?? 'object').trim().toLowerCase();
   const kind = rawKind.replace(/[^a-z0-9_-]/gi, '_');
   const tint = resolvePropTint(kind, input.prop?.tintHex ?? input.tintHex);
-  const state = input.prop?.state ?? 'default';
+  const state = resolvePropState(input.prop?.state);
   const filePath = getPropAssetPath(input);
   const anchor = getPropAnchor(kind);
 
