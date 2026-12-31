@@ -139,14 +139,28 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
       const payload = await response.json().catch(() => ({})) as any;
       if (!response.ok) {
         const code = String(payload?.rc ?? '');
-        if (response.status === 429 || code === 'TooManyPrompts' || code === 'KudosUpfront') {
+        const detail = typeof payload?.message === 'string' ? payload.message : '';
+        if (response.status === 429 || code === 'TooManyPrompts') {
+          const retryAfter = response.headers.get('retry-after');
           throw new AIHordeArtworkProviderError(
-            'AI Horde anonymous capacity or free request allowance is currently unavailable.',
+            `AI Horde queue/rate limit is full. Retry after ${retryAfter ?? 'the active anonymous requests finish'}; a registered personal API key avoids the shared anonymous queue but does not guarantee workers.`,
             'quota_exhausted',
           );
         }
+        if (code === 'KudosUpfront') {
+          throw new AIHordeArtworkProviderError(
+            `AI Horde refused this request because the account lacks the required kudos: ${detail || 'reduce request cost or wait until kudos are available'}.`,
+            'quota_exhausted',
+          );
+        }
+        if (code === 'NoEligibleWorker') {
+          throw new AIHordeArtworkProviderError(
+            `AI Horde currently has no eligible worker for this request: ${detail || 'wait for compatible volunteer workers'}.`,
+            'provider_unavailable',
+          );
+        }
         throw new AIHordeArtworkProviderError(
-          `AI Horde returned HTTP ${response.status}${code ? ` (${code})` : ''}.`,
+          `AI Horde returned HTTP ${response.status}${code ? ` (${code})` : ''}${detail ? `: ${detail}` : ''}.`,
           response.status >= 500 ? 'provider_unavailable' : 'provider_rejected',
         );
       }
