@@ -4,7 +4,7 @@ FrameForge's 2D cartoon artwork pipeline is GPU-worker independent. Artwork gene
 
 ## Production policy
 
-- No SDXL, ComfyUI, self-hosted GPU, Colab, or Kaggle artwork worker.
+- No local diffusion model, ComfyUI service, self-hosted GPU, notebook, or temporary artwork worker.
 - No paid fallback and no FLUX in the cartoon artwork path.
 - Cloudflare Workers AI Phoenix/Lucid models are candidates only after account quota, billing, licensing, and capability checks are verified. They share account-level quota and must not be used to bypass quota or billing errors.
 - A provider must declare and demonstrate the capabilities required by the asset type. Text-only prompting is not proof of character identity consistency.
