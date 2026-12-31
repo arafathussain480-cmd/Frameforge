@@ -11,6 +11,7 @@ on:
       - "worker/sdxl_worker/**"
       - "worker/render_episode.sh"
       - "tests/character-artwork-library.test.ts"
+      - "tests/leonardo-artwork-provider.test.ts"
       - ".github/workflows/sdxl-strict-cartoon-gate.yml"
   pull_request:
     branches: [main, feat/cloudflare-leonardo-artwork]
@@ -53,3 +54,4 @@ jobs:
         run: |
           node --import tsx tests/character-artwork-library.test.ts
           node --import tsx tests/rig-v2-realistic-artwork.test.ts
+          node --import tsx tests/leonardo-artwork-provider.test.ts
