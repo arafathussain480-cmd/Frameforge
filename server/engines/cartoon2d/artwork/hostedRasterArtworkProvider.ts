@@ -61,7 +61,7 @@ export interface HostedRasterArtworkProvider<
   getConfiguration(): { configured: boolean };
   getCapabilities?(): {
     referenceImageConditioning: boolean;
-    transparentBackground: boolean;
+    transparentBackground?: boolean;
   };
   generate(input: TRequest): Promise<TResult>;
 }
