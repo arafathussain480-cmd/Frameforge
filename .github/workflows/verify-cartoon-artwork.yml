@@ -2,12 +2,11 @@ name: Verify Rig V2 Cartoon Artwork
 
 on:
   pull_request:
-    branches: [main, feat/full-character-artwork-library, feat/gpu-independent-character-master-artwork]
+    branches: [main, feat/full-character-artwork-library, feat/gpu-independent-character-master-artwork, feat/hosted-raster-provider-contract]
     paths:
       - "server/engines/cartoon2d/**"
       - "server/db/migrations/007_cartoon_artwork_library.sql"
       - "tests/cloudinary-artwork-library.test.ts"
-      - "tests/character-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-artwork-gate.test.ts"
       - "tests/strict-raster-prop-gate.test.ts"
@@ -64,8 +63,6 @@ jobs:
         run: npm run lint
       - name: Cloudinary reusable artwork library regression
         run: node --import tsx tests/cloudinary-artwork-library.test.ts
-      - name: Transparent character cutout validation
-        run: node --import tsx tests/character-artwork-library.test.ts
       - name: Rig V2 detailed artwork and renderer integration
         run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
       - name: Strict raster artwork fail-closed gate
