@@ -88,3 +88,79 @@ test('voice GPU support remains present and separate from cartoon artwork remova
   assert.equal(fs.existsSync('scripts/voice/deploy_notebook_gpu.py'), true);
   assert.equal(fs.existsSync('server/engines/voice/gpuManager.ts'), true);
 });
+
+import { AIHordeArtworkProvider } from '../server/engines/cartoon2d/artwork/aiHordeArtworkProvider.ts';
+import { QuotaFallbackArtworkProvider } from '../server/engines/cartoon2d/artwork/quotaFallbackArtworkProvider.ts';
+
+test('AI Horde remains opt-in and does not require a paid API key', () => {
+  const provider = new AIHordeArtworkProvider({ enabled: false });
+  const config = provider.getConfiguration();
+  assert.equal(config.configured, false);
+  assert.equal(config.anonymousMode, true);
+  assert.deepEqual(provider.getCapabilities(), { referenceImageConditioning: false });
+});
+
+test('AI Horde refuses reference URLs until identity conditioning is verified', async () => {
+  const provider = new AIHordeArtworkProvider({ enabled: true });
+  await assert.rejects(
+    provider.generate({
+      requestId: 'horde-reference-check',
+      kind: 'character_part',
+      prompt: 'test character part',
+      referenceImageUrl: 'https://res.cloudinary.com/example/image/upload/master.png',
+    }),
+    (error: unknown) => error instanceof Error && 'code' in error && error.code === 'invalid_request',
+  );
+});
+
+test('quota fallback uses AI Horde only after Cloudflare quota exhaustion', async () => {
+  let hordeCalls = 0;
+  const cloudflare = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { throw Object.assign(new Error('quota'), { code: 'quota_exhausted' }); },
+  };
+  const hordeResult = {
+    status: 'completed' as const,
+    providerId: 'ai-horde',
+    modelId: 'test-model',
+    requestId: 'fallback-test',
+    data: Buffer.from('png'),
+    contentType: 'image/png' as const,
+    width: 1024,
+    height: 1024,
+    sha256: 'test',
+  };
+  const horde = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { hordeCalls++; return hordeResult; },
+  };
+  const provider = new QuotaFallbackArtworkProvider(
+    cloudflare as any,
+    horde as any,
+  );
+  const result = await provider.generate({
+    requestId: 'fallback-test',
+    kind: 'character_reference',
+    prompt: 'test',
+  });
+  assert.equal(result.providerId, 'ai-horde');
+  assert.equal(hordeCalls, 1);
+});
+
+test('quota fallback does not duplicate generation after transient Cloudflare errors', async () => {
+  let hordeCalls = 0;
+  const cloudflare = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { throw Object.assign(new Error('timeout'), { code: 'provider_unavailable' }); },
+  };
+  const horde = {
+    getConfiguration: () => ({ configured: true }),
+    generate: async () => { hordeCalls++; throw new Error('must not be called'); },
+  };
+  const provider = new QuotaFallbackArtworkProvider(cloudflare as any, horde as any);
+  await assert.rejects(
+    provider.generate({ requestId: 'transient-test', kind: 'character_reference', prompt: 'test' }),
+    /timeout/,
+  );
+  assert.equal(hordeCalls, 0);
+});
