@@ -6,7 +6,7 @@ import { materializeCharacterAssetPack } from './rigs/rig-v2/index.ts';
 import { ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS, computeCharacterIdentityHash, type CharacterBodyPart } from './rigs/rig-v2/characterRigSchema.ts';
 import { materializeEnvironmentPack } from './environments/environmentArtwork.ts';
 import { computeEnvironmentPackHash, resolveEnvironmentTypeFromScene } from './environments/environmentSchema.ts';
-import { getPropAssetPath, materializePropAsset } from './environments/propLibrary.ts';
+import { getPropAnchor, getPropAssetPath, materializePropAsset } from './environments/propLibrary.ts';
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
@@ -1001,9 +1001,13 @@ export class CartoonAssetPipeline {
       propAssetsByScene[scene.id] = {};
       for (const prop of sceneProps) {
         const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
-        const materialized = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
+        const strictRaster = process.env.REQUIRE_SDXL_ARTWORK === 'true';
+        // Strict mode must not even create the legacy SVG placeholder.
+        const materialized = strictRaster
+          ? { filePath: expectedPath, kind: prop.kind, anchor: getPropAnchor(prop.kind) }
+          : materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
         let finalPropPath = materialized.filePath;
-        if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+        if (strictRaster) {
           // Strict cartoon mode accepts only generated/previously cached PNG props.
           // It never converts the procedural SVG prop into a production artwork fallback.
           const rasterPath = expectedPath.replace(/\.svg$/i, '.png');
