@@ -3,7 +3,7 @@ import type { MediaStorageAdapter } from '../../../storage/types.ts';
 import { queryDb } from '../../../db/client.ts';
 
 export interface CartoonArtworkLibraryInput {
-  kind: 'character_reference' | 'character_expression' | 'character_pose' | 'character_part' | 'environment_background' | 'story_prop' | 'animal_reference';
+  kind: 'character_reference' | 'character_expression' | 'character_pose' | 'character_part' | 'environment_background' | 'environment_layer' | 'story_prop' | 'animal_reference';
   data: Buffer;
   checksumSha256: string;
   width: number;
