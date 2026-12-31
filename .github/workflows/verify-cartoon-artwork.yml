@@ -2,7 +2,7 @@ name: Verify Rig V2 Cartoon Artwork
 
 on:
   pull_request:
-    branches: [main, feat/full-character-artwork-library]
+    branches: [main, feat/full-character-artwork-library, feat/gpu-independent-character-master-artwork]
     paths:
       - "server/engines/cartoon2d/**"
       - "worker/sdxl_worker/**"
@@ -12,6 +12,7 @@ on:
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-artwork-gate.test.ts"
       - "tests/strict-raster-prop-gate.test.ts"
+      - "tests/hosted-raster-artwork-provider.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
       - "tests/phase2-character-system.test.ts"
@@ -75,6 +76,8 @@ jobs:
         run: node --import tsx tests/strict-raster-artwork-gate.test.ts
       - name: Strict AI prop raster gate
         run: node --import tsx tests/strict-raster-prop-gate.test.ts
+      - name: Hosted raster provider policy regression
+        run: node --import tsx tests/hosted-raster-artwork-provider.test.ts
       - name: Story-aware cinematic audio regression
         run: node --import tsx tests/scene-audio-director.test.ts
       - name: Real FFmpeg scene audio integration
