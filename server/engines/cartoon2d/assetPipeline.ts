@@ -1006,7 +1006,7 @@ export class CartoonAssetPipeline {
         if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
           // Strict cartoon mode accepts only generated/previously cached PNG props.
           // It never converts the procedural SVG prop into a production artwork fallback.
-          const rasterPath = expectedPath.replace(/\\.svg$/i, '.png');
+          const rasterPath = expectedPath.replace(/\.svg$/i, '.png');
           const prompt = [
             'Create one polished, highly detailed, hand-painted 2D animated film prop as a clean isolated object.',
             `Object: ${prop.kind}; visual state: ${prop.state ?? 'default'}; requested color: ${prop.tintHex ?? 'natural material colors'}.`,
