@@ -10,8 +10,8 @@ import { getPropAnchor, getPropAssetPath, materializePropAsset } from './environ
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
-import type { LeonardoArtworkRequest, LeonardoArtworkResult } from './artwork/leonardoArtworkProvider.ts';
-import type { HostedRasterArtworkProvider } from './artwork/hostedRasterArtworkProvider.ts';
+import type { LeonardoArtworkRequest } from './artwork/leonardoArtworkProvider.ts';
+import type { HostedRasterArtworkProvider, HostedRasterArtworkResult } from './artwork/hostedRasterArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
@@ -151,7 +151,7 @@ export class CartoonAssetPipeline {
   private syncCloudinary: boolean;
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
-  private leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult>;
+  private leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, HostedRasterArtworkResult>;
 
   constructor(options: {
     cacheRootDir: string;
@@ -160,7 +160,7 @@ export class CartoonAssetPipeline {
     syncCloudinary?: boolean;
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
-    leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult>;
+    leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, HostedRasterArtworkResult>;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -303,7 +303,7 @@ export class CartoonAssetPipeline {
             }
           }
           generatedCount++;
-          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'cloudflare-workers-ai', model: generated.model, checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
+          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'cloudflare-workers-ai', model: generated.modelId, checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch {
           // Keep the existing hosted raster compatibility path available; no provider is enabled by default.
         }
