@@ -54,14 +54,12 @@ export interface HostedRasterArtworkResult {
   costUsd: 0;
 }
 
-export interface HostedRasterArtworkProvider {
-  readonly providerId: string;
-  getConfiguration(): {
-    configured: boolean;
-    paidFallbackEnabled: false;
-    [key: string]: unknown;
-  };
-  generate(input: HostedRasterArtworkRequest): Promise<HostedRasterArtworkResult>;
+export interface HostedRasterArtworkProvider<
+  TRequest = HostedRasterArtworkRequest,
+  TResult = HostedRasterArtworkResult,
+> {
+  getConfiguration(): { configured: boolean; [key: string]: unknown };
+  generate(input: TRequest): Promise<TResult>;
 }
 
 export class HostedRasterArtworkProviderError extends Error {
