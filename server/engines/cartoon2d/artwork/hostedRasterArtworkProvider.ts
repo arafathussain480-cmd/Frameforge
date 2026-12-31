@@ -58,7 +58,7 @@ export interface HostedRasterArtworkProvider<
   TRequest = HostedRasterArtworkRequest,
   TResult = HostedRasterArtworkResult,
 > {
-  getConfiguration(): { configured: boolean; [key: string]: unknown };
+  getConfiguration(): { configured: boolean };
   generate(input: TRequest): Promise<TResult>;
 }
 
