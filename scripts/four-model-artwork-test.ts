@@ -139,7 +139,8 @@ async function main(): Promise<void> {
       if (!Buffer.isBuffer(result.data) || result.data.length < 100 || !Number.isInteger(result.width) || !Number.isInteger(result.height) || result.width < 1 || result.height < 1) {
         throw new Error('Provider returned invalid image bytes or dimensions.');
       }
-      const filename = `${model.name}.png`;
+      const extension = result.contentType === 'image/jpeg' ? 'jpg' : result.contentType === 'image/webp' ? 'webp' : 'png';
+      const filename = `${model.name}.${extension}`;
       fs.writeFileSync(path.join(outputDir, filename), result.data, { flag: 'wx' });
       results.push({
         model: model.name,
