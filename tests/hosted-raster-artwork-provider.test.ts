@@ -174,3 +174,83 @@ test('AI Horde adapter downloads its documented image URL response and does not 
   assert.match(source, /asPng\(imageBytes\)/);
   assert.doesNotMatch(source, /transparent: true/);
 });
+
+
+import { SenseNovaArtworkProvider, SenseNovaArtworkProviderError } from '../server/engines/cartoon2d/artwork/senseNovaArtworkProvider.ts';
+
+test('SenseNova is disabled by default and requires explicit zero-cost confirmation', () => {
+  const provider = new SenseNovaArtworkProvider({ apiKey: 'test-key' });
+  const config = provider.getConfiguration();
+  assert.equal(config.configured, false);
+  assert.equal(config.enabled, false);
+  assert.equal(config.zeroCostConfirmed, false);
+  assert.deepEqual(provider.getCapabilities(), { referenceImageConditioning: true });
+});
+
+test('SenseNova refuses generation unless both explicit policy flags are enabled', async () => {
+  const provider = new SenseNovaArtworkProvider({ apiKey: 'test-key', enabled: true, zeroCostConfirmed: false });
+  await assert.rejects(
+    provider.generate({ requestId: 'sensenova-policy', kind: 'character_reference', prompt: 'test' }),
+    (error: unknown) => error instanceof SenseNovaArtworkProviderError && error.code === 'not_configured',
+  );
+});
+
+test('SenseNova reference edit uses the edits endpoint and validates returned PNG bytes', async () => {
+  const originalFetch = globalThis.fetch;
+  const png = Buffer.alloc(24);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png, 0);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(1024, 16);
+  png.writeUInt32BE(1024, 20);
+  let requestUrl = '';
+  let requestBody: any;
+  globalThis.fetch = (async (input: any, init?: RequestInit) => {
+    requestUrl = String(input);
+    requestBody = JSON.parse(String(init?.body ?? '{}'));
+    return new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  try {
+    const provider = new SenseNovaArtworkProvider({
+      apiKey: 'test-key',
+      enabled: true,
+      zeroCostConfirmed: true,
+    });
+    const result = await provider.generate({
+      requestId: 'sensenova-edit-test',
+      kind: 'character_expression',
+      prompt: 'Preserve the character identity; change only the expression.',
+      referenceImageUrl: 'https://assets.example.test/character-master.png',
+    });
+    assert.equal(requestUrl, 'https://token.sensenova.cn/v1/images/edits');
+    assert.equal(requestBody.model, 'sensenova-u1.5-lite');
+    assert.deepEqual(requestBody.images, [{ image_url: 'https://assets.example.test/character-master.png' }]);
+    assert.equal(requestBody.watermark, false);
+    assert.equal(result.providerId, 'sensenova');
+    assert.equal(result.contentType, 'image/png');
+    assert.equal(result.width, 1024);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('SenseNova quota and billing responses fail closed without retrying another provider', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ message: 'quota reached' }), { status: 429 });
+  }) as typeof fetch;
+  try {
+    const provider = new SenseNovaArtworkProvider({ apiKey: 'test-key', enabled: true, zeroCostConfirmed: true });
+    await assert.rejects(
+      provider.generate({ requestId: 'sensenova-quota', kind: 'environment_background', prompt: 'test' }),
+      (error: unknown) => error instanceof SenseNovaArtworkProviderError && error.code === 'quota_exhausted',
+    );
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
