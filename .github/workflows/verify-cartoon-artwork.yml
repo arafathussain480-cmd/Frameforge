@@ -6,6 +6,7 @@ on:
     paths:
       - "server/engines/cartoon2d/**"
       - "server/db/migrations/007_cartoon_artwork_library.sql"
+      - "server/db/migrations/010_environment_layer_artwork_kind.sql"
       - "tests/cloudinary-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-artwork-gate.test.ts"
