@@ -1,19 +1,36 @@
-name: SenseNova U1 Fast provider safety tests
+name: SenseNova U1 Fast provider safety and optional live test
 
 on:
   pull_request:
     paths:
       - "server/engines/cartoon2d/artwork/senseNovaU1FastArtworkProvider.ts"
       - "tests/sensenova-u1-fast-provider.test.ts"
+      - "scripts/sensenova-u1-fast-live-test.ts"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/sensenova-u1-fast-provider.yml"
+  workflow_dispatch:
+    inputs:
+      confirm_free_quota:
+        description: "Confirm your SenseNova account shows U1 Fast image generation is free and has available free quota"
+        required: true
+        type: boolean
+        default: false
+      api_region:
+        description: "Choose the endpoint matching the region of your existing API key"
+        required: true
+        type: choice
+        options:
+          - international
+          - mainland_china
+        default: international
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  safety-tests:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -25,3 +42,31 @@ jobs:
       - run: npm ci
       - run: npm run test:sensenova-u1-fast
       - run: npm run lint
+
+  live-single-image:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_free_quota == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Generate exactly one U1 Fast test image
+        env:
+          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+          SENSENOVA_U1_FAST_BASE_URL: ${{ inputs.api_region == 'mainland_china' && 'https://token.sensenova.cn/v1' || 'https://token.sensenova.ai/v1' }}
+          SENSENOVA_U1_FAST_ENABLE: "true"
+          SENSENOVA_U1_FAST_ZERO_COST_CONFIRMED: "true"
+          FRAMEFORGE_U1_FAST_LIVE_TEST: "true"
+        run: npm run artwork:sensenova-u1-fast-live-test
+      - name: Upload the single test image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameforge-sensenova-u1-fast-single-test
+          path: artifacts/sensenova-u1-fast-live-test/
+          if-no-files-found: ignore
+          retention-days: 3
