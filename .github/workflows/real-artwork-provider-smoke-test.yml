@@ -24,7 +24,7 @@ jobs:
   real-provider-image-test:
     if: ${{ github.event_name == 'push' || inputs.confirm_sensenova_zero_cost == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@v4
