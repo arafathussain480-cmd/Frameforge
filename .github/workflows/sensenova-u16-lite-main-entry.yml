@@ -1,0 +1,45 @@
+name: SenseNova U1.6 Lite single-image access check
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_free_quota:
+        description: "I verified in my SenseNova console that one U1.6 Lite image request is free."
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sensenova-u16-lite-live-check
+  cancel-in-progress: false
+
+jobs:
+  single-image-test:
+    if: ${{ inputs.confirm_free_quota == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/sensenova-u16-lite-image-test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run exactly one U1.6 Lite image request
+        env:
+          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_U1_FAST_API_KEY }}
+          SENSENOVA_U16_LITE_BASE_URL: https://token.sensenova.cn/v1
+          FRAMEFORGE_U16_LITE_LIVE_TEST: 'true'
+          FRAMEFORGE_U16_LITE_ZERO_COST_CONFIRMED: 'true'
+        run: node scripts/sensenova-u16-lite-live-test.mjs
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameforge-sensenova-u16-lite-single-test
+          path: artifacts/sensenova-u16-lite-live-test/
+          if-no-files-found: ignore
+          retention-days: 7
