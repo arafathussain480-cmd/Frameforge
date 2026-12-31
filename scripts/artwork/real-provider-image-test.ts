@@ -46,46 +46,63 @@ async function runProvider(name: string, generate: () => Promise<{
 }
 
 async function main() {
-  if (!process.env.SENSENOVA_API_KEY?.trim()) {
-    throw new Error('SENSENOVA_API_KEY is missing. Add it as a GitHub Actions repository secret; do not paste it into logs or chat.');
-  }
-  if (process.env.SENSENOVA_ZERO_COST_CONFIRMED !== 'true') {
-    throw new Error('SenseNova test blocked: explicitly confirm the account shows zero-cost/free-beta access before running.');
+  const reports: Array<Record<string, unknown>> = [];
+  if (process.env.SENSENOVA_API_KEY?.trim() && process.env.SENSENOVA_ZERO_COST_CONFIRMED === 'true') {
+    const senseNova = new SenseNovaArtworkProvider({
+      apiKey: process.env.SENSENOVA_API_KEY,
+      enabled: true,
+      zeroCostConfirmed: true,
+      timeoutMs: 150_000,
+    });
+    try {
+      reports.push(await runProvider('sensenova-u1-5-lite', () => senseNova.generate({
+        requestId: `real-test-sensenova-${Date.now()}`,
+        kind: 'environment_background',
+        prompt,
+        width: 512,
+        height: 512,
+      })));
+    } catch (error) {
+      reports.push({ provider: 'sensenova-u1-5-lite', result: 'FAIL', reason: error instanceof Error ? error.message : 'Unknown provider error' });
+    }
+  } else {
+    reports.push({
+      provider: 'sensenova-u1-5-lite',
+      result: 'BLOCKED',
+      reason: !process.env.SENSENOVA_API_KEY?.trim()
+        ? 'SENSENOVA_API_KEY repository secret is missing.'
+        : 'Free/zero-cost access was not explicitly confirmed in the workflow dispatch.',
+    });
   }
 
-  const senseNova = new SenseNovaArtworkProvider({
-    apiKey: process.env.SENSENOVA_API_KEY,
-    enabled: true,
-    zeroCostConfirmed: true,
-    timeoutMs: 150_000,
-  });
   const horde = new AIHordeArtworkProvider({
     enabled: true,
     apiKey: process.env.AI_HORDE_API_KEY,
     timeoutMs: 480_000,
     pollIntervalMs: 5_000,
   });
+  try {
+    reports.push(await runProvider('ai-horde', () => horde.generate({
+      requestId: `real-test-ai-horde-${Date.now()}`,
+      kind: 'environment_background',
+      prompt,
+      width: 512,
+      height: 512,
+    })));
+  } catch (error) {
+    reports.push({ provider: 'ai-horde', result: 'FAIL', reason: error instanceof Error ? error.message : 'Unknown provider error' });
+  }
 
-  const reports = [];
-  reports.push(await runProvider('sensenova-u1-5-lite', () => senseNova.generate({
-    requestId: `real-test-sensenova-${Date.now()}`,
-    kind: 'environment_background',
-    prompt,
-    width: 512,
-    height: 512,
-  })));
-  reports.push(await runProvider('ai-horde', () => horde.generate({
-    requestId: `real-test-ai-horde-${Date.now()}`,
-    kind: 'environment_background',
-    prompt,
-    width: 512,
-    height: 512,
-  })));
-  fs.writeFileSync(path.join(outputDir, 'summary.json'), JSON.stringify({
+  const report = {
     testedAt: new Date().toISOString(),
-    policy: 'one 512x512 image per provider; no paid fallback',
+    policy: 'one 512x512 image per provider; no paid fallback; SenseNova requires explicit free-tier confirmation',
     reports,
-  }, null, 2));
+  };
+  fs.writeFileSync(path.join(outputDir, 'summary.json'), JSON.stringify(report, null, 2));
+  console.log(JSON.stringify(report));
+  if (reports.some((item) => item.result !== 'PASS')) {
+    throw new Error('One or more real artwork provider tests did not pass; inspect summary.json and provider logs.');
+  }
   console.log('Both real-provider image-generation tests passed.');
 }
 
