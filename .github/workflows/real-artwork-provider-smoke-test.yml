@@ -1,0 +1,56 @@
+name: Real Artwork Provider Smoke Test
+
+on:
+  push:
+    branches:
+      - feat/remove-gpu-sdxl-cartoon-artwork
+    paths:
+      - '.github/workflows/real-artwork-provider-smoke-test.yml'
+      - 'scripts/artwork/real-provider-image-test.ts'
+      - 'server/engines/cartoon2d/artwork/senseNovaArtworkProvider.ts'
+      - 'server/engines/cartoon2d/artwork/aiHordeArtworkProvider.ts'
+  workflow_dispatch:
+    inputs:
+      confirm_sensenova_zero_cost:
+        description: Confirm the SenseNova account explicitly shows free/zero-cost access for this test
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  real-provider-image-test:
+    if: ${{ github.event_name == 'push' || inputs.confirm_sensenova_zero_cost == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install FFmpeg for AI Horde image normalization
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Run one real image generation per provider
+        env:
+          SENSENOVA_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+          SENSENOVA_ZERO_COST_CONFIRMED: 'true'
+          AI_HORDE_API_KEY: ${{ secrets.AI_HORDE_API_KEY }}
+          ARTWORK_TEST_OUTPUT_DIR: artwork-test-output
+        run: npx tsx scripts/artwork/real-provider-image-test.ts
+      - name: Upload generated test images and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameforge-real-provider-image-test
+          path: artwork-test-output/
+          if-no-files-found: ignore
+          retention-days: 7

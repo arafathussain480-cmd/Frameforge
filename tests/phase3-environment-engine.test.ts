@@ -97,6 +97,10 @@ function extractLayerOffsetX(xml: string, layerDesc: string): { startX: number; 
 }
 
 async function main() {
+  // Exercise the legacy environment/renderer fixtures independently of production AI availability.
+  // The strict production gate is covered by dedicated strict-raster tests.
+  const previousHostedRasterPolicy = process.env.REQUIRE_HOSTED_RASTER_ARTWORK;
+  process.env.REQUIRE_HOSTED_RASTER_ARTWORK = 'false';
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-phase3-test-'));
   let passed = 0;
 
@@ -500,6 +504,8 @@ async function main() {
 
     console.log(`\nALL ${passed}/6 Phase 3 environment tests PASSED.`);
   } finally {
+    if (previousHostedRasterPolicy === undefined) delete process.env.REQUIRE_HOSTED_RASTER_ARTWORK;
+    else process.env.REQUIRE_HOSTED_RASTER_ARTWORK = previousHostedRasterPolicy;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

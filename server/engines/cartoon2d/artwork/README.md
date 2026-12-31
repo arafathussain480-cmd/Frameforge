@@ -1,90 +1,53 @@
-# SDXL artwork worker contract
+# Hosted raster artwork policy
 
-FrameForge's 2D cartoon artwork pipeline uses a self-hosted SDXL Base 1.0 worker through ComfyUI. It does not call a paid hosted image API.
+FrameForge's 2D cartoon artwork pipeline is GPU-worker independent. Artwork generation must use approved hosted raster providers through the shared hosted-raster contract.
 
-## Runtime and safety policy
+## Production policy
 
-- Model: SDXL Base 1.0.
-- Runtime: ComfyUI on an available self-hosted GPU session (T4 is the current target).
-- Paid fallback: disabled.
-- FLUX: disabled for 2D cartoon production.
-- Voice generation and the separate realistic-cinematic mode are outside this integration.
-- The worker reports a generation cost of $0; GPU availability is temporary and is not guaranteed.
+- No local diffusion model, ComfyUI service, self-hosted GPU, notebook, or temporary artwork worker.
+- No paid fallback and no FLUX in the cartoon artwork path.
+- **Phoenix and Lucid Origin are billable models, not inherently free services.** Cloudflare currently lists Phoenix at $0.00583 per 512×512 tile plus $0.00011 per step, and Lucid Origin at $0.006996 per tile plus $0.000132 per step. Cloudflare's Workers AI Free allocation is 10,000 Neurons per account per day; usage above that on a Paid plan is billed. Recheck the official pricing page before any enablement because prices and allocations can change.
+- The 10,000-Neuron daily allowance is shared across Workers AI models on the account. Phoenix and Lucid are therefore not independent quota pools. At 1024×1024 and 25 steps, the published rates imply roughly 2,370 Neurons for one Phoenix image and 2,844 Neurons for one Lucid image; actual usage depends on dimensions and steps.
+- The provider adapter must remain disabled unless the account's free allocation and a hard account-wide daily usage guard are verified. The current application does not yet have a durable, account-wide Workers AI Neuron ledger; do not set `CLOUDFLARE_AI_ENABLE` or `CLOUDFLARE_AI_ZERO_COST_CONFIRMED` to true as a substitute for that guard.
+- Phoenix and Lucid must be selected explicitly; the adapter must not automatically retry the other billable model after a failure.
+- A provider must declare and demonstrate the capabilities required by the asset type. Text-only prompting is not proof of character identity consistency.
+- Identity-sensitive character parts, views, expressions, and visemes require verified reference conditioning or approved reusable master assets. The current Cloudflare adapter does not support reference-image conditioning.
+- PNG responses must pass format, dimensions, size, and transparency validation before use.
+- Cloudinary may restore previously verified raster artwork. Cached assets must pass the same validation.
+- If no approved hosted provider or verified cached asset is available, production pauses with an explicit error. No procedural SVG or vector fallback may be substituted for final artwork.
 
-## Worker configuration
 
-The render runner reads these deployment secrets/environment variables:
+- No local diffusion model, ComfyUI service, self-hosted GPU, notebook, or temporary artwork worker.
+- No paid fallback and no FLUX in the cartoon artwork path.
+- Cloudflare Workers AI Phoenix/Lucid models are candidates only after account quota, billing, licensing, and capability checks are verified. They share account-level quota and must not be used to bypass quota or billing errors.
+- A provider must declare and demonstrate the capabilities required by the asset type. Text-only prompting is not proof of character identity consistency.
+- Identity-sensitive character parts, views, expressions, and visemes require verified reference conditioning or approved reusable master assets.
+- PNG responses must pass format, dimensions, size, and transparency validation before use.
+- Cloudinary may restore previously verified raster artwork. Cached assets must pass the same validation.
+- If no approved hosted provider or verified cached asset is available, production pauses with an explicit error. No procedural SVG or vector fallback may be substituted for final artwork.
 
-- `SDXL_WORKER_URL`: current HTTPS worker/tunnel URL.
-- `SDXL_WORKER_TOKEN`: bearer token shared with the worker.
-- `SDXL_WORKER_TIMEOUT_MS`: render-side request timeout.
 
-The Kaggle notebook starts ComfyUI and the FastAPI worker. The worker process also requires:
+## AI Horde fallback
 
-- `COMFYUI_URL`: normally `http://127.0.0.1:8188`.
-- `SDXL_WORKER_TOKEN`: long random bearer token.
-- `SDXL_PUBLIC_BASE_URL`: public HTTPS tunnel URL used for signed image delivery.
-- `SDXL_IMAGE_SIGNING_SECRET`: independent signing secret.
-- `SDXL_CHECKPOINT`: defaults to `sd_xl_base_1.0.safetensors`.
+- AI Horde is integrated as an opt-in, independent community-compute fallback. Set `AI_HORDE_ENABLE=true` in the server environment to allow it. No API key is required: the adapter uses the public anonymous key unless `AI_HORDE_API_KEY` is supplied. A registered key is optional and may improve queue priority; never commit it to the repository.
+- AI Horde is free to access but is **not a guaranteed daily-reset quota provider**. It relies on volunteer workers, anonymous requests have the lowest priority, and availability/queue times vary. Anonymous requests may be restricted under high load. Do not count it as guaranteed daily production capacity.
+- The adapter sends one image request at a time, polls the asynchronous job, cancels jobs after the configured wait limit, downloads the temporary image URL returned by AI Horde (or accepts an image data URL), converts the image to PNG with the server's FFmpeg, and validates the PNG before the existing artwork pipeline accepts it. The current request does not guarantee an alpha-transparent background; do not use its output for assets that require transparency until that capability is separately verified.
+- The default request can use any currently eligible validated worker. To constrain model selection, set `AI_HORDE_MODELS` to a comma-separated list of exact model names that have been checked against the live Horde model list. Model availability changes as volunteers connect and disconnect.
+- The provider is currently **not approved for reference-conditioned character parts/views**. It explicitly rejects `referenceImageUrl`; only standalone transparent character-master generation can be attempted. Do not claim character identity consistency from text prompts alone.
+- Background transparency is not guaranteed by the current adapter. Character identity conditioning is also unsupported; use only for asset classes whose quality and background requirements have been validated.
+- Automatic provider order is Cloudflare first, then AI Horde only when Cloudflare is not configured/disabled or explicitly returns quota exhaustion. Transient Cloudflare errors do not trigger another generation, preventing duplicate jobs. Phoenix and Lucid still share one Cloudflare account quota.
+- AI Horde prompts and source images are processed by volunteer-operated workers. Do not send confidential or personal images. Anonymous access is not a privacy guarantee.
+- No paid API, local GPU, SDXL worker, or FLUX is introduced by this integration. The AI Horde adapter remains disabled until `AI_HORDE_ENABLE=true` is explicitly set in the deployment environment.
 
-Never commit tokens, signing secrets, or temporary tunnel URLs. Update the GitHub `SDXL_WORKER_URL` secret whenever the Kaggle quick-tunnel URL changes.
+Synfig Rig V2, motion, timing, camera, lip-sync, Mithi voice generation, and FFmpeg assembly remain separate systems. This policy removes GPU artwork generation only; it does not remove or alter the voice runtime.
 
-## Health and compatibility gate
 
-`GET /health` reports readiness, GPU/checkpoint information, and policy/build fields. Strict rendering requires all of the following:
+## SenseNova U1.5 Lite (adapter added; integration pending verification)
 
-- `ready: true`
-- `provider: "sdxl-comfyui"`
-- `model: "sdxl-base-1.0"`
-- `workerBuild: "cutout-rgba-v2"`
-- `cutoutFormatVersion: 2`
-- `backgroundRemovalAvailable: true`
-- `paidFallbackEnabled: false`
-- `fluxEnabled: false`
-
-The render runner checks this before artwork generation. An unavailable, unhealthy, or outdated worker stops the render before generation starts.
-
-## Artwork generation contract
-
-`POST /v1/artwork/generate` accepts the supported artwork kinds:
-
-- `character_reference`
-- `character_pose`
-- `character_part`
-- `character_expression`
-- `environment_background`
-- `story_prop`
-
-Requests are fixed to `provider: "sdxl-comfyui"`, `model: "sdxl-base-1.0"`, `allowPaidFallback: false`, and `allowFlux: false`. The worker rejects requests that violate this policy. Character artwork is processed by the local background-removal runtime and must return a PNG with real transparent pixels. Reference-image conditioning is supported for identity and view consistency.
-
-## Rig V2 pipeline integration
-
-The Rig V2 asset pipeline can generate and cache:
-
-- A full-body transparent character identity reference.
-- Transparent character turnaround references for the camera views required by the episode.
-- The 26 articulated character body-part PNG assets for each required view.
-- Requested facial-expression overlays and all eight mouth visemes.
-- A scene-specific SDXL environment background image.
-
-The existing Synfig Rig V2, motion, timing, camera, lip-sync, and FFmpeg assembly systems remain responsible for animation and video assembly. SDXL supplies artwork; it does not replace the animation engine.
-
-## Strict production mode
-
-The GitHub Actions render workflow sets `REQUIRE_SDXL_ARTWORK=true`.
-
-In this mode:
-
-- The worker must pass the live compatibility gate before generation.
-- Missing or invalid transparent character references, body parts, required views, expression layers, or visemes fail episode preparation. Procedural SVG character fallback is rejected.
-- Each scene must have a verified SDXL environment image. The strict branch uses that image as the environment background and does not materialize or restore the legacy procedural SVG sky/mid/ground/foreground planes.
-- A failed SDXL environment request is fatal in strict mode; the non-strict procedural environment fallback is not accepted.
-- Paid APIs and FLUX remain disabled.
-
-Outside strict mode, legacy procedural assets may still be used for development/compatibility. Do not interpret a non-strict render as proof that the SDXL-only production path passed.
-
-## Background and production limitations
-
-An SDXL environment background is currently a single generated image, not a true independently generated five-layer parallax environment. Synfig supplies the existing rigging and animation; this integration does not claim automatic depth segmentation of the SDXL background.
-
-The worker needs an active Kaggle GPU/ComfyUI session during generation. It is not an always-on service. A passing code gate or worker health check alone does not establish production readiness: the strict worker health check, a real SDXL render, MP4 inspection, and the visual/technical QA gate must all pass before the cartoon pipeline is called production-ready.
+- The repository includes an isolated SenseNova U1.5 Lite adapter using the documented `/images/generations` and `/images/edits` endpoints at `https://token.sensenova.cn/v1`.
+- The model supports reference-image editing. FrameForge passes the approved reference image URL to the edit endpoint instead of pretending a text-only prompt preserves character identity.
+- The public announcement describes 1,500 free requests every 5 hours during a public beta. This is not a permanent free-tier guarantee; account eligibility, current quota, commercial-use terms, and any later pricing must be verified before production.
+- The adapter is **not enabled or connected to production orchestration yet**. It requires both `SENSENOVA_ENABLE=true` and `SENSENOVA_ZERO_COST_CONFIRMED=true`, plus `SENSENOVA_API_KEY`. Do not set these flags until the account console confirms the active zero-cost quota and terms.
+- The adapter requests base64 image output to avoid relying on 24-hour temporary URLs, validates image signatures/dimensions/size, and stops on HTTP 402/429 without attempting a paid retry.
+- SenseNova output transparency is not guaranteed by the currently verified API contract. The adapter must not be treated as ready for character cutouts or any asset requiring alpha transparency until that requirement is tested. The complete asset pipeline must also be wired and tested with real reference-image edits before enabling it.
+- Do not send confidential or personal reference images to the provider. Use only artwork FrameForge is authorized to process.

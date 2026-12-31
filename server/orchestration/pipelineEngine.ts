@@ -21,8 +21,10 @@ import { validateAndRepairEpisodeContinuity } from '../engines/cartoon2d/continu
 import { runEpisodeQualityControl } from '../engines/cartoon2d/episodeQualityControl.ts';
 import { bindEpisodeCharactersToLibrary } from '../engines/cartoon2d/characterLibraryBridge.ts';
 import { CartoonAssetPipeline } from '../engines/cartoon2d/assetPipeline.ts';
-import { SdxlArtworkProvider } from '../engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import { LeonardoArtworkProvider } from '../engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
+import { AIHordeArtworkProvider } from '../engines/cartoon2d/artwork/aiHordeArtworkProvider.ts';
+import { QuotaFallbackArtworkProvider } from '../engines/cartoon2d/artwork/quotaFallbackArtworkProvider.ts';
+import { SenseNovaArtworkProvider } from '../engines/cartoon2d/artwork/senseNovaArtworkProvider.ts';
 import {
   buildSubtitleBundle,
   resolveSubtitleLanguageForMode,
@@ -2124,24 +2126,32 @@ export class PipelineEngine {
 
         if (usesRigV2) {
           try {
-            const sdxlArtworkProvider = new SdxlArtworkProvider({
-              baseUrl: process.env.SDXL_WORKER_URL,
-              apiToken: process.env.SDXL_WORKER_TOKEN,
-              timeoutMs: 900_000,
-            });
-            const leonardoArtworkProvider = new LeonardoArtworkProvider({
+            const cloudflareArtworkProvider = new LeonardoArtworkProvider({
               enabled: process.env.CLOUDFLARE_AI_ENABLE === 'true',
               zeroCostConfirmed: process.env.CLOUDFLARE_AI_ZERO_COST_CONFIRMED === 'true',
               timeoutMs: 90_000,
             });
+            const aiHordeArtworkProvider = new AIHordeArtworkProvider({
+              enabled: process.env.AI_HORDE_ENABLE === 'true',
+              timeoutMs: 480_000,
+            });
+            const senseNovaArtworkProvider = new SenseNovaArtworkProvider({
+              enabled: process.env.SENSENOVA_ENABLE === 'true',
+              zeroCostConfirmed: process.env.SENSENOVA_ZERO_COST_CONFIRMED === 'true',
+              timeoutMs: 120_000,
+            });
+            const hostedArtworkProvider = new QuotaFallbackArtworkProvider(
+              cloudflareArtworkProvider,
+              aiHordeArtworkProvider,
+              senseNovaArtworkProvider,
+            );
             const assetPipeline = new CartoonAssetPipeline({
               cacheRootDir: assetCacheRoot,
               cloudinary: new CloudinaryStorageAdapter(),
               fluxProvider: this.deps.fluxProvider ?? defaultFluxProvider,
               syncCloudinary: true,
               enableOptionalFlux: false,
-              sdxlArtworkProvider,
-              leonardoArtworkProvider,
+              leonardoArtworkProvider: hostedArtworkProvider,
             });
             const resolved = await assetPipeline.prepareEpisodeAssets(manifest);
             const characterPackCount = resolved.assets.filter((asset) => asset.type === 'character').length;

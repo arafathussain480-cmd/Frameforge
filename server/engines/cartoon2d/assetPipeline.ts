@@ -10,12 +10,18 @@ import { getPropAnchor, getPropAssetPath, materializePropAsset } from './environ
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
-import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
-import type { LeonardoArtworkRequest, LeonardoArtworkResult } from './artwork/leonardoArtworkProvider.ts';
-import type { HostedRasterArtworkProvider } from './artwork/hostedRasterArtworkProvider.ts';
+import type { LeonardoArtworkRequest } from './artwork/leonardoArtworkProvider.ts';
+import type { HostedRasterArtworkProvider, HostedRasterArtworkResult } from './artwork/hostedRasterArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
+
+async function saveArtworkIfAvailable(storage: any, input: Parameters<typeof saveCartoonArtworkToLibrary>[1]) {
+  if (!storage?.getConfiguration?.().configured) {
+    return { ok: false, reused: false, uploaded: false, publicId: null, secureUrl: null, message: 'Cloudinary is not configured; generated artwork remains in the local cache.' };
+  }
+  return saveCartoonArtworkToLibrary(storage, input);
+}
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -47,6 +53,20 @@ function hasCompleteEnvironmentLayerMap(pack: any): boolean {
   return ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) =>
     typeof pack.layers[name] === 'string' && pack.layers[name].trim().length > 0,
   );
+}
+
+function hasVerifiedRasterEnvironmentLayerMap(pack: any): boolean {
+  if (!hasCompleteEnvironmentLayerMap(pack)) return false;
+  return ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) => {
+    const assetPath = pack.layers[name];
+    if (!assetPath.toLowerCase().endsWith('.png') || !fs.existsSync(assetPath)) return false;
+    try {
+      const validation = validateCartoonAssetBuffer(fs.readFileSync(assetPath), 'png');
+      return validation.ok && Boolean(validation.width && validation.height);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
@@ -138,8 +158,7 @@ export class CartoonAssetPipeline {
   private syncCloudinary: boolean;
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
-  private sdxlArtworkProvider?: SdxlArtworkProvider;
-  private leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult>;
+  private leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, HostedRasterArtworkResult>;
 
   constructor(options: {
     cacheRootDir: string;
@@ -148,8 +167,7 @@ export class CartoonAssetPipeline {
     syncCloudinary?: boolean;
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
-    sdxlArtworkProvider?: SdxlArtworkProvider;
-    leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult>;
+    leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, HostedRasterArtworkResult>;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -157,19 +175,21 @@ export class CartoonAssetPipeline {
     this.syncCloudinary = options.syncCloudinary ?? true;
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
-    this.sdxlArtworkProvider = options.sdxlArtworkProvider;
     this.leonardoArtworkProvider = options.leonardoArtworkProvider;
   }
 
   public getServiceStatus() {
     const cloud = this.cloudinary?.getConfiguration?.() ?? { configured: false };
     const flux = this.fluxProvider?.getConfiguration?.() ?? { configured: false };
+    const hostedArtwork = this.leonardoArtworkProvider?.getConfiguration?.() ?? { configured: false };
     return {
       cloudinaryConfigured: Boolean(cloud.configured),
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
-      sdxlArtworkConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
-      cloudflareLeonardoConfigured: Boolean(this.leonardoArtworkProvider?.getConfiguration().configured),
+      hostedRasterArtworkConfigured: Boolean(hostedArtwork.configured),
+      cloudflareLeonardoConfigured: Boolean((hostedArtwork as any).cloudflareConfigured ?? hostedArtwork.configured),
+      aiHordeConfigured: Boolean((hostedArtwork as any).aiHordeConfigured),
+      senseNovaConfigured: Boolean((hostedArtwork as any).senseNovaConfigured),
     };
   }
 
@@ -191,104 +211,6 @@ export class CartoonAssetPipeline {
     const characterPacks: Record<string, any> = {};
     const environmentLayersByScene: Record<string, Record<string, string>> = {};
     const environmentMetaByScene: Record<string, { environmentType: any; packId: string; packHash: string; layers: Record<string, string> }> = {};
-
-    const materializeSdxlEnvironment = async (scene: EpisodeManifest['scenes'][number], environmentType: string, timeOfDay: string, weather: string): Promise<string | null> => {
-      const prompt = [
-        'Cinematic highly detailed 2D animated film background, hand-painted layered environment art',
-        `Setting: ${environmentType}`,
-        `Scene: ${scene.title}`,
-        `Story action: ${scene.actionSummary || scene.backgroundDescription || scene.title}`,
-        `Visual description: ${scene.backgroundDescription || scene.title}`,
-        `Time: ${timeOfDay}; weather: ${weather}`,
-        'Bangladeshi visual authenticity when the scene is rural or local, rich natural textures, atmospheric perspective, carefully composed wide establishing background, no characters, no lettering, no watermark, strictly 2D animation, not 3D, not photorealistic',
-      ].join('. ').slice(0, 11_500);
-      const identity = crypto.createHash('sha256').update(prompt).digest('hex');
-      const targetDir = path.join(this.cacheRootDir, 'environments', 'sdxl');
-      const targetPath = path.join(targetDir, `${identity}.png`);
-      if (fs.existsSync(targetPath)) {
-        try {
-          const cached = validateCartoonAssetBuffer(fs.readFileSync(targetPath), 'png');
-          if (cached.ok && cached.width && cached.height) return targetPath;
-        } catch { /* Rebuild a corrupt cache entry. */ }
-      }
-      try {
-        // Cloudinary is the durable fallback: restore verified artwork before
-        // checking whether the temporary Colab/T4 worker is online.
-        if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-          const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
-            kind: 'environment_background',
-            prompt,
-            environmentType,
-            timeOfDay,
-            weather,
-          });
-          if (restored) {
-            const validation = validateCartoonAssetBuffer(restored.data, 'png');
-            if (validation.ok && validation.width && validation.height) {
-              fs.mkdirSync(targetDir, { recursive: true });
-              const tempPath = `${targetPath}.${process.pid}.restore.tmp`;
-              fs.writeFileSync(tempPath, restored.data);
-              fs.renameSync(tempPath, targetPath);
-              cacheHits++;
-              return targetPath;
-            }
-          }
-        }
-        if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
-        const result = await this.sdxlArtworkProvider.generate({
-          requestId: `env-${identity.slice(0, 32)}`,
-          kind: 'environment_background',
-          prompt,
-          negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
-          width: 1024,
-          height: 1024,
-          sceneId: scene.id,
-        });
-        const response = await fetch(result.imageUrl, { signal: AbortSignal.timeout(60_000) });
-        if (!response.ok) throw new Error(`SDXL image download failed with HTTP ${response.status}`);
-        const bytes = Buffer.from(await response.arrayBuffer());
-        const validation = validateCartoonAssetBuffer(bytes, 'png');
-        if (!validation.ok || !validation.width || !validation.height) throw new Error('SDXL worker returned an invalid PNG environment asset');
-        fs.mkdirSync(targetDir, { recursive: true });
-        const tempPath = `${targetPath}.${process.pid}.tmp`;
-        fs.writeFileSync(tempPath, bytes);
-        fs.renameSync(tempPath, targetPath);
-
-        // Persist only genuine SDXL raster artwork. Procedural SVG placeholders are
-        // intentionally excluded from the professional artwork library.
-        if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-          try {
-            const libraryResult = await saveCartoonArtworkToLibrary(this.cloudinary, {
-              kind: 'environment_background',
-              data: bytes,
-              checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
-              width: validation.width,
-              height: validation.height,
-              prompt,
-              environmentType,
-              timeOfDay,
-              weather,
-              tags: ['frameforge', 'sdxl', '2d-cartoon', environmentType, timeOfDay, weather],
-              metadata: { sceneId: scene.id, requestId: result.requestId, seed: result.seed, model: result.model },
-            });
-            if (libraryResult.ok) {
-              if (libraryResult.uploaded) cloudinaryUploadedCount++;
-              if (libraryResult.reused) cloudinaryReusedCount++;
-            } else {
-              cloudinaryFailedCount++;
-            }
-          } catch {
-            // Cloudinary/DB indexing failure must not discard a valid local artwork.
-            cloudinaryFailedCount++;
-          }
-        }
-        return targetPath;
-  
-      } catch {
-        // Keep the existing procedural environment when the temporary GPU worker is offline.
-        return null;
-      }
-    };
 
     const isCharacterViewAngle = (value: string): value is CharacterViewAngle =>
       value === 'front' || value === 'three_quarter' || value === 'profile' || value === 'back';
@@ -392,55 +314,24 @@ export class CartoonAssetPipeline {
             }
           }
           generatedCount++;
-          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'cloudflare-workers-ai', model: generated.model, checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
+          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'cloudflare-workers-ai', model: generated.modelId, checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch {
-          // Keep the existing SDXL compatibility path available; no provider is enabled by default.
+          // Keep the existing hosted raster compatibility path available; no provider is enabled by default.
         }
       }
-      if (!fullBodyReady && this.sdxlArtworkProvider?.getConfiguration().configured) {
-        try {
-          const prompt = buildFullCharacterReferencePrompt(character);
-          const identityRequestId = 'character-' + hash.slice(0, 32);
-          const generated = await this.sdxlArtworkProvider.generate({
-            requestId: identityRequestId,
-            kind: 'character_reference',
-            prompt,
-            negativePrompt: '3D, photorealistic, multiple people, cropped body, extra limbs, malformed hands, text, logo, watermark, busy background',
-            width: 1024,
-            height: 1024,
-            characterId: character.id,
-            characterIdentityKey: hash,
-          });
-          const imageResponse = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
-          if (!imageResponse.ok) throw new Error('SDXL character image download failed: HTTP ' + imageResponse.status);
-          const imageBytes = Buffer.from(await imageResponse.arrayBuffer());
-          const check = validateCartoonAssetBuffer(imageBytes, 'png');
-          if (!check.ok || !check.width || !check.height || imageBytes.length > 10 * 1024 * 1024) throw new Error('SDXL returned an invalid or oversized full-character PNG');
-          fs.mkdirSync(characterDir, { recursive: true });
-          const tempPath = fullBodyPath + '.' + process.pid + '.tmp';
-          fs.writeFileSync(tempPath, imageBytes);
-          fs.renameSync(tempPath, fullBodyPath);
-          fullBodyReady = true;
-          fullBodyReferenceUrl = generated.imageUrl;
-          fullBodyChecksum = crypto.createHash('sha256').update(imageBytes).digest('hex');
-          if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-            try {
-              const saved = await saveFullCharacterReference(this.cloudinary, character, imageBytes, check.width, check.height, prompt);
-              if (saved.ok) {
-                fullBodyUrl = saved.secureUrl ?? undefined;
-                if (saved.reused) cloudinaryReusedCount++; else cloudinaryUploadedCount++;
-              } else cloudinaryFailedCount++;
-            } catch { cloudinaryFailedCount++; }
-          }
-          generatedCount++;
-          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
-        } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
+      if (fullBodyReady && !fullBodyReferenceUrl) {
+        const localReference = fs.readFileSync(fullBodyPath);
+        // SenseNova accepts an image data URL when Cloudinary persistence is unavailable.
+        if (localReference.length <= 5 * 1024 * 1024) {
+          fullBodyReferenceUrl = `data:image/png;base64,${localReference.toString('base64')}`;
+        }
       }
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
         const fullBodyBytes = fullBodyReady && fs.existsSync(fullBodyPath) ? fs.readFileSync(fullBodyPath) : null;
-        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) ||
-            !fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
-          throw new Error(`Strict SDXL character generation requires a verified transparent full-body PNG and HTTPS identity reference for ${character.id}. Refusing unconditioned character-part generation.`);
+        const validReference = Boolean(fullBodyReferenceUrl &&
+          (/^https:\/\//i.test(fullBodyReferenceUrl) || /^data:image\/png;base64,/i.test(fullBodyReferenceUrl)));
+        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) || !validReference) {
+          throw new Error(`A verified transparent hosted-raster master reference is required for ${character.id}. Refusing unconditioned character-part generation.`);
         }
       }
       // Generate real, identity-conditioned articulated raster parts. Each part is
@@ -480,70 +371,52 @@ export class CartoonAssetPipeline {
             }
           } catch { cloudinaryFailedCount++; }
         }
-        if (!partBytes && this.sdxlArtworkProvider?.getConfiguration().configured) {
-          try {
-            const generatedPart = await this.sdxlArtworkProvider.generate({
-              requestId: `character-part-${hash.slice(0, 20)}-${part}`,
-              kind: 'character_part',
-              characterPart: part as CharacterBodyPart,
-              characterId: character.id,
-              characterIdentityKey: hash,
-              prompt: partPrompt,
-              negativePrompt: 'multiple body parts, full person, extra limbs, duplicate component, opaque background, scenery, text, watermark, 3D, photorealistic',
-              width: 512,
-              height: 512,
-              ...(fullBodyReferenceUrl && /^https:\/\//i.test(fullBodyReferenceUrl)
-                ? { referenceImageUrls: [fullBodyReferenceUrl], referenceDenoiseStrength: 0.28 }
-                : {}),
-            });
-            const partResponse = await fetch(generatedPart.imageUrl, { signal: AbortSignal.timeout(60_000) });
-            if (!partResponse.ok) throw new Error(`SDXL part download failed with HTTP ${partResponse.status}`);
-            const generatedBytes = Buffer.from(await partResponse.arrayBuffer());
-            const partCheck = validateCartoonAssetBuffer(generatedBytes, 'png');
-            if (!partCheck.ok || !partCheck.width || !partCheck.height ||
-                generatedBytes.length > 10 * 1024 * 1024 || !hasTransparentPngPixels(generatedBytes)) {
-              throw new Error(`SDXL part ${part} failed PNG/transparency validation`);
-            }
-            fs.mkdirSync(partDir, { recursive: true });
-            const partTemp = `${partPath}.${process.pid}.tmp`;
-            fs.writeFileSync(partTemp, generatedBytes);
-            fs.renameSync(partTemp, partPath);
-            partBytes = generatedBytes;
-            generatedCount++;
-            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-              try {
-                const savedPart = await saveCartoonArtworkToLibrary(this.cloudinary, {
-                  kind: 'character_part',
-                  data: generatedBytes,
-                  checksumSha256: crypto.createHash('sha256').update(generatedBytes).digest('hex'),
-                  width: partCheck.width,
-                  height: partCheck.height,
-                  prompt: partPrompt,
-                  characterIdentityKey: hash,
-                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'character-part', part],
-                  metadata: { characterId: character.id, characterName: character.name, characterPart: part, requestId: generatedPart.requestId, seed: generatedPart.seed, model: generatedPart.model },
-                });
-                if (savedPart.ok) {
-                  if (savedPart.uploaded) cloudinaryUploadedCount++;
-                  if (savedPart.reused) cloudinaryReusedCount++;
-                } else cloudinaryFailedCount++;
-              } catch { cloudinaryFailedCount++; }
-            }
-          } catch {
-            // Keep this rig slot on its tested procedural fallback; do not attach
-            // a malformed, opaque, or identity-unverified generated image.
+        if (!partBytes && fullBodyReferenceUrl && this.leonardoArtworkProvider?.getConfiguration().configured) {
+          const generatedPart = await this.leonardoArtworkProvider.generate({
+            requestId: `character-part-${hash.slice(0, 16)}-${part}`,
+            kind: 'character_part',
+            characterIdentityKey: hash,
+            referenceImageUrl: fullBodyReferenceUrl,
+            metadata: { characterId: character.id, bodyPart: part, view: 'three_quarter' },
+            prompt: `${partPrompt} Use the supplied master image as the strict identity reference. Extract only the requested articulated component; preserve its exact colors, costume details, proportions and painted finish. Transparent alpha is mandatory.`,
+            negativePrompt: 'different character, changed costume, extra body parts, background, shadow, text, watermark, 3D, photorealistic',
+            width: 768,
+            height: 768,
+          });
+          const generatedCheck = validateCartoonAssetBuffer(generatedPart.data, 'png');
+          if (!generatedCheck.ok || !generatedCheck.width || !generatedCheck.height ||
+              !hasTransparentPngPixels(generatedPart.data) || generatedPart.data.length > 10 * 1024 * 1024) {
+            throw new Error(`Reference-conditioned character part ${part} failed PNG/alpha validation for ${character.id}.`);
           }
+          fs.mkdirSync(partDir, { recursive: true });
+          const temp = `${partPath}.${process.pid}.generated.tmp`;
+          fs.writeFileSync(temp, generatedPart.data);
+          fs.renameSync(temp, partPath);
+          partBytes = generatedPart.data;
+          generatedCount++;
+          const saved = await saveArtworkIfAvailable(this.cloudinary, {
+            kind: 'character_part',
+            data: partBytes,
+            checksumSha256: generatedPart.sha256,
+            width: generatedCheck.width,
+            height: generatedCheck.height,
+            prompt: partPrompt,
+            characterIdentityKey: hash,
+            tags: ['frameforge', '2d-cartoon', 'character-part', 'reference-conditioned', part],
+            metadata: { characterId: character.id, bodyPart: part, view: 'three_quarter', sourceProvider: generatedPart.providerId, modelId: generatedPart.modelId },
+          });
+          if (saved.uploaded) cloudinaryUploadedCount++;
+          if (saved.reused) cloudinaryReusedCount++;
         }
         if (partBytes) partUrls[part] = partPath;
       }
 
 
-      // Build independent SDXL PNG part sets for every camera angle. Each angle
-      // is first conditioned on a transparent identity-locked turnaround reference.
+      // Reuse only previously verified raster view assets; never synthesize identity-sensitive views without reference conditioning.
       const viewPartUrls: Partial<Record<CharacterViewAngle, Record<string, string>>> = {
         three_quarter: { ...partUrls },
       };
-      // Generate only camera views used by this episode; unused turnarounds waste GPU quota.
+      // Reuse cached views only; no hosted artwork generation is available.
       const requiredCharacterViews = collectViewsForCharacter(character.id, character.preferredView);
       for (const view of requiredCharacterViews) {
         if (view === 'three_quarter') continue;
@@ -559,60 +432,39 @@ export class CartoonAssetPipeline {
         const missingBeforeReference = CHARACTER_BODY_PARTS.filter((part) =>
           !isValidCachedPart(path.join(viewPartDir, `${part}.png`)),
         );
-        let viewReferenceUrl: string | undefined;
-        if (missingBeforeReference.length) {
-          if (!fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
-            if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-              throw new Error(`SDXL ${view} turnaround for ${character.id} requires a public HTTPS master identity reference.`);
-            }
-          } else {
-            const viewPrompt = buildCharacterViewReferencePrompt(character, view);
-            const viewRequestId = `character-view-${hash.slice(0, 16)}-${view}`;
-            const viewReference = await this.sdxlArtworkProvider?.generate({
-              requestId: viewRequestId,
-              kind: 'character_pose',
-              prompt: viewPrompt,
-              negativePrompt: 'wrong camera angle, three-quarter view, front view, duplicate person, multiple people, cropped body, missing feet, opaque background, scenery, text, watermark, 3D, photorealistic',
-              width: 1024,
-              height: 1024,
-              characterId: character.id,
-              characterIdentityKey: hash,
-              referenceImageUrls: [fullBodyReferenceUrl],
-              referenceDenoiseStrength: 0.48,
-            });
-            if (viewReference) {
-              const response = await fetch(viewReference.imageUrl, { signal: AbortSignal.timeout(60000) });
-              if (!response.ok) throw new Error(`SDXL ${view} turnaround download failed: HTTP ${response.status}`);
-              const bytes = Buffer.from(await response.arrayBuffer());
-              const check = validateCartoonAssetBuffer(bytes, 'png');
-              // Match the SDXL worker's 15 MiB PNG delivery limit. The previous
-              // 10 MiB client-only cap rejected valid, transparent 1024px turnarounds.
-              const hasAlphaCutout = hasTransparentPngPixels(bytes);
-              if (!check.ok || !check.width || !check.height || bytes.length > 15 * 1024 * 1024 || !hasAlphaCutout) {
-                throw new Error(
-                  `SDXL ${view} turnaround failed PNG validation for ${character.id}: ` +
-                  `valid=${check.ok}, dimensions=${check.width ?? 0}x${check.height ?? 0}, ` +
-                  `bytes=${bytes.length}, alphaCutout=${hasAlphaCutout}`,
-                );
-              }
-              viewReferenceUrl = viewReference.imageUrl;
-              const refPath = path.join(characterDir, 'views', `${view}-reference.png`);
-              fs.mkdirSync(path.dirname(refPath), { recursive: true });
-              const temp = `${refPath}.${process.pid}.tmp`;
-              fs.writeFileSync(temp, bytes);
-              fs.renameSync(temp, refPath);
-              generatedCount++;
-              assets.push({
-                type: 'character_view_reference',
-                id: character.id,
-                view,
-                source: 'sdxl-comfyui',
-                checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
-                imagePath: refPath,
-                seed: viewReference.seed,
-              });
-            }
+        const viewReferencePath = path.join(characterDir, 'views', view, 'full-body-reference.png');
+        let viewReferenceUrl = fullBodyReferenceUrl;
+        if (missingBeforeReference.length && this.leonardoArtworkProvider?.getConfiguration().configured && fullBodyReferenceUrl) {
+          let viewReferenceBytes: Buffer | null = null;
+          if (fs.existsSync(viewReferencePath)) {
+            const cachedReference = fs.readFileSync(viewReferencePath);
+            if (validateCartoonAssetBuffer(cachedReference, 'png').ok && hasTransparentPngPixels(cachedReference)) viewReferenceBytes = cachedReference;
           }
+          if (!viewReferenceBytes) {
+            const viewPrompt = buildCharacterViewReferencePrompt(character, view);
+            const generatedView = await this.leonardoArtworkProvider.generate({
+              requestId: `character-view-${hash.slice(0, 16)}-${view}`,
+              kind: 'character_pose',
+              characterIdentityKey: hash,
+              referenceImageUrl: fullBodyReferenceUrl,
+              metadata: { characterId: character.id, view },
+              prompt: `${viewPrompt} Use the supplied master image as the exact identity reference. Change only the camera angle. Transparent alpha is mandatory.`,
+              negativePrompt: 'different person, changed costume, multiple people, scenery, floor, shadow, text, watermark, 3D, photorealistic',
+              width: 768,
+              height: 1024,
+            });
+            const viewCheck = validateCartoonAssetBuffer(generatedView.data, 'png');
+            if (!viewCheck.ok || !viewCheck.width || !viewCheck.height || !hasTransparentPngPixels(generatedView.data)) {
+              throw new Error(`Reference-conditioned ${view} turnaround failed PNG/alpha validation for ${character.id}.`);
+            }
+            viewReferenceBytes = generatedView.data;
+            fs.mkdirSync(path.dirname(viewReferencePath), { recursive: true });
+            const temp = `${viewReferencePath}.${process.pid}.tmp`;
+            fs.writeFileSync(temp, viewReferenceBytes);
+            fs.renameSync(temp, viewReferencePath);
+            generatedCount++;
+          }
+          viewReferenceUrl = `data:image/png;base64,${viewReferenceBytes.toString('base64')}`;
         }
         for (const part of CHARACTER_BODY_PARTS) {
           const partPath = path.join(viewPartDir, `${part}.png`);
@@ -620,71 +472,44 @@ export class CartoonAssetPipeline {
             viewAssets[part] = partPath;
             continue;
           }
-          if (!viewReferenceUrl || !this.sdxlArtworkProvider?.getConfiguration().configured) continue;
-          const prompt = buildCharacterPartPrompt(character, part, view);
-          try {
-            const generated = await this.sdxlArtworkProvider.generate({
-              requestId: `character-part-${hash.slice(0, 16)}-${view}-${part}`,
+          if (viewReferenceUrl && this.leonardoArtworkProvider?.getConfiguration().configured) {
+            const viewPartPrompt = buildCharacterPartPrompt(character, part, view);
+            const generatedViewPart = await this.leonardoArtworkProvider.generate({
+              requestId: `character-view-part-${hash.slice(0, 16)}-${view}-${part}`,
               kind: 'character_part',
-              characterPart: part as CharacterBodyPart,
-              characterId: character.id,
               characterIdentityKey: hash,
-              prompt,
-              negativePrompt: 'wrong camera angle, multiple body parts, full person, extra limbs, duplicate component, opaque background, scenery, text, watermark, 3D, photorealistic',
-              width: 512,
-              height: 512,
-              referenceImageUrls: [viewReferenceUrl],
-              referenceDenoiseStrength: 0.28,
+              referenceImageUrl: viewReferenceUrl,
+              metadata: { characterId: character.id, bodyPart: part, view },
+              prompt: `${viewPartPrompt} Use the supplied turnaround image as the only source of identity and perspective. Transparent alpha is mandatory.`,
+              negativePrompt: 'wrong camera angle, changed character, duplicate limbs, other body parts, scenery, text, watermark, 3D, photorealistic',
+              width: 768,
+              height: 768,
             });
-            const response = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
-            if (!response.ok) throw new Error(`SDXL ${view}/${part} download failed: HTTP ${response.status}`);
-            const bytes = Buffer.from(await response.arrayBuffer());
-            const check = validateCartoonAssetBuffer(bytes, 'png');
-            if (!check.ok || !check.width || !check.height || bytes.length > 10 * 1024 * 1024 || !hasTransparentPngPixels(bytes)) {
-              throw new Error(`SDXL ${view}/${part} failed transparent PNG validation`);
+            const viewPartCheck = validateCartoonAssetBuffer(generatedViewPart.data, 'png');
+            if (!viewPartCheck.ok || !viewPartCheck.width || !viewPartCheck.height || !hasTransparentPngPixels(generatedViewPart.data)) {
+              throw new Error(`Reference-conditioned ${view}/${part} failed PNG/alpha validation for ${character.id}.`);
             }
             fs.mkdirSync(viewPartDir, { recursive: true });
             const temp = `${partPath}.${process.pid}.tmp`;
-            fs.writeFileSync(temp, bytes);
+            fs.writeFileSync(temp, generatedViewPart.data);
             fs.renameSync(temp, partPath);
-            viewAssets[part] = partPath;
             generatedCount++;
-            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-              try {
-                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
-                  kind: 'character_part',
-                  data: bytes,
-                  checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
-                  width: check.width,
-                  height: check.height,
-                  prompt,
-                  characterIdentityKey: hash,
-                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'character-part', view, part],
-                  metadata: { characterId: character.id, characterName: character.name, characterView: view, characterPart: part, requestId: generated.requestId, seed: generated.seed, model: generated.model },
-                });
-                if (saved.ok) {
-                  if (saved.uploaded) cloudinaryUploadedCount++;
-                  if (saved.reused) cloudinaryReusedCount++;
-                } else cloudinaryFailedCount++;
-              } catch { cloudinaryFailedCount++; }
-            }
-          } catch (error) {
-            if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-              throw new Error(`Required SDXL character view asset failed for ${character.id} ${view}/${part}: ${error instanceof Error ? error.message : 'unknown error'}`);
-            }
+          }
+          if (isValidCachedPart(partPath)) viewAssets[part] = partPath;
+          else if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
+            throw new Error(`Hosted raster character view part ${view}/${part} is unavailable for ${character.id}; no verified reference-conditioned provider completed it.`);
           }
         }
         viewPartUrls[view] = viewAssets;
-        if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+        if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
           const missing = CHARACTER_BODY_PARTS.filter((part) => !viewAssets[part]);
           if (missing.length) {
-            throw new Error(`Required SDXL ${view} character rig incomplete for ${character.id}: ${viewAssets ? Object.keys(viewAssets).length : 0}/${CHARACTER_BODY_PARTS.length}; missing: ${missing.join(', ')}. Refusing legacy artwork fallback.`);
+            throw new Error(`Required hosted-raster ${view} character rig incomplete for ${character.id}: ${viewAssets ? Object.keys(viewAssets).length : 0}/${CHARACTER_BODY_PARTS.length}; missing: ${missing.join(', ')}. Refusing legacy artwork fallback.`);
           }
         }
       }
 
-      // Materialize SDXL facial expression overlays and all eight lip-sync visemes.
-      // These are transparent PNGs conditioned on the same full-body identity reference.
+      // Reuse only previously verified facial overlays and visemes.
       const expressionUrls: Partial<Record<CharacterExpression, Record<'eyebrows' | 'eyelids' | 'mouth', string>>> = {};
       const visemeUrls: Partial<Record<MouthViseme, string>> = {};
       const requestedExpressions = Array.from(new Set(
@@ -721,51 +546,39 @@ export class CartoonAssetPipeline {
             }
           } catch { cloudinaryFailedCount++; }
         }
-        if (!bytes && this.sdxlArtworkProvider?.getConfiguration().configured) {
-          if (!fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) return null;
-          try {
-            const generated = await this.sdxlArtworkProvider.generate({
-              requestId,
-              kind: 'character_expression',
-              prompt,
-              negativePrompt: 'full face, full body, opaque background, extra facial parts, duplicate features, scenery, text, watermark, 3D, photorealistic',
-              width: 512,
-              height: 512,
-              characterId: character.id,
-              characterIdentityKey: hash,
-              referenceImageUrls: [fullBodyReferenceUrl],
-              referenceDenoiseStrength: 0.24,
-            });
-            const response = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
-            if (!response.ok) throw new Error(`SDXL facial asset download failed: HTTP ${response.status}`);
-            const generatedBytes = Buffer.from(await response.arrayBuffer());
-            const check = validateCartoonAssetBuffer(generatedBytes, 'png');
-            if (!check.ok || !check.width || !check.height || generatedBytes.length > 10 * 1024 * 1024 ||
-                !hasTransparentPngPixels(generatedBytes)) throw new Error('SDXL facial asset failed transparent PNG validation');
-            bytes = generatedBytes;
-            generatedCount++;
-            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-              try {
-                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
-                  kind: 'character_expression',
-                  data: generatedBytes,
-                  checksumSha256: crypto.createHash('sha256').update(generatedBytes).digest('hex'),
-                  width: check.width,
-                  height: check.height,
-                  prompt,
-                  characterIdentityKey: hash,
-                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'character-face'],
-                  metadata: { characterId: character.id, characterName: character.name, requestId: generated.requestId, seed: generated.seed, model: generated.model, ...metadata },
-                });
-                if (saved.ok) {
-                  if (saved.uploaded) cloudinaryUploadedCount++;
-                  if (saved.reused) cloudinaryReusedCount++;
-                } else cloudinaryFailedCount++;
-              } catch { cloudinaryFailedCount++; }
-            }
-          } catch {
-            return null;
+        if (!bytes && fullBodyReferenceUrl && this.leonardoArtworkProvider?.getConfiguration().configured) {
+          const generatedFace = await this.leonardoArtworkProvider.generate({
+            requestId,
+            kind: 'character_expression',
+            characterIdentityKey: hash,
+            referenceImageUrl: fullBodyReferenceUrl,
+            metadata: Object.fromEntries(Object.entries(metadata).filter((entry): entry is [string, string | number | boolean] =>
+              typeof entry[1] === 'string' || typeof entry[1] === 'number' || typeof entry[1] === 'boolean')),
+            prompt: `${prompt} Use the supplied master image as the exact identity reference. Preserve facial design and produce only this isolated overlay with transparent alpha.`,
+            negativePrompt: 'different face, changed skin tone, full head, background, text, watermark, 3D, photorealistic',
+            width: 512,
+            height: 512,
+          });
+          const generatedFaceCheck = validateCartoonAssetBuffer(generatedFace.data, 'png');
+          if (!generatedFaceCheck.ok || !generatedFaceCheck.width || !generatedFaceCheck.height ||
+              !hasTransparentPngPixels(generatedFace.data)) {
+            throw new Error(`Reference-conditioned facial asset ${assetKey} failed PNG/alpha validation for ${character.id}.`);
           }
+          bytes = generatedFace.data;
+          generatedCount++;
+          const saved = await saveArtworkIfAvailable(this.cloudinary, {
+            kind: 'character_expression',
+            data: bytes,
+            checksumSha256: generatedFace.sha256,
+            width: generatedFaceCheck.width,
+            height: generatedFaceCheck.height,
+            prompt,
+            characterIdentityKey: hash,
+            tags: ['frameforge', '2d-cartoon', 'character-face', 'reference-conditioned', assetKey],
+            metadata: { characterId: character.id, assetKey, sourceProvider: generatedFace.providerId, modelId: generatedFace.modelId },
+          });
+          if (saved.uploaded) cloudinaryUploadedCount++;
+          if (saved.reused) cloudinaryReusedCount++;
         }
         if (!bytes) return null;
         fs.mkdirSync(faceAssetDir, { recursive: true });
@@ -803,7 +616,7 @@ export class CartoonAssetPipeline {
         if (assetPath) visemeUrls[viseme] = assetPath;
       }
 
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
         const missingExpressions = requestedExpressions.flatMap((expression) =>
           (['eyebrows', 'eyelids', 'mouth'] as const)
             .filter((layer) => !expressionUrls[expression]?.[layer])
@@ -811,13 +624,13 @@ export class CartoonAssetPipeline {
         );
         const missingVisemes = ALL_MOUTH_VISEMES.filter((viseme) => !visemeUrls[viseme]);
         if (missingExpressions.length || missingVisemes.length) {
-          throw new Error(`Required SDXL facial artwork incomplete for ${character.id}; missing expressions: ${missingExpressions.join(', ') || 'none'}; missing visemes: ${missingVisemes.join(', ') || 'none'}. Refusing procedural facial fallback.`);
+          throw new Error(`Required hosted-raster facial artwork incomplete for ${character.id}; missing expressions: ${missingExpressions.join(', ') || 'none'}; missing visemes: ${missingVisemes.join(', ') || 'none'}. Refusing procedural facial fallback.`);
         }
       }
 
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
         const missingParts = CHARACTER_BODY_PARTS.filter((part) => !partUrls[part]);
-        throw new Error(`Required SDXL character rig artwork incomplete for ${character.id}: ${Object.keys(partUrls).length}/${CHARACTER_BODY_PARTS.length} valid transparent parts; missing: ${missingParts.join(', ')}. Refusing procedural SVG fallback.`);
+        throw new Error(`Required hosted-raster character rig artwork incomplete for ${character.id}: ${Object.keys(partUrls).length}/${CHARACTER_BODY_PARTS.length} valid transparent parts; missing: ${missingParts.join(', ')}. Refusing procedural SVG fallback.`);
       }
       const fullBodyHasTransparentPixels = fullBodyReady && hasTransparentPngPixels(fs.readFileSync(fullBodyPath));
       if (fullBodyReady) {
@@ -932,49 +745,8 @@ export class CartoonAssetPipeline {
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
-      const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
-        throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
-      }
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-        // Strict production mode: SDXL supplies the complete background image.
-        // Do not materialize, restore, or rasterize the legacy procedural SVG planes.
-        const sdxlLayers: Record<string, string> = {
-          sky: '',
-          far: sdxlEnvironmentPath!,
-          mid: '',
-          ground: '',
-          foreground: '',
-        };
-        const sdxlPackHash = crypto.createHash('sha256')
-          .update(`sdxl-background:${scene.id}:${sdxlEnvironmentPath}`)
-          .digest('hex').slice(0, 16);
-        environmentLayersByScene[scene.id] = sdxlLayers;
-        scene.environmentSpec = {
-          ...(scene.environmentSpec ?? {}),
-          environmentType: envType,
-          packId: `sdxl-${envType}-${sdxlPackHash}`,
-          packHash: sdxlPackHash,
-          layerAssetUrls: sdxlLayers,
-        };
-        environmentMetaByScene[scene.id] = {
-          environmentType: envType,
-          packId: `sdxl-${envType}-${sdxlPackHash}`,
-          packHash: sdxlPackHash,
-          layers: sdxlLayers,
-        };
-        assets.push({
-          type: 'environment',
-          sceneId: scene.id,
-          environmentType: envType,
-          cached: false,
-          source: 'sdxl-comfyui',
-          imagePath: sdxlEnvironmentPath,
-          layerAssetUrls: sdxlLayers,
-        });
-      } else {
-        const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-        if (hasCompleteEnvironmentLayerMap(cachedEnv)) {
+      const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
+      if (hasVerifiedRasterEnvironmentLayerMap(cachedEnv)) {
           cacheHits++;
           const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
           environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
@@ -1002,18 +774,130 @@ export class CartoonAssetPipeline {
             layerAssetUrls: rasterizedCachedEnv.layers,
           });
         } else {
-          const { manifest } = materializeEnvironmentPack({
-            environmentType: envType,
-            timeOfDay,
-            weather,
-            cacheRootDir: this.cacheRootDir,
-            lightingTintHex: scene.environmentSpec?.lightingTintHex,
-            parallaxDepths: scene.environmentSpec?.parallaxDepths,
-          });
+          const strictRasterEnvironment = process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false';
+          // In strict production mode, do not materialize legacy SVG environment
+          // planes at all. Build only an in-memory manifest for verified PNG layers.
+          const manifest = strictRasterEnvironment
+            ? {
+                schemaVersion: 1 as const,
+                templateId: 'frameforge-env-v2-master',
+                version: '2.0.0',
+                environmentType: envType,
+                kind: scene.environmentSpec?.kind ?? 'outdoor',
+                timeOfDay,
+                weather,
+                packId: `${envType}-${hash}`,
+                packHash: hash,
+                layers: {} as Record<'sky' | 'far' | 'mid' | 'ground' | 'foreground', string>,
+                assetHashes: {} as Record<'sky' | 'far' | 'mid' | 'ground' | 'foreground', string>,
+                parallaxDepths: scene.environmentSpec?.parallaxDepths ?? {},
+                generatedAt: new Date().toISOString(),
+              }
+            : materializeEnvironmentPack({
+                environmentType: envType,
+                timeOfDay,
+                weather,
+                cacheRootDir: this.cacheRootDir,
+                lightingTintHex: scene.environmentSpec?.lightingTintHex,
+                parallaxDepths: scene.environmentSpec?.parallaxDepths,
+              }).manifest;
+          const layerNames = ['sky', 'far', 'mid', 'ground', 'foreground'] as const;
+          if (strictRasterEnvironment) {
+            if (!this.leonardoArtworkProvider?.getConfiguration().configured) {
+              throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved raster provider is configured.`);
+            }
+            const environmentDir = path.dirname(marker);
+            for (const layer of layerNames) {
+              const layerPrompt = [
+                'Create one richly detailed cinematic 2D animated feature-film environment depth layer for a Bangladeshi family cartoon.',
+                `Environment: ${envType}; time: ${timeOfDay}; weather: ${weather}; layer: ${layer}.`,
+                layer === 'sky'
+                  ? 'Paint the complete sky, atmospheric gradient, clouds and distant light only; no ground, buildings or foreground objects.'
+                  : layer === 'far'
+                    ? 'Paint only distant skyline, far hills, far buildings and atmospheric silhouettes; keep the near and lower foreground transparent.'
+                    : layer === 'mid'
+                      ? 'Paint only middle-distance architecture, trees and scene structures; transparent gaps around objects and no sky.'
+                      : layer === 'ground'
+                        ? 'Paint only the ground plane, path, street, floor and ground texture; transparent above the horizon.'
+                        : 'Paint only near-camera framing details, plants, posts and foreground silhouettes; transparent gaps and no sky.',
+                'Authentic Bangladesh-specific architecture, vegetation, materials and environmental details appropriate to the setting. Hand-painted high-end 2D animation, nuanced texture, cinematic lighting, layered parallax composition, wide 16:9 frame. No characters, no lettering, no labels, no logos, no watermark, not 3D, not photorealistic.',
+                layer === 'sky' ? 'The sky may be fully opaque.' : 'A true transparent alpha channel is mandatory outside the painted objects.',
+              ].join(' ');
+              const layerPath = path.join(environmentDir, `${layer}.png`);
+              let layerBytes: Buffer | null = null;
+              if (fs.existsSync(layerPath)) {
+                const cachedBytes = fs.readFileSync(layerPath);
+                const cachedCheck = validateCartoonAssetBuffer(cachedBytes, 'png');
+                if (cachedCheck.ok && cachedCheck.width && cachedCheck.height &&
+                    (layer === 'sky' || hasTransparentPngPixels(cachedBytes))) layerBytes = cachedBytes;
+              }
+              if (!layerBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+                const restoredLayer = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
+                  kind: 'environment_layer',
+                  prompt: layerPrompt,
+                  environmentType: envType,
+                  timeOfDay,
+                  weather,
+                });
+                if (restoredLayer) {
+                  const restoredCheck = validateCartoonAssetBuffer(restoredLayer.data, 'png');
+                  if (restoredCheck.ok && restoredCheck.width && restoredCheck.height &&
+                      (layer === 'sky' || hasTransparentPngPixels(restoredLayer.data))) {
+                    layerBytes = restoredLayer.data;
+                    cacheHits++;
+                    cloudinaryReusedCount++;
+                  }
+                }
+              }
+              if (!layerBytes) {
+                const generatedLayer = await this.leonardoArtworkProvider.generate({
+                  requestId: `environment-${hash.slice(0, 16)}-${layer}`,
+                  kind: 'environment_layer',
+                  metadata: { sceneId: scene.id, environmentType: envType, timeOfDay, weather, layer },
+                  prompt: layerPrompt,
+                  negativePrompt: 'characters, people, text, lettering, watermark, logo, collage, frame, 3D, photorealism, wrong depth plane',
+                  width: 1536,
+                  height: 864,
+                });
+                const generatedCheck = validateCartoonAssetBuffer(generatedLayer.data, 'png');
+                if (!generatedCheck.ok || !generatedCheck.width || !generatedCheck.height ||
+                    (layer !== 'sky' && !hasTransparentPngPixels(generatedLayer.data))) {
+                  throw new Error(`Generated environment layer ${layer} for scene ${scene.id} failed PNG/alpha validation.`);
+                }
+                layerBytes = generatedLayer.data;
+                generatedCount++;
+                const saved = await saveArtworkIfAvailable(this.cloudinary, {
+                  kind: 'environment_layer',
+                  data: layerBytes,
+                  checksumSha256: generatedLayer.sha256,
+                  width: generatedCheck.width,
+                  height: generatedCheck.height,
+                  prompt: layerPrompt,
+                  environmentType: envType,
+                  timeOfDay,
+                  weather,
+                  tags: ['frameforge', '2d-cartoon', 'environment-layer', envType, layer],
+                  metadata: { sceneId: scene.id, layer, sourceProvider: generatedLayer.providerId, modelId: generatedLayer.modelId },
+                });
+                if (saved.uploaded) cloudinaryUploadedCount++;
+                if (saved.reused) cloudinaryReusedCount++;
+              }
+              fs.mkdirSync(environmentDir, { recursive: true });
+              if (!fs.existsSync(layerPath)) {
+                const temp = `${layerPath}.${process.pid}.tmp`;
+                fs.writeFileSync(temp, layerBytes);
+                fs.renameSync(temp, layerPath);
+              }
+              manifest.layers[layer] = layerPath;
+            }
+          }
           fs.mkdirSync(path.dirname(marker), { recursive: true });
           fs.writeFileSync(marker, JSON.stringify(manifest));
           generatedCount++;
           const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
+          // Persist the verified raster paths, not the pre-raster SVG paths, so the next
+          // episode pass recognizes the complete five-layer environment as a cache hit.
+          fs.writeFileSync(marker, JSON.stringify({ ...manifest, layers: rasterizedManifest.layers }));
           environmentLayersByScene[scene.id] = rasterizedManifest.layers;
           scene.environmentSpec = {
             ...(scene.environmentSpec ?? {}),
@@ -1037,7 +921,6 @@ export class CartoonAssetPipeline {
             layerAssetUrls: rasterizedManifest.layers,
           });
         }
-      }
     }
 
     const propAssetsByScene: Record<string, Record<string, { filePath: string; kind: string; anchor: any }>> = {};
@@ -1049,7 +932,7 @@ export class CartoonAssetPipeline {
       propAssetsByScene[scene.id] = {};
       for (const prop of sceneProps) {
         const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
-        const strictRaster = process.env.REQUIRE_SDXL_ARTWORK === 'true';
+        const strictRaster = process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false';
         // Strict mode must not even create the legacy SVG placeholder.
         const materialized = strictRaster
           ? { filePath: expectedPath, kind: prop.kind, anchor: getPropAnchor(prop.kind) }
@@ -1086,47 +969,37 @@ export class CartoonAssetPipeline {
               }
             } catch { cloudinaryFailedCount++; }
           }
-          if (!propBytes) {
-            if (!this.sdxlArtworkProvider?.getConfiguration().configured) {
-              throw new Error(`Required SDXL raster prop artwork is unavailable for scene ${scene.id}, prop ${prop.id}. Refusing SVG fallback.`);
-            }
-            const generated = await this.sdxlArtworkProvider.generate({
-              requestId: `prop-${identity.slice(0, 32)}`,
+          if (!propBytes && this.leonardoArtworkProvider?.getConfiguration().configured) {
+            const generatedProp = await this.leonardoArtworkProvider.generate({
+              requestId: `prop-${identity.slice(0, 24)}`,
               kind: 'story_prop',
+              metadata: { sceneId: scene.id, propId: prop.id, propKind: prop.kind, state: prop.state ?? 'default' },
               prompt,
-              negativePrompt: 'multiple objects, cropped object, opaque background, characters, scenery, text, watermark, 3D, photorealistic, low detail',
-              width: 512,
-              height: 512,
-              sceneId: scene.id,
+              negativePrompt: 'background, floor, cast shadow, cropped object, multiple objects, text, lettering, watermark, logo, 3D, photorealism',
+              width: 768,
+              height: 768,
             });
-            const response = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
-            if (!response.ok) throw new Error(`SDXL prop image download failed with HTTP ${response.status}`);
-            propBytes = Buffer.from(await response.arrayBuffer());
-            const check = validateCartoonAssetBuffer(propBytes, 'png');
-            if (!check.ok || !check.width || !check.height || propBytes.length > 10 * 1024 * 1024 ||
-                !hasTransparentPngPixels(propBytes)) {
-              throw new Error(`SDXL prop ${prop.id} failed transparent PNG validation.`);
+            const generatedPropCheck = validateCartoonAssetBuffer(generatedProp.data, 'png');
+            if (!generatedPropCheck.ok || !generatedPropCheck.width || !generatedPropCheck.height ||
+                !hasTransparentPngPixels(generatedProp.data)) {
+              throw new Error(`Generated prop artwork ${prop.kind} failed PNG/transparent-alpha validation.`);
             }
+            propBytes = generatedProp.data;
             generatedCount++;
-            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-              try {
-                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
-                  kind: 'story_prop',
-                  data: propBytes,
-                  checksumSha256: crypto.createHash('sha256').update(propBytes).digest('hex'),
-                  width: check.width,
-                  height: check.height,
-                  prompt,
-                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'story-prop', prop.kind],
-                  metadata: { sceneId: scene.id, propId: prop.id, propKind: prop.kind, requestId: generated.requestId, seed: generated.seed, model: generated.model },
-                });
-                if (saved.ok) {
-                  if (saved.uploaded) cloudinaryUploadedCount++;
-                  if (saved.reused) cloudinaryReusedCount++;
-                } else cloudinaryFailedCount++;
-              } catch { cloudinaryFailedCount++; }
-            }
+            const saved = await saveArtworkIfAvailable(this.cloudinary, {
+              kind: 'story_prop',
+              data: propBytes,
+              checksumSha256: generatedProp.sha256,
+              width: generatedPropCheck.width,
+              height: generatedPropCheck.height,
+              prompt,
+              tags: ['frameforge', '2d-cartoon', 'story-prop', prop.kind],
+              metadata: { sceneId: scene.id, propId: prop.id, propKind: prop.kind, sourceProvider: generatedProp.providerId, modelId: generatedProp.modelId },
+            });
+            if (saved.uploaded) cloudinaryUploadedCount++;
+            if (saved.reused) cloudinaryReusedCount++;
           }
+          if (!propBytes) throw new Error(`Hosted raster prop artwork is unavailable for scene ${scene.id}, prop ${prop.id}; no approved provider has produced it.`);
           fs.mkdirSync(path.dirname(rasterPath), { recursive: true });
           if (!fs.existsSync(rasterPath)) {
             const temp = `${rasterPath}.${process.pid}.tmp`;

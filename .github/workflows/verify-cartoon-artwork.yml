@@ -2,17 +2,17 @@ name: Verify Rig V2 Cartoon Artwork
 
 on:
   pull_request:
-    branches: [main, feat/full-character-artwork-library, feat/gpu-independent-character-master-artwork]
+    branches: [main, feat/full-character-artwork-library, feat/gpu-independent-character-master-artwork, feat/hosted-raster-provider-contract]
     paths:
       - "server/engines/cartoon2d/**"
-      - "worker/sdxl_worker/**"
       - "server/db/migrations/007_cartoon_artwork_library.sql"
+      - "server/db/migrations/010_environment_layer_artwork_kind.sql"
       - "tests/cloudinary-artwork-library.test.ts"
-      - "tests/character-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-artwork-gate.test.ts"
       - "tests/strict-raster-prop-gate.test.ts"
       - "tests/hosted-raster-artwork-provider.test.ts"
+      - "tests/png-transparency.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
       - "tests/phase2-character-system.test.ts"
@@ -25,7 +25,6 @@ on:
     branches: [fix/phase3-environment-engine]
     paths:
       - "server/engines/cartoon2d/**"
-      - "worker/sdxl_worker/**"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-prop-gate.test.ts"
       - "tests/scene-audio-director.test.ts"
@@ -58,8 +57,6 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Validate SDXL worker Python syntax
-        run: python -m py_compile worker/sdxl_worker/app.py
       - name: Install SVG rasterizer and FFmpeg
         run: |
           sudo apt-get update -y
@@ -68,8 +65,6 @@ jobs:
         run: npm run lint
       - name: Cloudinary reusable artwork library regression
         run: node --import tsx tests/cloudinary-artwork-library.test.ts
-      - name: Transparent character cutout validation
-        run: node --import tsx tests/character-artwork-library.test.ts
       - name: Rig V2 detailed artwork and renderer integration
         run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
       - name: Strict raster artwork fail-closed gate
@@ -78,6 +73,8 @@ jobs:
         run: node --import tsx tests/strict-raster-prop-gate.test.ts
       - name: Hosted raster provider policy regression
         run: node --import tsx tests/hosted-raster-artwork-provider.test.ts
+      - name: PNG transparency parser regression
+        run: node --import tsx tests/png-transparency.test.ts
       - name: Story-aware cinematic audio regression
         run: node --import tsx tests/scene-audio-director.test.ts
       - name: Real FFmpeg scene audio integration
