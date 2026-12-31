@@ -40,6 +40,13 @@ function rasterizeCharacterPack(pack: any, required = false): any {
   const views = pack.views ? Object.fromEntries(Object.entries(pack.views).map(([view, parts]) => [view, rasterizeAssetMap(parts as Record<string, string>, required)])) : pack.views;
   return { ...pack, views, visemes: rasterizeAssetMap(pack.visemes, required) };
 }
+function hasCompleteEnvironmentLayerMap(pack: any): boolean {
+  if (!pack || typeof pack !== 'object' || !pack.layers || typeof pack.layers !== 'object' || Array.isArray(pack.layers)) return false;
+  return ['sky', 'far', 'mid', 'ground', 'foreground'].every((name) =>
+    typeof pack.layers[name] === 'string' && pack.layers[name].trim().length > 0,
+  );
+}
+
 function rasterizeEnvironmentPack(pack: any, required = false, width?: number, height?: number): any {
   if (!pack || typeof pack !== 'object') {
     throw new Error('Invalid environment pack: expected a manifest object.');
@@ -919,7 +926,7 @@ export class CartoonAssetPipeline {
         });
       } else {
         const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-        if (cachedEnv && cachedEnv.layers) {
+        if (hasCompleteEnvironmentLayerMap(cachedEnv)) {
           cacheHits++;
           const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
           environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
