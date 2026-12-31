@@ -225,7 +225,7 @@ test('SenseNova reference edit uses the edits endpoint and validates returned PN
       referenceImageUrl: 'https://assets.example.test/character-master.png',
     });
     assert.equal(requestUrl, 'https://token.sensenova.cn/v1/images/edits');
-    assert.equal(requestBody.model, 'sensenova-u1.5-lite');
+    assert.equal(requestBody.model, 'sensenova-u1.6-lite');
     assert.deepEqual(requestBody.images, [{ image_url: 'https://assets.example.test/character-master.png' }]);
     assert.equal(requestBody.watermark, false);
     assert.equal(result.providerId, 'sensenova');
@@ -263,7 +263,7 @@ test('SenseNova is wired into the production fallback provider chain', async () 
   const result = {
     status: 'completed' as const,
     providerId: 'sensenova',
-    modelId: 'sensenova-u1.5-lite',
+    modelId: 'sensenova-u1.6-lite',
     requestId: 'sensenova-chain',
     data: Buffer.from('image'),
     contentType: 'image/png' as const,
@@ -298,7 +298,7 @@ test('reference-conditioned artwork routes only to SenseNova and never degrades 
   const result = {
     status: 'completed' as const,
     providerId: 'sensenova',
-    modelId: 'sensenova-u1.5-lite',
+    modelId: 'sensenova-u1.6-lite',
     requestId: 'identity-route',
     data: Buffer.from('image'),
     contentType: 'image/png' as const,
