@@ -15,6 +15,7 @@ on:
     branches:
       - main
       - feat/phase3-scene-prop-attachment
+      - fix/ci-raster-diagnostic-and-env-cache
     paths:
       - "server/engines/cartoon2d/**"
       - "tests/phase3-environment-engine.test.ts"
