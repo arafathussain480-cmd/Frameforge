@@ -14,7 +14,7 @@ export interface SenseNovaU16LiteArtworkProviderOptions {
   apiKey?: string; baseUrl?: string; enabled?: boolean; zeroCostConfirmed?: boolean; timeoutMs?: number;
 }
 function imageInfo(data: Buffer): { contentType: 'image/png' | 'image/jpeg' | 'image/webp'; width: number; height: number } | null {
-  if (data.length >= 24 && data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) && data.toString('ascii',12,16)==='IHDR')
+  if (data.length >= 33 && data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) && data.toString('ascii',12,16)==='IHDR')
     return {contentType:'image/png',width:data.readUInt32BE(16),height:data.readUInt32BE(20)};
   if (data.length > 4 && data[0]===255 && data[1]===216) {
     let i=2; while(i+9<data.length){ if(data[i]!==255){i++;continue;} const m=data[i+1],len=data.readUInt16BE(i+2);
