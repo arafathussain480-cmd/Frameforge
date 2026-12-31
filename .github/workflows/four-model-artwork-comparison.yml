@@ -35,7 +35,10 @@ jobs:
       SENSENOVA_ENABLE: ${{ vars.SENSENOVA_ENABLE || secrets.SENSENOVA_ENABLE }}
       SENSENOVA_ZERO_COST_CONFIRMED: ${{ secrets.SENSENOVA_ZERO_COST_CONFIRMED }}
       SENSENOVA_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+      SENSENOVA_BASE_URL: ${{ vars.SENSENOVA_BASE_URL || secrets.SENSENOVA_BASE_URL }}
       AI_HORDE_ENABLE: ${{ secrets.AI_HORDE_ENABLE }}
+      AI_HORDE_API_KEY: ${{ secrets.AI_HORDE_API_KEY }}
+      FRAMEFORGE_FOUR_MODEL_TEST_SCOPE: failed-only
     steps:
       - name: Checkout selected test branch
         uses: actions/checkout@v4
@@ -54,7 +57,7 @@ jobs:
         run: npm ci
       - name: Verify test runner can be loaded
         run: node --import tsx -e "import('./scripts/four-model-artwork-test.ts')"
-      - name: Generate one image from each provider
+      - name: Retest SenseNova and AI Horde only
         run: npm run artwork:four-model-test
       - name: Upload real provider comparison
         if: always()
