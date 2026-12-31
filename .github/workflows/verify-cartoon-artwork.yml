@@ -10,6 +10,7 @@ on:
       - "tests/cloudinary-artwork-library.test.ts"
       - "tests/character-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
+      - "tests/strict-raster-artwork-gate.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
       - "tests/phase2-character-system.test.ts"
@@ -68,6 +69,8 @@ jobs:
         run: node --import tsx tests/character-artwork-library.test.ts
       - name: Rig V2 detailed artwork and renderer integration
         run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
+      - name: Strict raster artwork fail-closed gate
+        run: node --import tsx tests/strict-raster-artwork-gate.test.ts
       - name: Story-aware cinematic audio regression
         run: node --import tsx tests/scene-audio-director.test.ts
       - name: Real FFmpeg scene audio integration
