@@ -211,8 +211,11 @@ export class SenseNovaArtworkProvider implements HostedRasterArtworkProvider<
       };
     } catch (error) {
       if (error instanceof SenseNovaArtworkProviderError) throw error;
+      const detail = error instanceof Error ? error.message.replace(/https?:\/\/[^\s)]+/g, '[provider-url]').slice(0, 240) : String(error).slice(0, 240);
       throw new SenseNovaArtworkProviderError(
-        controller.signal.aborted ? 'SenseNova image request timed out.' : 'SenseNova image request failed.',
+        controller.signal.aborted
+          ? 'SenseNova image request timed out.'
+          : `SenseNova transport/request failed (${error instanceof Error ? error.name : 'unknown'}): ${detail || 'no additional error detail'}. Check DNS/network access and confirm SENSENOVA_BASE_URL matches the Token Plan region (.cn mainland or .ai international). API credentials are not logged.`,
         'provider_unavailable',
       );
     } finally {
