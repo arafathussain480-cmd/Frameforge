@@ -7,11 +7,11 @@
  * bytes so callers can persist them through the existing Cloudinary library.
  */
 import { createHash } from 'node:crypto';
+import type { HostedRasterArtworkProvider, HostedRasterArtworkRequest, HostedRasterArtworkResult } from './hostedRasterArtworkProvider.ts';
 
 export type LeonardoArtworkModel = '@cf/leonardo/phoenix-1.0' | '@cf/leonardo/lucid-origin';
 
-export interface LeonardoArtworkRequest {
-  requestId: string;
+export interface LeonardoArtworkRequest extends HostedRasterArtworkRequest {
   prompt: string;
   negativePrompt?: string;
   width?: number;
@@ -21,8 +21,10 @@ export interface LeonardoArtworkRequest {
   seed?: number;
 }
 
-export interface LeonardoArtworkResult {
+export interface LeonardoArtworkResult extends HostedRasterArtworkResult {
   status: 'completed';
+  providerId: 'cloudflare-workers-ai';
+  modelId: LeonardoArtworkModel;
   provider: 'cloudflare-workers-ai';
   model: LeonardoArtworkModel;
   requestId: string;
@@ -95,7 +97,7 @@ function detectImage(data: Buffer): { contentType: LeonardoArtworkResult['conten
   return null;
 }
 
-export class LeonardoArtworkProvider {
+export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult> {
   private readonly accountId?: string;
   private readonly apiToken?: string;
   private readonly enabled: boolean;
@@ -112,6 +114,11 @@ export class LeonardoArtworkProvider {
     this.timeoutMs = Math.max(5_000, Math.min(180_000, options.timeoutMs ?? 90_000));
     this.primaryModel = options.primaryModel ?? '@cf/leonardo/phoenix-1.0';
     this.fallbackModel = options.fallbackModel ?? '@cf/leonardo/lucid-origin';
+  }
+
+  /** Current Cloudflare request adapter has no verified reference-image input support. */
+  getCapabilities() {
+    return { referenceImageConditioning: false as const };
   }
 
   getConfiguration() {
@@ -188,7 +195,9 @@ export class LeonardoArtworkProvider {
       return {
         status: 'completed',
         provider: 'cloudflare-workers-ai',
+        providerId: 'cloudflare-workers-ai',
         model,
+        modelId: model,
         requestId: input.requestId,
         data: bytes,
         contentType: info.contentType,
@@ -208,6 +217,12 @@ export class LeonardoArtworkProvider {
   }
 
   async generate(input: LeonardoArtworkRequest): Promise<LeonardoArtworkResult> {
+    if (input.referenceImageUrl) {
+      throw new LeonardoArtworkProviderError(
+        'Reference-image conditioning is not supported by this adapter; refusing a text-only identity substitute.',
+        'invalid_request',
+      );
+    }
     if (!input.requestId?.trim() || !input.prompt?.trim() || input.prompt.length > 12_000) {
       throw new LeonardoArtworkProviderError('A requestId and prompt of 1–12000 characters are required.', 'invalid_request');
     }
