@@ -134,7 +134,6 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
           'Client-Agent': 'FrameForge:1.0.0:https://github.com/arafathussain480-cmd/Frameforge',
           accept: 'application/json',
           ...(init.body ? { 'content-type': 'application/json' } : {}),
-          ...(init.headers ?? {}),
         },
       });
       const payload = await response.json().catch(() => ({})) as any;
@@ -216,14 +215,11 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
     const deadline = Date.now() + this.timeoutMs;
     let status: HordeStatus | null = null;
     while (Date.now() < deadline) {
-      const check = await this.requestJson<{ done?: boolean; faulted?: boolean; is_possible?: boolean; fault_reason?: string }>(
+      const check = await this.requestJson<{ done?: boolean; faulted?: boolean; fault_reason?: string }>(
         `${this.baseUrl}/v2/generate/check/${encodeURIComponent(submitted.id)}`,
       );
       if (check.faulted) {
         throw new AIHordeArtworkProviderError(check.fault_reason ?? 'AI Horde generation faulted.', 'provider_unavailable');
-      }
-      if (check.is_possible === false) {
-        throw new AIHordeArtworkProviderError('No online AI Horde worker can satisfy this artwork request.', 'provider_unavailable');
       }
       if (check.done) {
         status = await this.requestJson<HordeStatus>(
