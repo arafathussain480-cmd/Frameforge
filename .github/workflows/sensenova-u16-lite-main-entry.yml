@@ -31,7 +31,7 @@ jobs:
       - name: Run exactly one U1.6 Lite image request
         env:
           SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_U1_FAST_API_KEY }}
-          SENSENOVA_U16_LITE_BASE_URL: https://token.sensenova.cn/v1
+          SENSENOVA_U16_LITE_BASE_URL: https://token.sensenova.ai/v1
           FRAMEFORGE_U16_LITE_LIVE_TEST: 'true'
           FRAMEFORGE_U16_LITE_ZERO_COST_CONFIRMED: 'true'
         run: node scripts/sensenova-u16-lite-live-test.mjs
