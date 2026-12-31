@@ -181,7 +181,7 @@ export class SenseNovaArtworkProvider implements HostedRasterArtworkProvider<
           ? payload.error.message
           : typeof payload?.message === 'string' ? payload.message : `HTTP ${response.status}`;
         throw new SenseNovaArtworkProviderError(
-          `SenseNova rejected the request: ${message}`,
+          `SenseNova rejected the request (HTTP ${response.status}): ${message}${response.status === 403 ? ' Check that this API key belongs to the matching Token Plan region (token.sensenova.cn vs token.sensenova.ai) and that the account has image-generation permission for sensenova-u1.6-lite; credentials are not logged.' : ''}`,
           response.status >= 500 ? 'provider_unavailable' : 'provider_rejected',
         );
       }
