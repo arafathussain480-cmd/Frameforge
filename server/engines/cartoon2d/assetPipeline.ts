@@ -11,6 +11,7 @@ import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
+import type { LeonardoArtworkProvider } from './artwork/leonardoArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
@@ -116,6 +117,7 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private sdxlArtworkProvider?: SdxlArtworkProvider;
+  private leonardoArtworkProvider?: LeonardoArtworkProvider;
 
   constructor(options: {
     cacheRootDir: string;
@@ -125,6 +127,7 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     sdxlArtworkProvider?: SdxlArtworkProvider;
+    leonardoArtworkProvider?: LeonardoArtworkProvider;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -133,6 +136,7 @@ export class CartoonAssetPipeline {
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
     this.sdxlArtworkProvider = options.sdxlArtworkProvider;
+    this.leonardoArtworkProvider = options.leonardoArtworkProvider;
   }
 
   public getServiceStatus() {
@@ -143,6 +147,7 @@ export class CartoonAssetPipeline {
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
       sdxlArtworkConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
+      cloudflareLeonardoConfigured: Boolean(this.leonardoArtworkProvider?.getConfiguration().configured),
     };
   }
 
@@ -207,19 +212,45 @@ export class CartoonAssetPipeline {
             }
           }
         }
-        if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
-        const result = await this.sdxlArtworkProvider.generate({
-          requestId: `env-${identity.slice(0, 32)}`,
-          kind: 'environment_background',
-          prompt,
-          negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
-          width: 1024,
-          height: 1024,
-          sceneId: scene.id,
-        });
-        const response = await fetch(result.imageUrl, { signal: AbortSignal.timeout(60_000) });
-        if (!response.ok) throw new Error(`SDXL image download failed with HTTP ${response.status}`);
-        const bytes = Buffer.from(await response.arrayBuffer());
+        let bytes: Buffer | null = null;
+        let artworkMeta: { requestId: string; seed?: number; model: string; provider: string } | null = null;
+        // Cloudflare Leonardo is limited to standalone environment backgrounds:
+        // these models do not accept reference images for identity-preserving rigs.
+        if (this.leonardoArtworkProvider?.getConfiguration().configured) {
+          try {
+            const generated = await this.leonardoArtworkProvider.generate({
+              requestId: `env-${identity.slice(0, 32)}`,
+              prompt: prompt + '. No characters, no text, no watermark, cinematic hand-painted 2D animation background.',
+              negativePrompt: '3D, photorealistic, live action, characters, text, logo, watermark, blurry',
+              width: 1024,
+              height: 1024,
+              numSteps: 25,
+            });
+            bytes = generated.data;
+            artworkMeta = { requestId: generated.requestId, model: generated.model, provider: generated.provider };
+          } catch (error) {
+            // The provider itself only tries Lucid after a non-quota Phoenix failure.
+            // A quota/billing stop is not bypassed by trying SDXL or another provider.
+            if (error && typeof error === 'object' && 'code' in error &&
+                (error as { code?: string }).code === 'quota_exhausted') throw error;
+          }
+        }
+        if (!bytes && this.sdxlArtworkProvider?.getConfiguration().configured) {
+          const result = await this.sdxlArtworkProvider.generate({
+            requestId: `env-${identity.slice(0, 32)}`,
+            kind: 'environment_background',
+            prompt,
+            negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
+            width: 1024,
+            height: 1024,
+            sceneId: scene.id,
+          });
+          const response = await fetch(result.imageUrl, { signal: AbortSignal.timeout(60_000) });
+          if (!response.ok) throw new Error(`SDXL image download failed with HTTP ${response.status}`);
+          bytes = Buffer.from(await response.arrayBuffer());
+          artworkMeta = { requestId: result.requestId, seed: result.seed, model: result.model, provider: result.provider };
+        }
+        if (!bytes || !artworkMeta) return null;
         const validation = validateCartoonAssetBuffer(bytes, 'png');
         if (!validation.ok || !validation.width || !validation.height) throw new Error('SDXL worker returned an invalid PNG environment asset');
         fs.mkdirSync(targetDir, { recursive: true });
@@ -241,8 +272,8 @@ export class CartoonAssetPipeline {
               environmentType,
               timeOfDay,
               weather,
-              tags: ['frameforge', 'sdxl', '2d-cartoon', environmentType, timeOfDay, weather],
-              metadata: { sceneId: scene.id, requestId: result.requestId, seed: result.seed, model: result.model },
+              tags: ['frameforge', artworkMeta.provider, '2d-cartoon', environmentType, timeOfDay, weather],
+              metadata: { sceneId: scene.id, requestId: artworkMeta.requestId, seed: artworkMeta.seed, model: artworkMeta.model, provider: artworkMeta.provider },
             });
             if (libraryResult.ok) {
               if (libraryResult.uploaded) cloudinaryUploadedCount++;
