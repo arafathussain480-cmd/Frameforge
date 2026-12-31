@@ -15,6 +15,7 @@ import type { LeonardoArtworkProvider } from './artwork/leonardoArtworkProvider.
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
+import { buildEnvironmentArtworkPrompt } from './environments/environmentArtworkPrompt.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -171,15 +172,14 @@ export class CartoonAssetPipeline {
     const environmentMetaByScene: Record<string, { environmentType: any; packId: string; packHash: string; layers: Record<string, string> }> = {};
 
     const materializeSdxlEnvironment = async (scene: EpisodeManifest['scenes'][number], environmentType: string, timeOfDay: string, weather: string): Promise<string | null> => {
-      const prompt = [
-        'Cinematic highly detailed 2D animated film background, hand-painted layered environment art',
-        `Setting: ${environmentType}`,
-        `Scene: ${scene.title}`,
-        `Story action: ${scene.actionSummary || scene.backgroundDescription || scene.title}`,
-        `Visual description: ${scene.backgroundDescription || scene.title}`,
-        `Time: ${timeOfDay}; weather: ${weather}`,
-        'Bangladeshi visual authenticity when the scene is rural or local, rich natural textures, atmospheric perspective, carefully composed wide establishing background, no characters, no lettering, no watermark, strictly 2D animation, not 3D, not photorealistic',
-      ].join('. ').slice(0, 11_500);
+      const prompt = buildEnvironmentArtworkPrompt({
+        environmentType,
+        sceneTitle: scene.title,
+        actionSummary: scene.actionSummary,
+        backgroundDescription: scene.backgroundDescription,
+        timeOfDay,
+        weather,
+      });
       const identity = crypto.createHash('sha256').update(prompt).digest('hex');
       const targetDir = path.join(this.cacheRootDir, 'environments', 'sdxl');
       const targetPath = path.join(targetDir, `${identity}.png`);
