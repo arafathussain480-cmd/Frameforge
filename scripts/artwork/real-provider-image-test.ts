@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { SenseNovaArtworkProvider } from '../server/engines/cartoon2d/artwork/senseNovaArtworkProvider.ts';
-import { AIHordeArtworkProvider } from '../server/engines/cartoon2d/artwork/aiHordeArtworkProvider.ts';
+import { SenseNovaArtworkProvider } from '../../server/engines/cartoon2d/artwork/senseNovaArtworkProvider.ts';
+import { AIHordeArtworkProvider } from '../../server/engines/cartoon2d/artwork/aiHordeArtworkProvider.ts';
 
 const outputDir = path.resolve(process.env.ARTWORK_TEST_OUTPUT_DIR ?? 'artwork-test-output');
 fs.mkdirSync(outputDir, { recursive: true });
