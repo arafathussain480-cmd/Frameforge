@@ -164,3 +164,13 @@ test('quota fallback does not duplicate generation after transient Cloudflare er
   );
   assert.equal(hordeCalls, 0);
 });
+
+
+test('AI Horde adapter downloads its documented image URL response and does not assume base64 WebP', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/artwork/aiHordeArtworkProvider.ts', 'utf8');
+  assert.match(source, /fetch\(imageUrl/);
+  assert.match(source, /imageResponse\.arrayBuffer\(\)/);
+  assert.match(source, /data:image\\\/[a-z0-9\.\+-]+;base64/);
+  assert.match(source, /asPng\(imageBytes\)/);
+  assert.doesNotMatch(source, /transparent: true/);
+});
