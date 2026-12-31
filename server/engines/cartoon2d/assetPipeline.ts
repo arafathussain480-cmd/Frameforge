@@ -11,6 +11,7 @@ import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
+import type { LeonardoArtworkProvider } from './artwork/leonardoArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
@@ -137,6 +138,7 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private sdxlArtworkProvider?: SdxlArtworkProvider;
+  private leonardoArtworkProvider?: LeonardoArtworkProvider;
 
   constructor(options: {
     cacheRootDir: string;
@@ -146,6 +148,7 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     sdxlArtworkProvider?: SdxlArtworkProvider;
+    leonardoArtworkProvider?: LeonardoArtworkProvider;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -154,6 +157,7 @@ export class CartoonAssetPipeline {
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
     this.sdxlArtworkProvider = options.sdxlArtworkProvider;
+    this.leonardoArtworkProvider = options.leonardoArtworkProvider;
   }
 
   public getServiceStatus() {
@@ -164,6 +168,7 @@ export class CartoonAssetPipeline {
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
       sdxlArtworkConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
+      cloudflareLeonardoConfigured: Boolean(this.leonardoArtworkProvider?.getConfiguration().configured),
     };
   }
 
@@ -348,6 +353,45 @@ export class CartoonAssetPipeline {
             }
           }
         } catch { cloudinaryFailedCount++; }
+      }
+      if (!fullBodyReady && this.leonardoArtworkProvider?.getConfiguration().configured) {
+        try {
+          const prompt = buildFullCharacterReferencePrompt(character);
+          const generated = await this.leonardoArtworkProvider.generate({
+            requestId: 'character-' + hash.slice(0, 32),
+            prompt: prompt + ' The final output must be a clean isolated character cutout with a genuinely transparent alpha channel.',
+            negativePrompt: '3D, photorealistic, multiple people, cropped body, extra limbs, malformed hands, text, logo, watermark, busy background, solid background',
+            width: 1024,
+            height: 1024,
+            numSteps: 25,
+          });
+          const imageBytes = generated.data;
+          const check = validateCartoonAssetBuffer(imageBytes, 'png');
+          if (!check.ok || !check.width || !check.height || imageBytes.length > 10 * 1024 * 1024 ||
+              !hasTransparentPngPixels(imageBytes)) {
+            throw new Error('Cloudflare character master must be a valid transparent PNG; refusing a non-transparent identity reference.');
+          }
+          fs.mkdirSync(characterDir, { recursive: true });
+          const tempPath = fullBodyPath + '.' + process.pid + '.tmp';
+          fs.writeFileSync(tempPath, imageBytes);
+          fs.renameSync(tempPath, fullBodyPath);
+          fullBodyReady = true;
+          fullBodyChecksum = generated.sha256;
+          if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+            const saved = await saveFullCharacterReference(this.cloudinary, character, imageBytes, check.width, check.height, prompt);
+            if (saved.ok && saved.secureUrl) {
+              fullBodyUrl = saved.secureUrl;
+              fullBodyReferenceUrl = saved.secureUrl;
+              if (saved.reused) cloudinaryReusedCount++; else cloudinaryUploadedCount++;
+            } else {
+              cloudinaryFailedCount++;
+            }
+          }
+          generatedCount++;
+          assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'cloudflare-workers-ai', model: generated.model, checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
+        } catch {
+          // Keep the existing SDXL compatibility path available; no provider is enabled by default.
+        }
       }
       if (!fullBodyReady && this.sdxlArtworkProvider?.getConfiguration().configured) {
         try {
