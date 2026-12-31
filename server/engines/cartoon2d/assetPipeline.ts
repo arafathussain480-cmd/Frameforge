@@ -876,6 +876,9 @@ export class CartoonAssetPipeline {
           fs.writeFileSync(marker, JSON.stringify(manifest));
           generatedCount++;
           const rasterizedManifest = rasterizeEnvironmentPack(manifest, this.requireRasterized, 1600, 900);
+          // Persist the verified raster paths, not the pre-raster SVG paths, so the next
+          // episode pass recognizes the complete five-layer environment as a cache hit.
+          fs.writeFileSync(marker, JSON.stringify({ ...manifest, layers: rasterizedManifest.layers }));
           environmentLayersByScene[scene.id] = rasterizedManifest.layers;
           scene.environmentSpec = {
             ...(scene.environmentSpec ?? {}),
