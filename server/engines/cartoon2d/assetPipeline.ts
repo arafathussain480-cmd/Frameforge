@@ -16,6 +16,13 @@ import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from '.
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 
+async function saveArtworkIfAvailable(storage: any, input: Parameters<typeof saveCartoonArtworkToLibrary>[1]) {
+  if (!storage?.getConfiguration?.().configured) {
+    return { ok: false, reused: false, uploaded: false, publicId: null, secureUrl: null, message: 'Cloudinary is not configured; generated artwork remains in the local cache.' };
+  }
+  return saveCartoonArtworkToLibrary(storage, input);
+}
+
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
   if (!assetPath || !assetPath.toLowerCase().endsWith('.svg')) return assetPath;
@@ -387,7 +394,7 @@ export class CartoonAssetPipeline {
           fs.renameSync(temp, partPath);
           partBytes = generatedPart.data;
           generatedCount++;
-          const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+          const saved = await saveArtworkIfAvailable(this.cloudinary, {
             kind: 'character_part',
             data: partBytes,
             checksumSha256: generatedPart.sha256,
@@ -559,7 +566,7 @@ export class CartoonAssetPipeline {
           }
           bytes = generatedFace.data;
           generatedCount++;
-          const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+          const saved = await saveArtworkIfAvailable(this.cloudinary, {
             kind: 'character_expression',
             data: bytes,
             checksumSha256: generatedFace.sha256,
@@ -840,7 +847,7 @@ export class CartoonAssetPipeline {
                 }
                 layerBytes = generatedLayer.data;
                 generatedCount++;
-                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                const saved = await saveArtworkIfAvailable(this.cloudinary, {
                   kind: 'environment_layer',
                   data: layerBytes,
                   checksumSha256: generatedLayer.sha256,
@@ -957,7 +964,7 @@ export class CartoonAssetPipeline {
             }
             propBytes = generatedProp.data;
             generatedCount++;
-            const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+            const saved = await saveArtworkIfAvailable(this.cloudinary, {
               kind: 'story_prop',
               data: propBytes,
               checksumSha256: generatedProp.sha256,
