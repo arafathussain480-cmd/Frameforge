@@ -78,7 +78,7 @@ async function main() {
   const horde = new AIHordeArtworkProvider({
     enabled: true,
     apiKey: process.env.AI_HORDE_API_KEY,
-    timeoutMs: 480_000,
+    timeoutMs: 840_000,
     pollIntervalMs: 5_000,
   });
   try {
