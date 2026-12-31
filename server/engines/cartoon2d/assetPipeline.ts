@@ -11,7 +11,8 @@ import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
-import type { LeonardoArtworkProvider } from './artwork/leonardoArtworkProvider.ts';
+import type { LeonardoArtworkRequest, LeonardoArtworkResult } from './artwork/leonardoArtworkProvider.ts';
+import type { HostedRasterArtworkProvider } from './artwork/hostedRasterArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
@@ -138,7 +139,7 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private sdxlArtworkProvider?: SdxlArtworkProvider;
-  private leonardoArtworkProvider?: LeonardoArtworkProvider;
+  private leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult>;
 
   constructor(options: {
     cacheRootDir: string;
@@ -148,7 +149,7 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     sdxlArtworkProvider?: SdxlArtworkProvider;
-    leonardoArtworkProvider?: LeonardoArtworkProvider;
+    leonardoArtworkProvider?: HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult>;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
