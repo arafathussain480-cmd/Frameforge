@@ -436,7 +436,7 @@ export class CartoonAssetPipeline {
           assets.push({ type: 'character_reference', id: character.id, cached: false, source: 'sdxl-comfyui', checksumSha256: fullBodyChecksum, cloudinaryUrl: fullBodyUrl ?? null });
         } catch { /* Keep existing articulated rig operational when GPU is offline. */ }
       }
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
         const fullBodyBytes = fullBodyReady && fs.existsSync(fullBodyPath) ? fs.readFileSync(fullBodyPath) : null;
         if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) ||
             !fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
@@ -562,7 +562,7 @@ export class CartoonAssetPipeline {
         let viewReferenceUrl: string | undefined;
         if (missingBeforeReference.length) {
           if (!fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
-            if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+            if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
               throw new Error(`SDXL ${view} turnaround for ${character.id} requires a public HTTPS master identity reference.`);
             }
           } else {
@@ -669,13 +669,13 @@ export class CartoonAssetPipeline {
               } catch { cloudinaryFailedCount++; }
             }
           } catch (error) {
-            if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+            if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
               throw new Error(`Required SDXL character view asset failed for ${character.id} ${view}/${part}: ${error instanceof Error ? error.message : 'unknown error'}`);
             }
           }
         }
         viewPartUrls[view] = viewAssets;
-        if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+        if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
           const missing = CHARACTER_BODY_PARTS.filter((part) => !viewAssets[part]);
           if (missing.length) {
             throw new Error(`Required SDXL ${view} character rig incomplete for ${character.id}: ${viewAssets ? Object.keys(viewAssets).length : 0}/${CHARACTER_BODY_PARTS.length}; missing: ${missing.join(', ')}. Refusing legacy artwork fallback.`);
@@ -803,7 +803,7 @@ export class CartoonAssetPipeline {
         if (assetPath) visemeUrls[viseme] = assetPath;
       }
 
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
         const missingExpressions = requestedExpressions.flatMap((expression) =>
           (['eyebrows', 'eyelids', 'mouth'] as const)
             .filter((layer) => !expressionUrls[expression]?.[layer])
@@ -815,7 +815,7 @@ export class CartoonAssetPipeline {
         }
       }
 
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false' && Object.keys(partUrls).length !== CHARACTER_BODY_PARTS.length) {
         const missingParts = CHARACTER_BODY_PARTS.filter((part) => !partUrls[part]);
         throw new Error(`Required SDXL character rig artwork incomplete for ${character.id}: ${Object.keys(partUrls).length}/${CHARACTER_BODY_PARTS.length} valid transparent parts; missing: ${missingParts.join(', ')}. Refusing procedural SVG fallback.`);
       }
@@ -933,10 +933,10 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false' && !sdxlEnvironmentPath) {
         throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
       }
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
         // Strict production mode: SDXL supplies the complete background image.
         // Do not materialize, restore, or rasterize the legacy procedural SVG planes.
         const sdxlLayers: Record<string, string> = {
@@ -1049,7 +1049,7 @@ export class CartoonAssetPipeline {
       propAssetsByScene[scene.id] = {};
       for (const prop of sceneProps) {
         const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
-        const strictRaster = process.env.REQUIRE_SDXL_ARTWORK === 'true';
+        const strictRaster = process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false';
         // Strict mode must not even create the legacy SVG placeholder.
         const materialized = strictRaster
           ? { filePath: expectedPath, kind: prop.kind, anchor: getPropAnchor(prop.kind) }
