@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 
 const key = process.env.SENSENOVA_U1_FAST_API_KEY?.trim();
-const baseUrl = (process.env.SENSENOVA_U16_LITE_BASE_URL || 'https://token.sensenova.cn/v1').replace(/\/$/, '');
+const baseUrl = (process.env.SENSENOVA_U16_LITE_BASE_URL || 'https://token.sensenova.ai/v1').replace(/\/$/, '');
 if (process.env.FRAMEFORGE_U16_LITE_LIVE_TEST !== 'true') throw new Error('Live test disabled.');
 if (process.env.FRAMEFORGE_U16_LITE_ZERO_COST_CONFIRMED !== 'true') throw new Error('Zero-cost confirmation missing; no request sent.');
 if (!key) throw new Error('Missing dedicated SenseNova Token Plan key; no request sent.');
