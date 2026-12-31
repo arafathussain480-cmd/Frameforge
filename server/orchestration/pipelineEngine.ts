@@ -24,6 +24,7 @@ import { CartoonAssetPipeline } from '../engines/cartoon2d/assetPipeline.ts';
 import { LeonardoArtworkProvider } from '../engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
 import { AIHordeArtworkProvider } from '../engines/cartoon2d/artwork/aiHordeArtworkProvider.ts';
 import { QuotaFallbackArtworkProvider } from '../engines/cartoon2d/artwork/quotaFallbackArtworkProvider.ts';
+import { SenseNovaArtworkProvider } from '../engines/cartoon2d/artwork/senseNovaArtworkProvider.ts';
 import {
   buildSubtitleBundle,
   resolveSubtitleLanguageForMode,
@@ -2134,9 +2135,15 @@ export class PipelineEngine {
               enabled: process.env.AI_HORDE_ENABLE === 'true',
               timeoutMs: 480_000,
             });
+            const senseNovaArtworkProvider = new SenseNovaArtworkProvider({
+              enabled: process.env.SENSENOVA_ENABLE === 'true',
+              zeroCostConfirmed: process.env.SENSENOVA_ZERO_COST_CONFIRMED === 'true',
+              timeoutMs: 120_000,
+            });
             const hostedArtworkProvider = new QuotaFallbackArtworkProvider(
               cloudflareArtworkProvider,
               aiHordeArtworkProvider,
+              senseNovaArtworkProvider,
             );
             const assetPipeline = new CartoonAssetPipeline({
               cacheRootDir: assetCacheRoot,
