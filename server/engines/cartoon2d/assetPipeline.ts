@@ -739,10 +739,7 @@ export class CartoonAssetPipeline {
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
       const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
-      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false' && !hasVerifiedRasterEnvironmentLayerMap(cachedEnv)) {
-        throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved provider has produced it.`);
-      }
-      if (hasCompleteEnvironmentLayerMap(cachedEnv)) {
+      if (hasVerifiedRasterEnvironmentLayerMap(cachedEnv)) {
           cacheHits++;
           const rasterizedCachedEnv = rasterizeEnvironmentPack(cachedEnv, this.requireRasterized, 1600, 900);
           environmentLayersByScene[scene.id] = rasterizedCachedEnv.layers;
@@ -778,6 +775,96 @@ export class CartoonAssetPipeline {
             lightingTintHex: scene.environmentSpec?.lightingTintHex,
             parallaxDepths: scene.environmentSpec?.parallaxDepths,
           });
+          const layerNames = ['sky', 'far', 'mid', 'ground', 'foreground'] as const;
+          if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
+            if (!this.leonardoArtworkProvider?.getConfiguration().configured) {
+              throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved raster provider is configured.`);
+            }
+            const environmentDir = path.dirname(marker);
+            for (const layer of layerNames) {
+              const layerPrompt = [
+                'Create one richly detailed cinematic 2D animated feature-film environment depth layer for a Bangladeshi family cartoon.',
+                `Environment: ${envType}; time: ${timeOfDay}; weather: ${weather}; layer: ${layer}.`,
+                layer === 'sky'
+                  ? 'Paint the complete sky, atmospheric gradient, clouds and distant light only; no ground, buildings or foreground objects.'
+                  : layer === 'far'
+                    ? 'Paint only distant skyline, far hills, far buildings and atmospheric silhouettes; keep the near and lower foreground transparent.'
+                    : layer === 'mid'
+                      ? 'Paint only middle-distance architecture, trees and scene structures; transparent gaps around objects and no sky.'
+                      : layer === 'ground'
+                        ? 'Paint only the ground plane, path, street, floor and ground texture; transparent above the horizon.'
+                        : 'Paint only near-camera framing details, plants, posts and foreground silhouettes; transparent gaps and no sky.',
+                'Authentic Bangladesh-specific architecture, vegetation, materials and environmental details appropriate to the setting. Hand-painted high-end 2D animation, nuanced texture, cinematic lighting, layered parallax composition, wide 16:9 frame. No characters, no lettering, no labels, no logos, no watermark, not 3D, not photorealistic.',
+                layer === 'sky' ? 'The sky may be fully opaque.' : 'A true transparent alpha channel is mandatory outside the painted objects.',
+              ].join(' ');
+              const layerPath = path.join(environmentDir, `${layer}.png`);
+              let layerBytes: Buffer | null = null;
+              if (fs.existsSync(layerPath)) {
+                const cachedBytes = fs.readFileSync(layerPath);
+                const cachedCheck = validateCartoonAssetBuffer(cachedBytes, 'png');
+                if (cachedCheck.ok && cachedCheck.width && cachedCheck.height &&
+                    (layer === 'sky' || hasTransparentPngPixels(cachedBytes))) layerBytes = cachedBytes;
+              }
+              if (!layerBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+                const restoredLayer = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
+                  kind: 'environment_layer',
+                  prompt: layerPrompt,
+                  environmentType: envType,
+                  timeOfDay,
+                  weather,
+                });
+                if (restoredLayer) {
+                  const restoredCheck = validateCartoonAssetBuffer(restoredLayer.data, 'png');
+                  if (restoredCheck.ok && restoredCheck.width && restoredCheck.height &&
+                      (layer === 'sky' || hasTransparentPngPixels(restoredLayer.data))) {
+                    layerBytes = restoredLayer.data;
+                    cacheHits++;
+                    cloudinaryReusedCount++;
+                  }
+                }
+              }
+              if (!layerBytes) {
+                const generatedLayer = await this.leonardoArtworkProvider.generate({
+                  requestId: `environment-${hash.slice(0, 16)}-${layer}`,
+                  kind: 'environment_layer',
+                  metadata: { sceneId: scene.id, environmentType: envType, timeOfDay, weather, layer },
+                  prompt: layerPrompt,
+                  negativePrompt: 'characters, people, text, lettering, watermark, logo, collage, frame, 3D, photorealism, wrong depth plane',
+                  width: 1536,
+                  height: 864,
+                });
+                const generatedCheck = validateCartoonAssetBuffer(generatedLayer.data, 'png');
+                if (!generatedCheck.ok || !generatedCheck.width || !generatedCheck.height ||
+                    (layer !== 'sky' && !hasTransparentPngPixels(generatedLayer.data))) {
+                  throw new Error(`Generated environment layer ${layer} for scene ${scene.id} failed PNG/alpha validation.`);
+                }
+                layerBytes = generatedLayer.data;
+                generatedCount++;
+                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                  kind: 'environment_layer',
+                  data: layerBytes,
+                  checksumSha256: generatedLayer.sha256,
+                  width: generatedCheck.width,
+                  height: generatedCheck.height,
+                  prompt: layerPrompt,
+                  environmentType: envType,
+                  timeOfDay,
+                  weather,
+                  tags: ['frameforge', '2d-cartoon', 'environment-layer', envType, layer],
+                  metadata: { sceneId: scene.id, layer, sourceProvider: generatedLayer.providerId, modelId: generatedLayer.modelId },
+                });
+                if (saved.uploaded) cloudinaryUploadedCount++;
+                if (saved.reused) cloudinaryReusedCount++;
+              }
+              fs.mkdirSync(environmentDir, { recursive: true });
+              if (!fs.existsSync(layerPath)) {
+                const temp = `${layerPath}.${process.pid}.tmp`;
+                fs.writeFileSync(temp, layerBytes);
+                fs.renameSync(temp, layerPath);
+              }
+              manifest.layers[layer] = layerPath;
+            }
+          }
           fs.mkdirSync(path.dirname(marker), { recursive: true });
           fs.writeFileSync(marker, JSON.stringify(manifest));
           generatedCount++;
@@ -852,6 +939,36 @@ export class CartoonAssetPipeline {
                 }
               }
             } catch { cloudinaryFailedCount++; }
+          }
+          if (!propBytes && this.leonardoArtworkProvider?.getConfiguration().configured) {
+            const generatedProp = await this.leonardoArtworkProvider.generate({
+              requestId: `prop-${identity.slice(0, 24)}`,
+              kind: 'story_prop',
+              metadata: { sceneId: scene.id, propId: prop.id, propKind: prop.kind, state: prop.state ?? 'default' },
+              prompt,
+              negativePrompt: 'background, floor, cast shadow, cropped object, multiple objects, text, lettering, watermark, logo, 3D, photorealism',
+              width: 768,
+              height: 768,
+            });
+            const generatedPropCheck = validateCartoonAssetBuffer(generatedProp.data, 'png');
+            if (!generatedPropCheck.ok || !generatedPropCheck.width || !generatedPropCheck.height ||
+                !hasTransparentPngPixels(generatedProp.data)) {
+              throw new Error(`Generated prop artwork ${prop.kind} failed PNG/transparent-alpha validation.`);
+            }
+            propBytes = generatedProp.data;
+            generatedCount++;
+            const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+              kind: 'story_prop',
+              data: propBytes,
+              checksumSha256: generatedProp.sha256,
+              width: generatedPropCheck.width,
+              height: generatedPropCheck.height,
+              prompt,
+              tags: ['frameforge', '2d-cartoon', 'story-prop', prop.kind],
+              metadata: { sceneId: scene.id, propId: prop.id, propKind: prop.kind, sourceProvider: generatedProp.providerId, modelId: generatedProp.modelId },
+            });
+            if (saved.uploaded) cloudinaryUploadedCount++;
+            if (saved.reused) cloudinaryReusedCount++;
           }
           if (!propBytes) throw new Error(`Hosted raster prop artwork is unavailable for scene ${scene.id}, prop ${prop.id}; no approved provider has produced it.`);
           fs.mkdirSync(path.dirname(rasterPath), { recursive: true });
