@@ -12,7 +12,21 @@ test('U1.6 Lite is disabled without explicit opt-in and zero-cost confirmation',
  const p=new SenseNovaU16LiteArtworkProvider({apiKey:'test'});
  await assert.rejects(p.generate(request),(e:unknown)=>e instanceof SenseNovaU16LiteArtworkProviderError&&e.code==='not_configured');
 });
-test('U1.6 Lite uses international endpoint and exactly one image',async()=>{
+test('U1.6 Lite advertises no reference conditioning and no transparent-background guarantee',()=>{
+ const p=new SenseNovaU16LiteArtworkProvider({apiKey:'test',enabled:true,zeroCostConfirmed:true});
+ assert.deepEqual(p.getCapabilities(),{referenceImageConditioning:false,transparentBackground:false});
+ assert.equal(p.getConfiguration().transparentBackground,false);
+});
+test('U1.6 Lite blocks alpha-required requests before making a network call',async()=>{
+ const original=globalThis.fetch; let calls=0;
+ globalThis.fetch=(async()=>{calls++;return new Response('{}',{status:200});}) as typeof fetch;
+ try {
+  const p=new SenseNovaU16LiteArtworkProvider({apiKey:'test',enabled:true,zeroCostConfirmed:true});
+  await assert.rejects(p.generate({...request,requiresTransparentBackground:true}),(e:unknown)=>e instanceof SenseNovaU16LiteArtworkProviderError&&e.code==='invalid_request');
+  assert.equal(calls,0);
+ } finally {globalThis.fetch=original;}
+});
+test('U1.6 Lite uses international endpoint and exactly one image for opaque artwork',async()=>{
  const original=globalThis.fetch; let url=''; let body:any;
  globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{url=String(input);body=JSON.parse(String(init?.body));return new Response(JSON.stringify({data:[{b64_json:png().toString('base64')}]}),{status:200});}) as typeof fetch;
  try {
