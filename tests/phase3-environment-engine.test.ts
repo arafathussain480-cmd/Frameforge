@@ -415,6 +415,16 @@ async function main() {
       secondMs = Number((performance.now() - tRun2).toFixed(2));
       assert.equal(res2.cacheHits, 2, 'Second run must hit cache for both character & environment packs');
       assert.equal(res2.generatedCount, 0);
+
+      // A partial cached manifest must be treated as a cache miss and rebuilt.
+      const envHash = computeEnvironmentPackHash({ environmentType: 'mountain', timeOfDay: 'afternoon', weather: 'fog' });
+      const envMarker = path.join(tmpDir, 'environments', 'mountain', envHash, 'pack.json');
+      fs.writeFileSync(envMarker, JSON.stringify({ packId: 'broken-cache', layers: { sky: path.join(tmpDir, 'missing-sky.svg') } }));
+      const res3 = await pipeline.prepareEpisodeAssets(ep);
+      assert.equal(res3.generatedCount, 1, 'Incomplete environment cache must be rebuilt');
+      assert.equal(res3.cacheHits, 1, 'Valid character cache should remain reusable');
+      const rebuiltManifest = JSON.parse(fs.readFileSync(envMarker, 'utf8'));
+      assert.deepEqual(Object.keys(rebuiltManifest.layers).sort(), ['far', 'foreground', 'ground', 'mid', 'sky']);
     } finally {
       if (savedEnv.CF_ACCOUNT_ID !== undefined) process.env.CLOUDFLARE_ACCOUNT_ID = savedEnv.CF_ACCOUNT_ID;
       if (savedEnv.CF_TOKEN !== undefined) process.env.CLOUDFLARE_API_TOKEN = savedEnv.CF_TOKEN;
