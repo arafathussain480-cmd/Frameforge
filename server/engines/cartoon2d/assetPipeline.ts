@@ -361,6 +361,8 @@ export class CartoonAssetPipeline {
           const generated = await this.leonardoArtworkProvider.generate({
             requestId: 'character-' + hash.slice(0, 32),
             kind: 'character_reference',
+            characterIdentityKey: hash,
+            metadata: { characterId: character.id, characterName: character.name },
             prompt: prompt + ' The final output must be a clean isolated character cutout with a genuinely transparent alpha channel.',
             negativePrompt: '3D, photorealistic, multiple people, cropped body, extra limbs, malformed hands, text, logo, watermark, busy background, solid background',
             width: 1024,
