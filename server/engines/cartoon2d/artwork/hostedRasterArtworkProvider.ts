@@ -50,8 +50,6 @@ export interface HostedRasterArtworkResult {
   width: number;
   height: number;
   sha256: string;
-  /** Provider-reported cost; production cartoon policy accepts only zero. */
-  costUsd: 0;
 }
 
 export interface HostedRasterArtworkProvider<
