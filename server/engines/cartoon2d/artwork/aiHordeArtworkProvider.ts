@@ -183,7 +183,9 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
     }
 
     const payload: Record<string, unknown> = {
-      prompt: input.prompt.trim(),
+      prompt: input.negativePrompt?.trim()
+        ? `${input.prompt.trim()}###${input.negativePrompt.trim()}`
+        : input.prompt.trim(),
       params: {
         width,
         height,
