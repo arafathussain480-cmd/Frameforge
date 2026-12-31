@@ -13,7 +13,7 @@ on:
       - "tests/character-artwork-library.test.ts"
       - ".github/workflows/sdxl-strict-cartoon-gate.yml"
   pull_request:
-    branches: [main]
+    branches: [main, feat/cloudflare-leonardo-artwork]
     paths:
       - "server/engines/cartoon2d/artwork/**"
       - "server/engines/cartoon2d/assetPipeline.ts"
