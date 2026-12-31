@@ -36,11 +36,12 @@ export class SenseNovaU16LiteArtworkProvider implements HostedRasterArtworkProvi
     this.zeroCostConfirmed=options.zeroCostConfirmed??process.env.SENSENOVA_U16_LITE_ZERO_COST_CONFIRMED==='true';
     this.timeoutMs=Math.max(10000,Math.min(180000,options.timeoutMs??90000));
   }
-  getCapabilities(){return {referenceImageConditioning:false as const};}
-  getConfiguration(){return {configured:Boolean(this.apiKey&&this.enabled&&this.zeroCostConfirmed),credentialsPresent:Boolean(this.apiKey),enabled:this.enabled,zeroCostConfirmed:this.zeroCostConfirmed,providerId:'sensenova-u1.6-lite' as const,modelId:MODEL_ID,referenceImageConditioning:false as const,paidFallbackEnabled:false as const,quotaPolicy:'explicit-zero-cost-opt-in; stop-on-quota; no-paid-fallback' as const};}
+  getCapabilities(){return {referenceImageConditioning:false as const,transparentBackground:false as const};}
+  getConfiguration(){return {configured:Boolean(this.apiKey&&this.enabled&&this.zeroCostConfirmed),credentialsPresent:Boolean(this.apiKey),enabled:this.enabled,zeroCostConfirmed:this.zeroCostConfirmed,providerId:'sensenova-u1.6-lite' as const,modelId:MODEL_ID,referenceImageConditioning:false as const,transparentBackground:false as const,paidFallbackEnabled:false as const,quotaPolicy:'explicit-zero-cost-opt-in; stop-on-quota; no-paid-fallback' as const};}
   async generate(input: HostedRasterArtworkRequest): Promise<HostedRasterArtworkResult> {
     if(!this.apiKey||!this.enabled||!this.zeroCostConfirmed) throw new SenseNovaU16LiteArtworkProviderError('U1.6 Lite is disabled until key, explicit enable, and zero-cost confirmation are present.','not_configured');
     if(!input.requestId?.trim()||!input.prompt?.trim()||input.prompt.length>12000) throw new SenseNovaU16LiteArtworkProviderError('A requestId and prompt of 1–12000 characters are required.','invalid_request');
+    if(input.requiresTransparentBackground) throw new SenseNovaU16LiteArtworkProviderError('U1.6 Lite does not advertise or guarantee genuine transparent-background output; alpha-required request blocked before API call.','invalid_request');
     if(input.referenceImageUrl) throw new SenseNovaU16LiteArtworkProviderError('U1.6 Lite reference-image conditioning is not verified; request blocked.','invalid_request');
     const width=input.width??1024,height=input.height??1024;
     if(!Number.isInteger(width)||!Number.isInteger(height)||width<256||height<256||width>4096||height>4096) throw new SenseNovaU16LiteArtworkProviderError('Image dimensions must be integers from 256 to 4096.','invalid_request');
