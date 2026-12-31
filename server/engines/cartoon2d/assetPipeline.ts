@@ -1001,12 +1001,93 @@ export class CartoonAssetPipeline {
       propAssetsByScene[scene.id] = {};
       for (const prop of sceneProps) {
         const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
-        const existed = fs.existsSync(expectedPath);
         const materialized = materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
-        const rasterizedPropPath = rasterizeSvgAsset(materialized.filePath, this.requireRasterized);
-        prop.assetUrl = rasterizedPropPath;
-        propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: rasterizedPropPath };
-        if (existed) propsCacheHits++;
+        let finalPropPath = materialized.filePath;
+        if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+          // Strict cartoon mode accepts only generated/previously cached PNG props.
+          // It never converts the procedural SVG prop into a production artwork fallback.
+          const rasterPath = expectedPath.replace(/\\.svg$/i, '.png');
+          const prompt = [
+            'Create one polished, highly detailed, hand-painted 2D animated film prop as a clean isolated object.',
+            `Object: ${prop.kind}; visual state: ${prop.state ?? 'default'}; requested color: ${prop.tintHex ?? 'natural material colors'}.`,
+            'Authentic Bangladeshi family-animation art direction, rich material texture, expressive cinematic lighting, clean readable silhouette, centered full object, transparent background, no characters, no text, no labels, no watermark, not 3D, not photorealistic.',
+          ].join(' ').slice(0, 11500);
+          const identity = crypto.createHash('sha256').update(prompt).digest('hex');
+          let propBytes: Buffer | null = null;
+          if (fs.existsSync(rasterPath)) {
+            try {
+              const cached = fs.readFileSync(rasterPath);
+              const check = validateCartoonAssetBuffer(cached, 'png');
+              if (check.ok && check.width && check.height && hasTransparentPngPixels(cached)) propBytes = cached;
+            } catch { /* Rebuild invalid cached raster artwork. */ }
+          }
+          if (!propBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+            try {
+              const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, { kind: 'story_prop', prompt });
+              if (restored && hasTransparentPngPixels(restored.data)) {
+                const check = validateCartoonAssetBuffer(restored.data, 'png');
+                if (check.ok && check.width && check.height) {
+                  propBytes = restored.data;
+                  cacheHits++;
+                  cloudinaryReusedCount++;
+                }
+              }
+            } catch { cloudinaryFailedCount++; }
+          }
+          if (!propBytes) {
+            if (!this.sdxlArtworkProvider?.getConfiguration().configured) {
+              throw new Error(`Required SDXL raster prop artwork is unavailable for scene ${scene.id}, prop ${prop.id}. Refusing SVG fallback.`);
+            }
+            const generated = await this.sdxlArtworkProvider.generate({
+              requestId: `prop-${identity.slice(0, 32)}`,
+              kind: 'story_prop',
+              prompt,
+              negativePrompt: 'multiple objects, cropped object, opaque background, characters, scenery, text, watermark, 3D, photorealistic, low detail',
+              width: 512,
+              height: 512,
+              sceneId: scene.id,
+            });
+            const response = await fetch(generated.imageUrl, { signal: AbortSignal.timeout(60000) });
+            if (!response.ok) throw new Error(`SDXL prop image download failed with HTTP ${response.status}`);
+            propBytes = Buffer.from(await response.arrayBuffer());
+            const check = validateCartoonAssetBuffer(propBytes, 'png');
+            if (!check.ok || !check.width || !check.height || propBytes.length > 10 * 1024 * 1024 ||
+                !hasTransparentPngPixels(propBytes)) {
+              throw new Error(`SDXL prop ${prop.id} failed transparent PNG validation.`);
+            }
+            generatedCount++;
+            if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+              try {
+                const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                  kind: 'story_prop',
+                  data: propBytes,
+                  checksumSha256: crypto.createHash('sha256').update(propBytes).digest('hex'),
+                  width: check.width,
+                  height: check.height,
+                  prompt,
+                  tags: ['frameforge', 'sdxl', '2d-cartoon', 'story-prop', prop.kind],
+                  metadata: { sceneId: scene.id, propId: prop.id, propKind: prop.kind, requestId: generated.requestId, seed: generated.seed, model: generated.model },
+                });
+                if (saved.ok) {
+                  if (saved.uploaded) cloudinaryUploadedCount++;
+                  if (saved.reused) cloudinaryReusedCount++;
+                } else cloudinaryFailedCount++;
+              } catch { cloudinaryFailedCount++; }
+            }
+          }
+          fs.mkdirSync(path.dirname(rasterPath), { recursive: true });
+          if (!fs.existsSync(rasterPath)) {
+            const temp = `${rasterPath}.${process.pid}.tmp`;
+            fs.writeFileSync(temp, propBytes);
+            fs.renameSync(temp, rasterPath);
+          }
+          finalPropPath = rasterPath;
+        } else {
+          finalPropPath = rasterizeSvgAsset(materialized.filePath, this.requireRasterized);
+        }
+        prop.assetUrl = finalPropPath;
+        propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: finalPropPath };
+        if (fs.existsSync(finalPropPath) && finalPropPath.endsWith('.png')) propsCacheHits++;
         else propsGeneratedCount++;
       }
     }
