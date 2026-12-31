@@ -42,6 +42,13 @@ test('Cloudflare adapter rejects reference URLs rather than silently ignoring id
   );
 });
 
+test('Cloudflare adapter never auto-falls back between billable models', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts', 'utf8');
+  assert.match(source, /Never auto-fallback to Lucid/);
+  assert.match(source, /return this\.runModel\(this\.primaryModel, input\)/);
+  assert.doesNotMatch(source, /runModel\(this\.fallbackModel/);
+});
+
 test('production orchestration does not construct or configure an SDXL/GPU artwork worker', () => {
   const source = fs.readFileSync('server/orchestration/pipelineEngine.ts', 'utf8');
   assert.doesNotMatch(source, /SdxlArtworkProvider|SDXL_WORKER_URL|SDXL_WORKER_TOKEN|sdxlArtworkProvider/);
