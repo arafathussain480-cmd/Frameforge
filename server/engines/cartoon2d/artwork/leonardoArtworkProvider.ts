@@ -25,7 +25,6 @@ export interface LeonardoArtworkResult extends HostedRasterArtworkResult {
   status: 'completed';
   providerId: 'cloudflare-workers-ai';
   modelId: LeonardoArtworkModel;
-  costUsd: 0;
   provider: 'cloudflare-workers-ai';
   model: LeonardoArtworkModel;
   requestId: string;
@@ -199,7 +198,6 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
         providerId: 'cloudflare-workers-ai',
         model,
         modelId: model,
-        costUsd: 0,
         requestId: input.requestId,
         data: bytes,
         contentType: info.contentType,
