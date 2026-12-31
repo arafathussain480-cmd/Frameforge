@@ -52,3 +52,21 @@ test('Rig V2 artwork policy is provider-neutral and fail-closed by default', () 
   assert.match(source, /REQUIRE_HOSTED_RASTER_ARTWORK/);
   assert.doesNotMatch(source, /REQUIRE_SDXL_ARTWORK/);
 });
+
+
+test('cartoon asset pipeline contains no SDXL or GPU worker implementation', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/assetPipeline.ts', 'utf8');
+  assert.doesNotMatch(source, /SDXL|sdxl|SdxlArtworkProvider|ComfyUI|Colab|GPU worker/i);
+  assert.doesNotMatch(source, /sdxlArtworkProvider/);
+});
+
+test('legacy SDXL provider module is deleted', () => {
+  assert.equal(fs.existsSync('server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts'), false);
+});
+
+test('missing hosted raster assets fail closed without legacy artwork fallback', () => {
+  const source = fs.readFileSync('server/engines/cartoon2d/assetPipeline.ts', 'utf8');
+  assert.match(source, /REQUIRE_HOSTED_RASTER_ARTWORK/);
+  assert.match(source, /Hosted raster environment artwork is unavailable/);
+  assert.match(source, /Hosted raster prop artwork is unavailable/);
+});
