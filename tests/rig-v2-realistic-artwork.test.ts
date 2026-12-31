@@ -77,6 +77,10 @@ function makeScene(): SceneSpec {
 }
 
 async function main() {
+  // This is a renderer/rig compatibility fixture, not a production artwork run.
+  // Production remains strict-by-default; strict-raster-artwork.test.ts verifies that gate.
+  const previousHostedRasterPolicy = process.env.REQUIRE_HOSTED_RASTER_ARTWORK;
+  process.env.REQUIRE_HOSTED_RASTER_ARTWORK = 'false';
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'frameforge-realistic-art-'));
   try {
     const character = makeCharacter();
@@ -225,6 +229,8 @@ async function main() {
     assert.equal(second.cacheHits, 2);
     console.log('PASS: detailed character parts, 8 unique visemes, 4 views, five connected village planes, prop assets and Synfig XML integration.');
   } finally {
+    if (previousHostedRasterPolicy === undefined) delete process.env.REQUIRE_HOSTED_RASTER_ARTWORK;
+    else process.env.REQUIRE_HOSTED_RASTER_ARTWORK = previousHostedRasterPolicy;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
