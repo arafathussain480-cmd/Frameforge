@@ -7,6 +7,8 @@ on:
       - "server/engines/cartoon2d/artwork/**"
       - "server/engines/cartoon2d/environments/environmentArtworkPrompt.ts"
       - "tests/environment-artwork-prompt.test.ts"
+      - "server/engines/cartoon2d/environments/environmentArtworkPrompt.ts"
+      - "tests/environment-artwork-prompt.test.ts"
       - "server/engines/cartoon2d/assetPipeline.ts"
       - "server/engines/cartoon2d/rigCompiler.ts"
       - "server/engines/cartoon2d/rigs/rig-v2/**"
@@ -18,6 +20,8 @@ on:
     branches: [main, feat/cloudflare-leonardo-artwork]
     paths:
       - "server/engines/cartoon2d/artwork/**"
+      - "server/engines/cartoon2d/environments/environmentArtworkPrompt.ts"
+      - "tests/environment-artwork-prompt.test.ts"
       - "server/engines/cartoon2d/assetPipeline.ts"
       - "server/engines/cartoon2d/rigCompiler.ts"
       - "server/engines/cartoon2d/rigs/rig-v2/**"
