@@ -8,7 +8,7 @@ on:
         description: "Frameforge job ID"
         required: true
       manifest_url:
-        description: "Optional HTTPS URL to an episode manifest JSON (omit to use the small 3-second, one-character SDXL pilot)"
+        description: "Optional HTTPS URL to an episode manifest JSON (omit to use the small 3-second development manifest)"
         required: false
         default: ""
       require_tts:
@@ -81,8 +81,8 @@ jobs:
           {
             "schemaVersion": 1,
             "rigCompilerVersion": "synfig-rig-v2",
-            "id": "sdxl_single_scene_pilot",
-            "title": "FrameForge SDXL Single-Character Pilot",
+            "id": "hosted_raster_single_scene_development",
+            "title": "FrameForge Hosted Raster Development Scene",
             "width": 640,
             "height": 360,
             "fps": 24,
@@ -165,10 +165,7 @@ jobs:
           MEDIA_STORAGE_PROVIDER: cloudinary
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PERSISTENCE_BACKEND: ${{ secrets.DATABASE_URL != '' && 'postgres' || 'file' }}
-          SDXL_WORKER_URL: ${{ secrets.SDXL_WORKER_URL }}
-          SDXL_WORKER_TOKEN: ${{ secrets.SDXL_WORKER_TOKEN }}
-          SDXL_WORKER_TIMEOUT_MS: '900000'
-          REQUIRE_SDXL_ARTWORK: 'true'
+          REQUIRE_HOSTED_RASTER_ARTWORK: 'true'
           REQUIRE_TTS: ${{ inputs.require_tts }}
           AUDIO_CACHE_DIR: out/audio-cache
           SCENE_CACHE_DIR: out/scene-cache
