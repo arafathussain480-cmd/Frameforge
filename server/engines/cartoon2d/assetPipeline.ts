@@ -312,11 +312,19 @@ export class CartoonAssetPipeline {
           // Keep the existing hosted raster compatibility path available; no provider is enabled by default.
         }
       }
+      if (fullBodyReady && !fullBodyReferenceUrl) {
+        const localReference = fs.readFileSync(fullBodyPath);
+        // SenseNova accepts an image data URL when Cloudinary persistence is unavailable.
+        if (localReference.length <= 5 * 1024 * 1024) {
+          fullBodyReferenceUrl = `data:image/png;base64,${localReference.toString('base64')}`;
+        }
+      }
       if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
         const fullBodyBytes = fullBodyReady && fs.existsSync(fullBodyPath) ? fs.readFileSync(fullBodyPath) : null;
-        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) ||
-            !fullBodyReferenceUrl || !/^https:\/\//i.test(fullBodyReferenceUrl)) {
-          throw new Error(`A verified transparent hosted-raster master reference is required a verified transparent full-body PNG and HTTPS identity reference for ${character.id}. Refusing unconditioned character-part generation.`);
+        const validReference = Boolean(fullBodyReferenceUrl &&
+          (/^https:\/\//i.test(fullBodyReferenceUrl) || /^data:image\/png;base64,/i.test(fullBodyReferenceUrl)));
+        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) || !validReference) {
+          throw new Error(`A verified transparent hosted-raster master reference is required for ${character.id}. Refusing unconditioned character-part generation.`);
         }
       }
       // Generate real, identity-conditioned articulated raster parts. Each part is
@@ -356,6 +364,43 @@ export class CartoonAssetPipeline {
             }
           } catch { cloudinaryFailedCount++; }
         }
+        if (!partBytes && fullBodyReferenceUrl && this.leonardoArtworkProvider?.getConfiguration().configured) {
+          const generatedPart = await this.leonardoArtworkProvider.generate({
+            requestId: `character-part-${hash.slice(0, 16)}-${part}`,
+            kind: 'character_part',
+            characterIdentityKey: hash,
+            referenceImageUrl: fullBodyReferenceUrl,
+            metadata: { characterId: character.id, bodyPart: part, view: 'three_quarter' },
+            prompt: `${partPrompt} Use the supplied master image as the strict identity reference. Extract only the requested articulated component; preserve its exact colors, costume details, proportions and painted finish. Transparent alpha is mandatory.`,
+            negativePrompt: 'different character, changed costume, extra body parts, background, shadow, text, watermark, 3D, photorealistic',
+            width: 768,
+            height: 768,
+          });
+          const generatedCheck = validateCartoonAssetBuffer(generatedPart.data, 'png');
+          if (!generatedCheck.ok || !generatedCheck.width || !generatedCheck.height ||
+              !hasTransparentPngPixels(generatedPart.data) || generatedPart.data.length > 10 * 1024 * 1024) {
+            throw new Error(`Reference-conditioned character part ${part} failed PNG/alpha validation for ${character.id}.`);
+          }
+          fs.mkdirSync(partDir, { recursive: true });
+          const temp = `${partPath}.${process.pid}.generated.tmp`;
+          fs.writeFileSync(temp, generatedPart.data);
+          fs.renameSync(temp, partPath);
+          partBytes = generatedPart.data;
+          generatedCount++;
+          const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+            kind: 'character_part',
+            data: partBytes,
+            checksumSha256: generatedPart.sha256,
+            width: generatedCheck.width,
+            height: generatedCheck.height,
+            prompt: partPrompt,
+            characterIdentityKey: hash,
+            tags: ['frameforge', '2d-cartoon', 'character-part', 'reference-conditioned', part],
+            metadata: { characterId: character.id, bodyPart: part, view: 'three_quarter', sourceProvider: generatedPart.providerId, modelId: generatedPart.modelId },
+          });
+          if (saved.uploaded) cloudinaryUploadedCount++;
+          if (saved.reused) cloudinaryReusedCount++;
+        }
         if (partBytes) partUrls[part] = partPath;
       }
 
@@ -380,8 +425,39 @@ export class CartoonAssetPipeline {
         const missingBeforeReference = CHARACTER_BODY_PARTS.filter((part) =>
           !isValidCachedPart(path.join(viewPartDir, `${part}.png`)),
         );
-        if (missingBeforeReference.length) {
-          if (missingBeforeReference.length && process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') throw new Error(`Hosted raster character view ${view} is unavailable for ${character.id}; no verified reference-conditioned provider is configured.`);
+        const viewReferencePath = path.join(characterDir, 'views', view, 'full-body-reference.png');
+        let viewReferenceUrl = fullBodyReferenceUrl;
+        if (missingBeforeReference.length && this.leonardoArtworkProvider?.getConfiguration().configured && fullBodyReferenceUrl) {
+          let viewReferenceBytes: Buffer | null = null;
+          if (fs.existsSync(viewReferencePath)) {
+            const cachedReference = fs.readFileSync(viewReferencePath);
+            if (validateCartoonAssetBuffer(cachedReference, 'png').ok && hasTransparentPngPixels(cachedReference)) viewReferenceBytes = cachedReference;
+          }
+          if (!viewReferenceBytes) {
+            const viewPrompt = buildCharacterViewReferencePrompt(character, view);
+            const generatedView = await this.leonardoArtworkProvider.generate({
+              requestId: `character-view-${hash.slice(0, 16)}-${view}`,
+              kind: 'character_pose',
+              characterIdentityKey: hash,
+              referenceImageUrl: fullBodyReferenceUrl,
+              metadata: { characterId: character.id, view },
+              prompt: `${viewPrompt} Use the supplied master image as the exact identity reference. Change only the camera angle. Transparent alpha is mandatory.`,
+              negativePrompt: 'different person, changed costume, multiple people, scenery, floor, shadow, text, watermark, 3D, photorealistic',
+              width: 768,
+              height: 1024,
+            });
+            const viewCheck = validateCartoonAssetBuffer(generatedView.data, 'png');
+            if (!viewCheck.ok || !viewCheck.width || !viewCheck.height || !hasTransparentPngPixels(generatedView.data)) {
+              throw new Error(`Reference-conditioned ${view} turnaround failed PNG/alpha validation for ${character.id}.`);
+            }
+            viewReferenceBytes = generatedView.data;
+            fs.mkdirSync(path.dirname(viewReferencePath), { recursive: true });
+            const temp = `${viewReferencePath}.${process.pid}.tmp`;
+            fs.writeFileSync(temp, viewReferenceBytes);
+            fs.renameSync(temp, viewReferencePath);
+            generatedCount++;
+          }
+          viewReferenceUrl = `data:image/png;base64,${viewReferenceBytes.toString('base64')}`;
         }
         for (const part of CHARACTER_BODY_PARTS) {
           const partPath = path.join(viewPartDir, `${part}.png`);
@@ -389,7 +465,33 @@ export class CartoonAssetPipeline {
             viewAssets[part] = partPath;
             continue;
           }
-          if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') throw new Error(`Hosted raster character view part ${view}/${part} is unavailable for ${character.id}; no verified reference-conditioned provider is configured.`);
+          if (viewReferenceUrl && this.leonardoArtworkProvider?.getConfiguration().configured) {
+            const viewPartPrompt = buildCharacterPartPrompt(character, part, view);
+            const generatedViewPart = await this.leonardoArtworkProvider.generate({
+              requestId: `character-view-part-${hash.slice(0, 16)}-${view}-${part}`,
+              kind: 'character_part',
+              characterIdentityKey: hash,
+              referenceImageUrl: viewReferenceUrl,
+              metadata: { characterId: character.id, bodyPart: part, view },
+              prompt: `${viewPartPrompt} Use the supplied turnaround image as the only source of identity and perspective. Transparent alpha is mandatory.`,
+              negativePrompt: 'wrong camera angle, changed character, duplicate limbs, other body parts, scenery, text, watermark, 3D, photorealistic',
+              width: 768,
+              height: 768,
+            });
+            const viewPartCheck = validateCartoonAssetBuffer(generatedViewPart.data, 'png');
+            if (!viewPartCheck.ok || !viewPartCheck.width || !viewPartCheck.height || !hasTransparentPngPixels(generatedViewPart.data)) {
+              throw new Error(`Reference-conditioned ${view}/${part} failed PNG/alpha validation for ${character.id}.`);
+            }
+            fs.mkdirSync(viewPartDir, { recursive: true });
+            const temp = `${partPath}.${process.pid}.tmp`;
+            fs.writeFileSync(temp, generatedViewPart.data);
+            fs.renameSync(temp, partPath);
+            generatedCount++;
+          }
+          if (isValidCachedPart(partPath)) viewAssets[part] = partPath;
+          else if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
+            throw new Error(`Hosted raster character view part ${view}/${part} is unavailable for ${character.id}; no verified reference-conditioned provider completed it.`);
+          }
         }
         viewPartUrls[view] = viewAssets;
         if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
@@ -436,6 +538,40 @@ export class CartoonAssetPipeline {
               }
             }
           } catch { cloudinaryFailedCount++; }
+        }
+        if (!bytes && fullBodyReferenceUrl && this.leonardoArtworkProvider?.getConfiguration().configured) {
+          const generatedFace = await this.leonardoArtworkProvider.generate({
+            requestId,
+            kind: 'character_expression',
+            characterIdentityKey: hash,
+            referenceImageUrl: fullBodyReferenceUrl,
+            metadata: Object.fromEntries(Object.entries(metadata).filter((entry): entry is [string, string | number | boolean] =>
+              typeof entry[1] === 'string' || typeof entry[1] === 'number' || typeof entry[1] === 'boolean')),
+            prompt: `${prompt} Use the supplied master image as the exact identity reference. Preserve facial design and produce only this isolated overlay with transparent alpha.`,
+            negativePrompt: 'different face, changed skin tone, full head, background, text, watermark, 3D, photorealistic',
+            width: 512,
+            height: 512,
+          });
+          const generatedFaceCheck = validateCartoonAssetBuffer(generatedFace.data, 'png');
+          if (!generatedFaceCheck.ok || !generatedFaceCheck.width || !generatedFaceCheck.height ||
+              !hasTransparentPngPixels(generatedFace.data)) {
+            throw new Error(`Reference-conditioned facial asset ${assetKey} failed PNG/alpha validation for ${character.id}.`);
+          }
+          bytes = generatedFace.data;
+          generatedCount++;
+          const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+            kind: 'character_expression',
+            data: bytes,
+            checksumSha256: generatedFace.sha256,
+            width: generatedFaceCheck.width,
+            height: generatedFaceCheck.height,
+            prompt,
+            characterIdentityKey: hash,
+            tags: ['frameforge', '2d-cartoon', 'character-face', 'reference-conditioned', assetKey],
+            metadata: { characterId: character.id, assetKey, sourceProvider: generatedFace.providerId, modelId: generatedFace.modelId },
+          });
+          if (saved.uploaded) cloudinaryUploadedCount++;
+          if (saved.reused) cloudinaryReusedCount++;
         }
         if (!bytes) return null;
         fs.mkdirSync(faceAssetDir, { recursive: true });
