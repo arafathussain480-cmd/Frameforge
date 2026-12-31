@@ -77,7 +77,6 @@ import { CartoonAssetPipeline } from './server/engines/cartoon2d/assetPipeline.t
 import { planEpisodeAnimalInteractions } from './server/engines/cartoon2d/animals/sceneActionPlanner.ts';
 import { rasterizeManifestAssetsToPng } from './server/engines/cartoon2d/svgRasterizer.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
-import { SdxlArtworkProvider } from './server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 (async () => {
   const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
@@ -96,38 +95,15 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
         console.log('Phase G planned ' + animalPlan.animalCount + ' animal(s) for v2 episode.');
       }
     }
-    // Free-first artwork providers: SDXL is self-hosted only; no paid/FLUX fallback.
+    // Hosted raster artwork only. No self-hosted legacy artwork worker or paid fallback.
     const cloudinary = new CloudinaryStorageAdapter();
     const cloudinaryReady = cloudinary.getConfiguration().configured;
-    const sdxlProvider = new SdxlArtworkProvider({
-      baseUrl: process.env.SDXL_WORKER_URL,
-      apiToken: process.env.SDXL_WORKER_TOKEN,
-      timeoutMs: Number(process.env.SDXL_WORKER_TIMEOUT_MS || 900000),
-    });
-    const sdxlReady = sdxlProvider.getConfiguration().configured;
-    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlReady) {
-      throw new Error('SDXL artwork is required for this v2 render, but SDXL_WORKER_URL or SDXL_WORKER_TOKEN is missing/invalid. Refusing SVG/procedural fallback.');
-    }
-    if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-      // Fail before any artwork generation if the temporary GPU worker is asleep or unhealthy.
-      const health = await sdxlProvider.checkHealth();
-      if (!health.compatible) {
-        throw new Error('SDXL worker is outdated or missing CPU background removal. Update Kaggle worker from FrameForge main (cutout-rgba-v2), restart app.py, then retry. No artwork generation was started.');
-      }
-      if (!health.ready) {
-        throw new Error('SDXL worker is configured but not READY. No artwork generation was started; enable the Kaggle GPU worker and retry.');
-      }
-      console.log('SDXL preflight READY: build=' + (health.workerBuild || 'unknown') + ', ' +
-        (health.gpu || 'GPU details unavailable') +
-        (health.vramMb ? ', VRAM=' + health.vramMb + 'MB' : ''));
-    }
-    console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
+    console.log('Artwork providers: Cloudinary cache=' + cloudinaryReady + ', hosted generation requires an explicitly approved provider, paidFallback=false, FLUX=false');
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
       cloudinary: cloudinaryReady ? cloudinary : undefined,
       syncCloudinary: cloudinaryReady,
       enableOptionalFlux: false,
-      sdxlArtworkProvider: sdxlReady ? sdxlProvider : undefined,
     });
     const prepared = await assetPipeline.prepareEpisodeAssets(manifest);
     for (const character of manifest.characters) {
