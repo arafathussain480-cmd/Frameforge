@@ -46,7 +46,7 @@ jobs:
 
       - name: Run exactly one U1 Fast image request
         env:
-          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_U1_FAST_API_KEY }}
           SENSENOVA_U1_FAST_BASE_URL: ${{ inputs.api_region == 'mainland_china' && 'https://token.sensenova.cn/v1' || 'https://token.sensenova.ai/v1' }}
           SENSENOVA_U1_FAST_ENABLE: 'true'
           SENSENOVA_U1_FAST_ZERO_COST_CONFIRMED: 'true'
