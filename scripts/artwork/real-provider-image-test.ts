@@ -55,7 +55,7 @@ async function main() {
       timeoutMs: 150_000,
     });
     try {
-      reports.push(await runProvider('sensenova-u1-5-lite', () => senseNova.generate({
+      reports.push(await runProvider('sensenova-u1-6-lite', () => senseNova.generate({
         requestId: `real-test-sensenova-${Date.now()}`,
         kind: 'environment_background',
         prompt,
@@ -63,11 +63,11 @@ async function main() {
         height: 512,
       })));
     } catch (error) {
-      reports.push({ provider: 'sensenova-u1-5-lite', result: 'FAIL', reason: error instanceof Error ? error.message : 'Unknown provider error' });
+      reports.push({ provider: 'sensenova-u1-6-lite', result: 'FAIL', reason: error instanceof Error ? error.message : 'Unknown provider error' });
     }
   } else {
     reports.push({
-      provider: 'sensenova-u1-5-lite',
+      provider: 'sensenova-u1-6-lite',
       result: 'BLOCKED',
       reason: !process.env.SENSENOVA_API_KEY?.trim()
         ? 'SENSENOVA_API_KEY repository secret is missing.'
@@ -95,7 +95,7 @@ async function main() {
 
   const report = {
     testedAt: new Date().toISOString(),
-    policy: 'one 512x512 image per provider; no paid fallback; SenseNova requires explicit free-tier confirmation',
+    policy: 'one 512x512 image per provider; no paid fallback; SenseNova U1.6 Lite requires explicit free-tier confirmation',
     reports,
   };
   fs.writeFileSync(path.join(outputDir, 'summary.json'), JSON.stringify(report, null, 2));
