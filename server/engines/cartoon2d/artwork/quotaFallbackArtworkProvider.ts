@@ -23,7 +23,7 @@ export class QuotaFallbackArtworkProvider implements HostedRasterArtworkProvider
   constructor(
     private readonly cloudflare: LeonardoArtworkProvider,
     private readonly aiHorde: AIHordeArtworkProvider,
-    private readonly senseNova: SenseNovaArtworkProvider,
+    private readonly senseNova: SenseNovaArtworkProvider = new SenseNovaArtworkProvider(),
   ) {}
 
   getCapabilities() {
