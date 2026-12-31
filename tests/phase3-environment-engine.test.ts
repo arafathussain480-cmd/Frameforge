@@ -11,6 +11,7 @@ import {
   computeEnvironmentPackHash,
   isIndoorEnvironmentType,
   materializeEnvironmentPack,
+  getPropAssetPath,
   materializePropAsset,
   resolveCharacterPropInteraction,
   resolveEnvironmentLayerAsset,
@@ -273,6 +274,43 @@ async function main() {
     assert.ok(interactXml.includes('Prop_door_1'), 'Non-held prop should remain in world plane');
     assert.ok(!interactXml.includes('desc="Prop_book_1"'), 'Held prop must not be duplicated in world plane');
     assert.ok(!interactXml.includes('desc="Prop_book_1_book"'), 'Held prop fallback rect must not be duplicated in world plane');
+    const greenTreePath = getPropAssetPath({
+      prop: { id: 'tree_green', kind: 'tree', positionX: 0, tintHex: '#16803C' },
+      cacheRootDir: tmpDir,
+    });
+    const redTreePath = getPropAssetPath({
+      prop: { id: 'tree_red', kind: 'tree', positionX: 0, tintHex: '#B91C1C' },
+      cacheRootDir: tmpDir,
+    });
+    assert.notEqual(greenTreePath, redTreePath, 'Different prop tints must never share a cached SVG path');
+
+    const closedDoor = materializePropAsset({
+      prop: { id: 'door_closed', kind: 'door', positionX: 0, state: 'closed' },
+      cacheRootDir: tmpDir,
+    });
+    const openDoor = materializePropAsset({
+      prop: { id: 'door_open', kind: 'door', positionX: 0, state: 'open' },
+      cacheRootDir: tmpDir,
+    });
+    assert.notEqual(closedDoor.filePath, openDoor.filePath, 'Door states must use separate cached assets');
+    const openDoorSvg = fs.readFileSync(openDoor.filePath, 'utf8');
+    assert.ok(openDoorSvg.includes('data-state="open"'));
+    assert.ok(openDoorSvg.includes('rotate(-62 128 56)'), 'Open door artwork must show the door leaf rotated');
+    assert.throws(
+      () => materializePropAsset({ kind: 'unknown_prop', cacheRootDir: tmpDir }),
+      /Unsupported environment prop kind/,
+      'Unknown prop kinds must fail clearly instead of silently rendering a generic placeholder',
+    );
+    const safeTint = materializePropAsset({
+      prop: { id: 'safe_tint', kind: 'chair', positionX: 0, tintHex: 'red\" onload=\"alert(1)' },
+      cacheRootDir: tmpDir,
+    });
+    assert.ok(fs.readFileSync(safeTint.filePath, 'utf8').includes('data-tint="#B77945"'), 'Invalid tint input must use a safe fallback');
+    const safeState = materializePropAsset({
+      prop: { id: 'safe_state', kind: 'door', positionX: 0, state: 'open" onload="alert(1)' as any },
+      cacheRootDir: tmpDir,
+    });
+    assert.ok(fs.readFileSync(safeState.filePath, 'utf8').includes('data-state="default"'), 'Invalid prop state must fall back safely');
     console.log('PASS 3: All 18 props validated & hold/sit/open_door character interactions wired without duplication');
     passed += 1;
 

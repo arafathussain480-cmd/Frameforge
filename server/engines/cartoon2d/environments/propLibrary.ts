@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { ALL_PROP_KINDS } from './environmentSchema.ts';
 import { deriveHighlightHex, deriveShadeHex } from '../rigs/rig-v2/characterRigSchema.ts';
-import type { EnvironmentPropSpec, SceneCharacterPlacement } from '../types.ts';
+import type { EnvironmentPropSpec, PropKind, SceneCharacterPlacement } from '../types.ts';
 
 export { ALL_PROP_KINDS };
 
@@ -46,7 +47,7 @@ export function getPropAnchor(kind: string): PropAnchorSpec {
   };
 }
 
-function buildPropDrawing(kind: string, tint: string): string {
+function buildPropDrawing(kind: string, tint: string, state: 'default' | 'open' | 'closed' = 'default'): string {
   const light = deriveHighlightHex(tint, 1.24);
   const dark = deriveShadeHex(tint, 0.72);
   const stroke = '#231F20';
@@ -63,12 +64,14 @@ function buildPropDrawing(kind: string, tint: string): string {
         + `<rect x="86" y="230" width="340" height="22" fill="${dark}"/>`
         + `<rect x="108" y="252" width="34" height="198" rx="6" fill="${dark}" stroke="${stroke}" stroke-width="10"/>`
         + `<rect x="370" y="252" width="34" height="198" rx="6" fill="${dark}" stroke="${stroke}" stroke-width="10"/>`;
-    case 'door':
+    case 'door': {
+      const openTransform = state === 'open' ? ' transform="rotate(-62 128 56)"' : '';
       return `<rect x="106" y="38" width="300" height="444" rx="10" fill="${dark}" stroke="${stroke}" stroke-width="12"/>`
-        + `<rect x="128" y="56" width="256" height="414" rx="6" fill="${tint}" stroke="${stroke}" stroke-width="8"/>`
+        + `<g${openTransform}><rect x="128" y="56" width="256" height="414" rx="6" fill="${tint}" stroke="${stroke}" stroke-width="8"/>`
         + `<rect x="158" y="92" width="196" height="142" rx="6" fill="${light}" opacity="0.35" stroke="${dark}" stroke-width="6"/>`
         + `<rect x="158" y="268" width="196" height="158" rx="6" fill="${light}" opacity="0.28" stroke="${dark}" stroke-width="6"/>`
-        + `<circle cx="348" cy="258" r="16" fill="#FDE047" stroke="${stroke}" stroke-width="6"/>`;
+        + `<circle cx="348" cy="258" r="16" fill="#FDE047" stroke="${stroke}" stroke-width="6"/></g>`;
+    }
     case 'window':
       return `<rect x="64" y="68" width="384" height="368" rx="10" fill="${dark}" stroke="${stroke}" stroke-width="12"/>`
         + `<rect x="88" y="92" width="336" height="316" fill="#7DD3FC"/>`
@@ -173,33 +176,60 @@ function buildPropDrawing(kind: string, tint: string): string {
   }
 }
 
+function resolvePropTint(kind: string, requested?: string): string {
+  const fallback = kind === 'tree' ? '#2E7D32' :
+    kind === 'car' ? '#2563EB' :
+    kind === 'book' ? '#DC2626' :
+    kind === 'phone' ? '#38BDF8' :
+    kind === 'sofa' ? '#D97706' :
+    kind === 'signboard' ? '#0F766E' :
+    kind === 'campfire' ? '#F97316' : '#B77945';
+  return typeof requested === 'string' && /^#[0-9a-fA-F]{6}$/.test(requested.trim())
+    ? requested.trim().toUpperCase()
+    : fallback;
+}
+
+function resolvePropState(requested?: string): 'default' | 'open' | 'closed' {
+  return requested === 'open' || requested === 'closed' ? requested : 'default';
+}
+
+export function getPropAssetPath(input: {
+  prop?: EnvironmentPropSpec;
+  kind?: string;
+  cacheRootDir: string;
+  tintHex?: string;
+}): string {
+  const rawKind = String(input.prop?.kind ?? input.kind ?? 'object').trim().toLowerCase();
+  const kind = rawKind.replace(/[^a-z0-9_-]/gi, '_');
+  if (!ALL_PROP_KINDS.includes(kind as PropKind)) {
+    throw new Error(`Unsupported environment prop kind: ${rawKind || '(empty)'}`);
+  }
+  const tint = resolvePropTint(kind, input.prop?.tintHex ?? input.tintHex);
+  const state = resolvePropState(input.prop?.state);
+  const key = crypto.createHash('sha256').update(`${kind}| ${tint}| ${state}`).digest('hex').slice(0, 12);
+  return path.join(input.cacheRootDir, 'props', `${kind}-${key}.svg`);
+}
+
 export function materializePropAsset(input: {
   prop?: EnvironmentPropSpec;
   kind?: string;
   cacheRootDir: string;
   tintHex?: string;
 }): { filePath: string; kind: string; anchor: PropAnchorSpec } {
-  const prop = input.prop;
-  const kind = String(prop?.kind ?? input.kind ?? 'object')
-    .replace(/[^a-z0-9_-]/gi, '_');
-  const tint = prop?.tintHex ?? input.tintHex ?? (
-    kind === 'tree' ? '#2E7D32' :
-    kind === 'car' ? '#2563EB' :
-    kind === 'book' ? '#DC2626' :
-    kind === 'phone' ? '#38BDF8' :
-    kind === 'sofa' ? '#D97706' :
-    kind === 'signboard' ? '#0F766E' :
-    kind === 'campfire' ? '#F97316' :
-    '#B77945'
-  );
-  const filePath = path.join(input.cacheRootDir, 'props', `${kind}.svg`);
+  const rawKind = String(input.prop?.kind ?? input.kind ?? 'object').trim().toLowerCase();
+  const kind = rawKind.replace(/[^a-z0-9_-]/gi, '_');
+  const tint = resolvePropTint(kind, input.prop?.tintHex ?? input.tintHex);
+  const state = resolvePropState(input.prop?.state);
+  const filePath = getPropAssetPath(input);
   const anchor = getPropAnchor(kind);
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(
-    filePath,
-    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" data-prop="${kind}" data-ground-y="${anchor.groundAnchor.y}" data-grip-x="${anchor.gripAnchor.x}" data-grip-y="${anchor.gripAnchor.y}">${buildPropDrawing(kind, tint)}</svg>`,
-  );
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(
+      filePath,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" data-prop="${kind}" data-state="${state}" data-tint="${tint}" data-ground-y="${anchor.groundAnchor.y}" data-grip-x="${anchor.gripAnchor.x}" data-grip-y="${anchor.gripAnchor.y}">${buildPropDrawing(kind, tint, state)}</svg>`,
+    );
+  }
 
   return { filePath, kind, anchor };
 }
