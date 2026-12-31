@@ -13,6 +13,7 @@ import type {
 import {
   DEFAULT_PARALLAX_DEPTHS,
   INDOOR_ENVIRONMENT_TYPES,
+  computeEnvironmentPackHash,
   resolveEnvironmentTypeFromScene,
 } from './environments/environmentSchema.ts';
 import { computeCharacterIdentityHash, sanitizeHexColor } from './rigs/rig-v2/characterRigSchema.ts';
@@ -35,6 +36,7 @@ export interface ContinuityIssue {
     | 'held_prop_carried'
     | 'door_state_propagated'
     | 'environment_spec_synced'
+    | 'environment_identity_hash_mismatch'
     | 'orphan_camera_target'
     | 'dialogue_timing_clamped'
     | 'transition_clamped'
@@ -266,6 +268,31 @@ export function validateAndRepairEpisodeContinuity(
           props: scene.environmentSpec?.props ?? [],
         };
       }
+    }
+
+    // 2b. Enforce environment artwork identity across scenes. A stale pack hash
+    // must never reuse artwork generated for another location, lighting, or weather.
+    const expectedEnvironmentHash = computeEnvironmentPackHash({
+      environmentType: resolvedEnvType,
+      timeOfDay: scene.timeOfDay ?? inferTimeOfDayFromPreset(scene.backgroundPreset),
+      weather: scene.environmentSpec?.weather ?? 'none',
+      lightingTintHex: scene.environmentSpec?.lightingTintHex,
+    });
+    const currentEnvironmentHash = scene.environmentSpec?.packHash;
+    if (currentEnvironmentHash && currentEnvironmentHash !== expectedEnvironmentHash) {
+      pushIssue({
+        code: 'environment_identity_hash_mismatch',
+        sceneId: scene.id,
+        severity: applyRepairs ? 'repaired' : 'warning',
+        message: `Invalidated stale environment artwork identity for scene ${scene.id}; canonical environment hash restored.`,
+      });
+      if (applyRepairs && scene.environmentSpec) {
+        scene.environmentSpec.packHash = expectedEnvironmentHash;
+        scene.environmentSpec.packId = undefined;
+        scene.environmentSpec.layerAssetUrls = undefined;
+      }
+    } else if (applyRepairs && scene.environmentSpec && !currentEnvironmentHash) {
+      scene.environmentSpec.packHash = expectedEnvironmentHash;
     }
 
     // 3. Deduplicate & validate placements + resolve spatial continuity across scenes
