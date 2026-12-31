@@ -53,7 +53,6 @@ export interface LeonardoArtworkProviderOptions {
   zeroCostConfirmed?: boolean;
   timeoutMs?: number;
   primaryModel?: LeonardoArtworkModel;
-  fallbackModel?: LeonardoArtworkModel;
 }
 
 function imageBuffer(value: unknown): Buffer | null {
@@ -104,7 +103,6 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
   private readonly zeroCostConfirmed: boolean;
   private readonly timeoutMs: number;
   private readonly primaryModel: LeonardoArtworkModel;
-  private readonly fallbackModel: LeonardoArtworkModel;
 
   constructor(options: LeonardoArtworkProviderOptions = {}) {
     this.accountId = options.accountId?.trim();
@@ -113,7 +111,6 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
     this.zeroCostConfirmed = options.zeroCostConfirmed ?? process.env.CLOUDFLARE_AI_ZERO_COST_CONFIRMED === 'true';
     this.timeoutMs = Math.max(5_000, Math.min(180_000, options.timeoutMs ?? 90_000));
     this.primaryModel = options.primaryModel ?? '@cf/leonardo/phoenix-1.0';
-    this.fallbackModel = options.fallbackModel ?? '@cf/leonardo/lucid-origin';
   }
 
   /** Current Cloudflare request adapter has no verified reference-image input support. */
@@ -131,7 +128,6 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
       enabled: this.enabled,
       zeroCostConfirmed: this.zeroCostConfirmed,
       primaryModel: this.primaryModel,
-      fallbackModel: this.fallbackModel,
       paidFallbackEnabled: false as const,
       execution: 'cloudflare_workers_ai' as const,
     };
@@ -231,14 +227,9 @@ export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<Leon
     if (![512, 768, 1024, 1536, 2048].includes(width) || ![512, 768, 1024, 1536, 2048].includes(height)) {
       throw new LeonardoArtworkProviderError('Image width and height must be supported dimensions from 512 to 2048.', 'invalid_request');
     }
-    try {
-      return await this.runModel(this.primaryModel, input);
-    } catch (error) {
-      // Quota/billing failures must stop immediately: the fallback shares the
-      // same Cloudflare account and cannot legitimately bypass exhausted quota.
-      if (error instanceof LeonardoArtworkProviderError &&
-          ['quota_exhausted', 'not_configured', 'invalid_request'].includes(error.code)) throw error;
-      return this.runModel(this.fallbackModel, input);
-    }
+    // Never auto-fallback to Lucid (or another model) after a Phoenix failure.
+    // Both models share the same Cloudflare account and are billable; a second
+    // attempt could consume additional Neurons or incur another charge.
+    return this.runModel(this.primaryModel, input);
   }
 }
