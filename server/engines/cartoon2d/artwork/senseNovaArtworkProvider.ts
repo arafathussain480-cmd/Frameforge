@@ -1,5 +1,5 @@
 /**
- * SenseNova U1.5 Lite hosted raster artwork adapter.
+ * SenseNova U1.6 Lite hosted raster artwork adapter.
  *
  * This provider is opt-in and fail-closed: credentials alone never authorize
  * image generation. Both enablement and explicit zero-cost confirmation are
@@ -16,7 +16,7 @@ import type {
 } from './hostedRasterArtworkProvider.ts';
 
 const DEFAULT_BASE_URL = 'https://token.sensenova.cn/v1';
-const MODEL_ID = 'sensenova-u1.5-lite';
+const MODEL_ID = 'sensenova-u1.6-lite';
 
 export class SenseNovaArtworkProviderError extends Error {
   constructor(
@@ -68,8 +68,6 @@ function readImage(data: Buffer): {
       width: 1 + data.readUIntLE(24, 3),
       height: 1 + data.readUIntLE(27, 3),
     };
-    // Lossy/lossless simple WebP dimensions require bit parsing; reject rather
-    // than fabricate dimensions until a complete parser is available.
   }
   return null;
 }
@@ -107,7 +105,7 @@ export class SenseNovaArtworkProvider implements HostedRasterArtworkProvider<
       modelId: MODEL_ID,
       referenceImageConditioning: true as const,
       paidFallbackEnabled: false as const,
-      quotaPolicy: 'public-beta-1500-requests-per-5-hours; terms-and-quota-may-change' as const,
+      quotaPolicy: 'public-beta-free-tier; terms-and-quota-may-change' as const,
     };
   }
 
