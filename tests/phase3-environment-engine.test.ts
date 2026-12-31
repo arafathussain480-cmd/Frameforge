@@ -274,6 +274,25 @@ async function main() {
     assert.ok(interactXml.includes('Prop_door_1'), 'Non-held prop should remain in world plane');
     assert.ok(!interactXml.includes('desc="Prop_book_1"'), 'Held prop must not be duplicated in world plane');
     assert.ok(!interactXml.includes('desc="Prop_book_1_book"'), 'Held prop fallback rect must not be duplicated in world plane');
+    const ownershipOnlyScene = makeEnvScene({
+      characters: [{
+        characterId: 'tariq',
+        positionX: 0,
+        facing: 'right',
+        expression: 'happy',
+        action: 'talk',
+      }],
+      environmentSpec: {
+        environmentType: 'classroom',
+        kind: 'indoor',
+        props: [{ ...bookProp, heldByCharacterId: 'tariq' }],
+        groundY: -1.7,
+      },
+    });
+    const ownershipOnlyXml = compileSceneToSynfigXmlV2(ownershipOnlyScene, [char], { width: 1280, height: 720, fps: 24 });
+    assert.ok(ownershipOnlyXml.includes('HeldProp_book_1'), 'heldByCharacterId alone must attach the prop to the owning character hand');
+    assert.ok(!ownershipOnlyXml.includes('desc="Prop_book_1"'), 'ownership-attached props must not also render in the world plane');
+
     const greenTreePath = getPropAssetPath({
       prop: { id: 'tree_green', kind: 'tree', positionX: 0, tintHex: '#16803C' },
       cacheRootDir: tmpDir,
