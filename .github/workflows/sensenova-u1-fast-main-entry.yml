@@ -1,0 +1,63 @@
+name: SenseNova U1 Fast single-image access check
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_free_quota:
+        description: "I have confirmed in my SenseNova console that this one image request is free."
+        required: true
+        type: boolean
+        default: false
+      api_region:
+        description: "Region matching the existing SENSENOVA_API_KEY"
+        required: true
+        type: choice
+        options:
+          - international
+          - mainland_china
+        default: international
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sensenova-u1-fast-live-check
+  cancel-in-progress: false
+
+jobs:
+  single-image-test:
+    if: ${{ inputs.confirm_free_quota == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout isolated U1 Fast provider branch
+        uses: actions/checkout@v4
+        with:
+          ref: feat/sensenova-u1-fast-artwork-provider
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run exactly one U1 Fast image request
+        env:
+          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+          SENSENOVA_U1_FAST_BASE_URL: ${{ inputs.api_region == 'mainland_china' && 'https://token.sensenova.cn/v1' || 'https://token.sensenova.ai/v1' }}
+          SENSENOVA_U1_FAST_ENABLE: 'true'
+          SENSENOVA_U1_FAST_ZERO_COST_CONFIRMED: 'true'
+          FRAMEFORGE_U1_FAST_LIVE_TEST: 'true'
+        run: npm run artwork:sensenova-u1-fast-live-test
+
+      - name: Upload single-image result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameforge-sensenova-u1-fast-single-test
+          path: artifacts/sensenova-u1-fast-live-test/
+          if-no-files-found: ignore
+          retention-days: 7
