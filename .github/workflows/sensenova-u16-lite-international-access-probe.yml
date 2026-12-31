@@ -1,0 +1,32 @@
+name: SenseNova U1.6 Lite international access probe
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_non_billing_probe:
+        description: "Run a GET /models access check only (no image generation)."
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: sensenova-u16-lite-international-access-probe
+  cancel-in-progress: false
+jobs:
+  access-probe:
+    if: ${{ inputs.confirm_non_billing_probe == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/sensenova-u16-lite-image-test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check international API authentication and model listing (GET only)
+        env:
+          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_U1_FAST_API_KEY }}
+          SENSENOVA_U16_LITE_BASE_URL: https://token.sensenova.ai/v1
+          FRAMEFORGE_U16_LITE_AUTH_PROBE: 'true'
+        run: node scripts/sensenova-u16-lite-international-access-probe.mjs
