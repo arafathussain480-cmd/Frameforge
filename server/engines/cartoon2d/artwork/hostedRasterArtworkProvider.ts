@@ -59,6 +59,7 @@ export interface HostedRasterArtworkProvider<
   TResult = HostedRasterArtworkResult,
 > {
   getConfiguration(): { configured: boolean };
+  getCapabilities?(): { referenceImageConditioning: boolean };
   generate(input: TRequest): Promise<TResult>;
 }
 
