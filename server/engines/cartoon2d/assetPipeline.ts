@@ -362,7 +362,6 @@ export class CartoonAssetPipeline {
         const missingBeforeReference = CHARACTER_BODY_PARTS.filter((part) =>
           !isValidCachedPart(path.join(viewPartDir, `${part}.png`)),
         );
-        let viewReferenceUrl: string | undefined;
         if (missingBeforeReference.length) {
           if (missingBeforeReference.length && process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') throw new Error(`Hosted raster character view ${view} is unavailable for ${character.id}; no verified reference-conditioned provider is configured.`);
         }
@@ -585,7 +584,8 @@ export class CartoonAssetPipeline {
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
-      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved provider has produced it.`);
+      if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
+        throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved provider has produced it.`);
       } else {
         const cachedEnv = fs.existsSync(marker) ? readCachedPack(marker) : null;
         if (hasCompleteEnvironmentLayerMap(cachedEnv)) {
