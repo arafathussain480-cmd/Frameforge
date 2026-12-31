@@ -774,16 +774,35 @@ export class CartoonAssetPipeline {
             layerAssetUrls: rasterizedCachedEnv.layers,
           });
         } else {
-          const { manifest } = materializeEnvironmentPack({
-            environmentType: envType,
-            timeOfDay,
-            weather,
-            cacheRootDir: this.cacheRootDir,
-            lightingTintHex: scene.environmentSpec?.lightingTintHex,
-            parallaxDepths: scene.environmentSpec?.parallaxDepths,
-          });
+          const strictRasterEnvironment = process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false';
+          // In strict production mode, do not materialize legacy SVG environment
+          // planes at all. Build only an in-memory manifest for verified PNG layers.
+          const manifest = strictRasterEnvironment
+            ? {
+                schemaVersion: 1 as const,
+                templateId: 'frameforge-env-v2-master',
+                version: '2.0.0',
+                environmentType: envType,
+                kind: scene.environmentSpec?.kind ?? 'outdoor',
+                timeOfDay,
+                weather,
+                packId: `${envType}-${hash}`,
+                packHash: hash,
+                layers: {} as Record<'sky' | 'far' | 'mid' | 'ground' | 'foreground', string>,
+                assetHashes: {} as Record<'sky' | 'far' | 'mid' | 'ground' | 'foreground', string>,
+                parallaxDepths: scene.environmentSpec?.parallaxDepths ?? {},
+                generatedAt: new Date().toISOString(),
+              }
+            : materializeEnvironmentPack({
+                environmentType: envType,
+                timeOfDay,
+                weather,
+                cacheRootDir: this.cacheRootDir,
+                lightingTintHex: scene.environmentSpec?.lightingTintHex,
+                parallaxDepths: scene.environmentSpec?.parallaxDepths,
+              }).manifest;
           const layerNames = ['sky', 'far', 'mid', 'ground', 'foreground'] as const;
-          if (process.env.REQUIRE_HOSTED_RASTER_ARTWORK !== 'false') {
+          if (strictRasterEnvironment) {
             if (!this.leonardoArtworkProvider?.getConfiguration().configured) {
               throw new Error(`Hosted raster environment artwork is unavailable for scene ${scene.id} (${envType}); no approved raster provider is configured.`);
             }
