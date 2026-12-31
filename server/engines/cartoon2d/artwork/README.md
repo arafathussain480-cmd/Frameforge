@@ -40,3 +40,14 @@ FrameForge's 2D cartoon artwork pipeline is GPU-worker independent. Artwork gene
 - No paid API, local GPU, SDXL worker, or FLUX is introduced by this integration. The AI Horde adapter remains disabled until `AI_HORDE_ENABLE=true` is explicitly set in the deployment environment.
 
 Synfig Rig V2, motion, timing, camera, lip-sync, Mithi voice generation, and FFmpeg assembly remain separate systems. This policy removes GPU artwork generation only; it does not remove or alter the voice runtime.
+
+
+## SenseNova U1.5 Lite (adapter added; integration pending verification)
+
+- The repository includes an isolated SenseNova U1.5 Lite adapter using the documented `/images/generations` and `/images/edits` endpoints at `https://token.sensenova.cn/v1`.
+- The model supports reference-image editing. FrameForge passes the approved reference image URL to the edit endpoint instead of pretending a text-only prompt preserves character identity.
+- The public announcement describes 1,500 free requests every 5 hours during a public beta. This is not a permanent free-tier guarantee; account eligibility, current quota, commercial-use terms, and any later pricing must be verified before production.
+- The adapter is **not enabled or connected to production orchestration yet**. It requires both `SENSENOVA_ENABLE=true` and `SENSENOVA_ZERO_COST_CONFIRMED=true`, plus `SENSENOVA_API_KEY`. Do not set these flags until the account console confirms the active zero-cost quota and terms.
+- The adapter requests base64 image output to avoid relying on 24-hour temporary URLs, validates image signatures/dimensions/size, and stops on HTTP 402/429 without attempting a paid retry.
+- SenseNova output transparency is not guaranteed by the currently verified API contract. The adapter must not be treated as ready for character cutouts or any asset requiring alpha transparency until that requirement is tested. The complete asset pipeline must also be wired and tested with real reference-image edits before enabling it.
+- Do not send confidential or personal reference images to the provider. Use only artwork FrameForge is authorized to process.
