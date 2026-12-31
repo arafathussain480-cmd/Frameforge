@@ -306,6 +306,11 @@ async function main() {
       cacheRootDir: tmpDir,
     });
     assert.ok(fs.readFileSync(safeTint.filePath, 'utf8').includes('data-tint="#B77945"'), 'Invalid tint input must use a safe fallback');
+    const safeState = materializePropAsset({
+      prop: { id: 'safe_state', kind: 'door', positionX: 0, state: 'open" onload="alert(1)' as any },
+      cacheRootDir: tmpDir,
+    });
+    assert.ok(fs.readFileSync(safeState.filePath, 'utf8').includes('data-state="default"'), 'Invalid prop state must fall back safely');
     console.log('PASS 3: All 18 props validated & hold/sit/open_door character interactions wired without duplication');
     passed += 1;
 
