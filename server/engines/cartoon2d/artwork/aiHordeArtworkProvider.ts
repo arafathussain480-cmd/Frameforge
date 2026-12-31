@@ -53,12 +53,12 @@ type HordeStatus = {
   }>;
 };
 
-function asPng(webp: Buffer): Buffer {
+function asPng(image: Buffer): Buffer {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frameforge-horde-'));
-  const input = path.join(dir, 'result.webp');
+  const input = path.join(dir, 'result.image');
   const output = path.join(dir, 'result.png');
   try {
-    fs.writeFileSync(input, webp);
+    fs.writeFileSync(input, image);
     const converted = spawnSync('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-y', '-i', input,
       '-frames:v', '1', '-f', 'image2', output,
@@ -192,7 +192,6 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
         n: 1,
         cfg_scale: 7.5,
         sampler_name: 'k_euler_a',
-        transparent: true,
       },
       nsfw: false,
       trusted_workers: false,
@@ -242,16 +241,35 @@ export class AIHordeArtworkProvider implements HostedRasterArtworkProvider<
       throw new AIHordeArtworkProviderError('AI Horde returned no uncensored image.', 'invalid_response');
     }
 
-    let webp: Buffer;
-    try {
-      webp = Buffer.from(generation.img.replace(/^data:image\/webp;base64,/i, ''), 'base64');
-    } catch {
-      throw new AIHordeArtworkProviderError('AI Horde image payload was not valid base64 WebP.', 'invalid_response');
+    let imageBytes: Buffer;
+    if (/^https:\/\//i.test(generation.img)) {
+      let imageUrl: URL;
+      try {
+        imageUrl = new URL(generation.img);
+      } catch {
+        throw new AIHordeArtworkProviderError('AI Horde returned an invalid image URL.', 'invalid_response');
+      }
+      if (imageUrl.username || imageUrl.password) {
+        throw new AIHordeArtworkProviderError('AI Horde returned an unsafe image URL.', 'invalid_response');
+      }
+      const imageResponse = await fetch(imageUrl, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(30_000),
+      });
+      const imageType = imageResponse.headers.get('content-type') ?? '';
+      if (!imageResponse.ok || !imageType.startsWith('image/')) {
+        throw new AIHordeArtworkProviderError('AI Horde image URL did not return a valid image.', 'invalid_response');
+      }
+      imageBytes = Buffer.from(await imageResponse.arrayBuffer());
+    } else if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(generation.img)) {
+      imageBytes = Buffer.from(generation.img.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, ''), 'base64');
+    } else {
+      throw new AIHordeArtworkProviderError('AI Horde returned neither a supported image URL nor an image data URL.', 'invalid_response');
     }
-    if (!webp.length || webp.length > 15 * 1024 * 1024) {
+    if (!imageBytes.length || imageBytes.length > 15 * 1024 * 1024) {
       throw new AIHordeArtworkProviderError('AI Horde image was empty or exceeded 15 MB.', 'invalid_response');
     }
-    const data = asPng(webp);
+    const data = asPng(imageBytes);
     const dimensions = readPngDimensions(data);
     if (!dimensions || data.length > 15 * 1024 * 1024) {
       throw new AIHordeArtworkProviderError('AI Horde image could not be validated as PNG.', 'invalid_response');
