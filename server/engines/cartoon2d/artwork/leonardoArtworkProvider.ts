@@ -7,6 +7,7 @@
  * bytes so callers can persist them through the existing Cloudinary library.
  */
 import { createHash } from 'node:crypto';
+import type { HostedRasterArtworkProvider } from './hostedRasterArtworkProvider.ts';
 
 export type LeonardoArtworkModel = '@cf/leonardo/phoenix-1.0' | '@cf/leonardo/lucid-origin';
 
@@ -95,7 +96,7 @@ function detectImage(data: Buffer): { contentType: LeonardoArtworkResult['conten
   return null;
 }
 
-export class LeonardoArtworkProvider {
+export class LeonardoArtworkProvider implements HostedRasterArtworkProvider<LeonardoArtworkRequest, LeonardoArtworkResult> {
   private readonly accountId?: string;
   private readonly apiToken?: string;
   private readonly enabled: boolean;
