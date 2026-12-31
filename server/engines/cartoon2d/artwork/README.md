@@ -26,4 +26,17 @@ FrameForge's 2D cartoon artwork pipeline is GPU-worker independent. Artwork gene
 - Cloudinary may restore previously verified raster artwork. Cached assets must pass the same validation.
 - If no approved hosted provider or verified cached asset is available, production pauses with an explicit error. No procedural SVG or vector fallback may be substituted for final artwork.
 
+
+## AI Horde fallback
+
+- AI Horde is integrated as an opt-in, independent community-compute fallback. Set `AI_HORDE_ENABLE=true` in the server environment to allow it. No API key is required: the adapter uses the public anonymous key unless `AI_HORDE_API_KEY` is supplied. A registered key is optional and may improve queue priority; never commit it to the repository.
+- AI Horde is free to access but is **not a guaranteed daily-reset quota provider**. It relies on volunteer workers, anonymous requests have the lowest priority, and availability/queue times vary. Anonymous requests may be restricted under high load. Do not count it as guaranteed daily production capacity.
+- The adapter sends one transparent-background image request at a time, polls the asynchronous job, cancels jobs after the configured wait limit, converts the returned WebP to PNG with the server's FFmpeg, and validates the PNG before the existing artwork pipeline accepts it.
+- The default request can use any currently eligible validated worker. To constrain model selection, set `AI_HORDE_MODELS` to a comma-separated list of exact model names that have been checked against the live Horde model list. Model availability changes as volunteers connect and disconnect.
+- The provider is currently **not approved for reference-conditioned character parts/views**. It explicitly rejects `referenceImageUrl`; only standalone transparent character-master generation can be attempted. Do not claim character identity consistency from text prompts alone.
+- Transparent generation depends on compatible Layer Diffuse workers/models. If none are available, the request fails or expires and FrameForge pauses rather than substituting SVG artwork or using a paid provider.
+- Automatic provider order is Cloudflare first, then AI Horde only when Cloudflare is not configured/disabled or explicitly returns quota exhaustion. Transient Cloudflare errors do not trigger another generation, preventing duplicate jobs. Phoenix and Lucid still share one Cloudflare account quota.
+- AI Horde prompts and source images are processed by volunteer-operated workers. Do not send confidential or personal images. Anonymous access is not a privacy guarantee.
+- No paid API, local GPU, SDXL worker, or FLUX is introduced by this integration. The AI Horde adapter remains disabled until `AI_HORDE_ENABLE=true` is explicitly set in the deployment environment.
+
 Synfig Rig V2, motion, timing, camera, lip-sync, Mithi voice generation, and FFmpeg assembly remain separate systems. This policy removes GPU artwork generation only; it does not remove or alter the voice runtime.
