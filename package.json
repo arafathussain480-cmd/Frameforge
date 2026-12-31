@@ -15,7 +15,8 @@
     "voice:check": "node --import tsx scripts/voice/diagnose-mithi.ts --check-only",
     "voice:diagnose": "node --import tsx scripts/voice/diagnose-mithi.ts",
     "voice:quality-test": "node --import tsx scripts/voice/voice-quality-test.ts",
-    "artwork:four-model-test": "node --import tsx scripts/four-model-artwork-test.ts"
+    "artwork:four-model-test": "node --import tsx scripts/four-model-artwork-test.ts",
+    "test:sensenova-u1-fast": "node --import tsx --test tests/sensenova-u1-fast-provider.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
