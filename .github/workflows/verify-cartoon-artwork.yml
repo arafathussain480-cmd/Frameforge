@@ -11,6 +11,7 @@ on:
       - "tests/character-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-artwork-gate.test.ts"
+      - "tests/strict-raster-prop-gate.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
       - "tests/phase2-character-system.test.ts"
@@ -25,6 +26,7 @@ on:
       - "server/engines/cartoon2d/**"
       - "worker/sdxl_worker/**"
       - "tests/rig-v2-realistic-artwork.test.ts"
+      - "tests/strict-raster-prop-gate.test.ts"
       - "tests/scene-audio-director.test.ts"
       - "tests/audio-integration.test.ts"
       - "tests/phase2-character-system.test.ts"
@@ -71,6 +73,8 @@ jobs:
         run: node --import tsx tests/rig-v2-realistic-artwork.test.ts
       - name: Strict raster artwork fail-closed gate
         run: node --import tsx tests/strict-raster-artwork-gate.test.ts
+      - name: Strict AI prop raster gate
+        run: node --import tsx tests/strict-raster-prop-gate.test.ts
       - name: Story-aware cinematic audio regression
         run: node --import tsx tests/scene-audio-director.test.ts
       - name: Real FFmpeg scene audio integration
