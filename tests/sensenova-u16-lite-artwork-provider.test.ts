@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { SenseNovaU16LiteArtworkProvider, SenseNovaU16LiteArtworkProviderError } from '../server/engines/cartoon2d/artwork/senseNovaU16LiteArtworkProvider.ts';
 
 function png(): Buffer {
-  const b=Buffer.alloc(24); Buffer.from([137,80,78,71,13,10,26,10]).copy(b,0);
+  const b=Buffer.alloc(33); Buffer.from([137,80,78,71,13,10,26,10]).copy(b,0);
   b.write('IHDR',12,'ascii'); b.writeUInt32BE(512,16); b.writeUInt32BE(512,20); return b;
 }
 const request={requestId:'u16-lite-test',kind:'environment_background' as const,prompt:'Detailed cinematic 2D cartoon rural Bangladesh village background',width:512,height:512};
