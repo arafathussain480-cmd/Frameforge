@@ -77,58 +77,52 @@ import { CartoonAssetPipeline } from './server/engines/cartoon2d/assetPipeline.t
 import { planEpisodeAnimalInteractions } from './server/engines/cartoon2d/animals/sceneActionPlanner.ts';
 import { rasterizeManifestAssetsToPng } from './server/engines/cartoon2d/svgRasterizer.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
-import { SdxlArtworkProvider } from './server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
+import { defaultCloudflareLeonardoProvider } from './server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 (async () => {
   const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
   const { manifest, report: continuity } = validateAndRepairEpisodeContinuity(rawManifest, { applyRepairs: true });
+  const defaultRigVersion = process.env.RIG_COMPILER_VERSION === 'synfig-rig-v2' ? 'synfig-rig-v2' : 'synfig-rig-v1';
+  if (!manifest.rigCompilerVersion) {
+    manifest.rigCompilerVersion = defaultRigVersion;
+  }
   const usesV2 =
     manifest.rigCompilerVersion === 'synfig-rig-v2' ||
     manifest.characters.some((c) => c.rigVersion === 'synfig-rig-v2') ||
     manifest.scenes.some((s) => s.rigCompilerVersion === 'synfig-rig-v2');
+  const strictRaster = process.env.REQUIRE_AI_RASTER_ARTWORK === 'true';
   const outDir = process.argv[2];
-  if (usesV2) {
+  if (usesV2 || strictRaster) {
     if (!Array.isArray(manifest.animals) || manifest.animals.length === 0) {
       const animalPlan = planEpisodeAnimalInteractions(manifest);
       if (Number(animalPlan.animalCount || 0) > 0) {
         manifest.animals = animalPlan.manifest.animals || [];
         manifest.scenes = animalPlan.manifest.scenes || manifest.scenes;
-        console.log('Phase G planned ' + animalPlan.animalCount + ' animal(s) for v2 episode.');
+        console.log('Phase G planned ' + animalPlan.animalCount + ' animal(s) for episode.');
       }
     }
-    // Free-first artwork providers: SDXL is self-hosted only; no paid/FLUX fallback.
+    // Strict $0 no-GPU artwork routes: verified manual transparent PNG packs + Cloudflare Leonardo opaque environments only.
     const cloudinary = new CloudinaryStorageAdapter();
     const cloudinaryReady = cloudinary.getConfiguration().configured;
-    const sdxlProvider = new SdxlArtworkProvider({
-      baseUrl: process.env.SDXL_WORKER_URL,
-      apiToken: process.env.SDXL_WORKER_TOKEN,
-      timeoutMs: Number(process.env.SDXL_WORKER_TIMEOUT_MS || 900000),
-    });
-    const sdxlReady = sdxlProvider.getConfiguration().configured;
-    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlReady) {
-      throw new Error('SDXL artwork is required for this v2 render, but SDXL_WORKER_URL or SDXL_WORKER_TOKEN is missing/invalid. Refusing SVG/procedural fallback.');
-    }
-    if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-      // Fail before any artwork generation if the temporary GPU worker is asleep or unhealthy.
-      const health = await sdxlProvider.checkHealth();
-      if (!health.compatible) {
-        throw new Error('SDXL worker is outdated or missing CPU background removal. Update Kaggle worker from FrameForge main (cutout-rgba-v2), restart app.py, then retry. No artwork generation was started.');
-      }
-      if (!health.ready) {
-        throw new Error('SDXL worker is configured but not READY. No artwork generation was started; enable the Kaggle GPU worker and retry.');
-      }
-      console.log('SDXL preflight READY: build=' + (health.workerBuild || 'unknown') + ', ' +
-        (health.gpu || 'GPU details unavailable') +
-        (health.vramMb ? ', VRAM=' + health.vramMb + 'MB' : ''));
-    }
-    console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
+    const cfConfig = defaultCloudflareLeonardoProvider.getConfiguration();
+    console.log(
+      'Artwork preflight: strictRaster=' + strictRaster +
+      ', rigVersion=' + manifest.rigCompilerVersion +
+      ', Cloudinary=' + cloudinaryReady +
+      ', CloudflareLeonardoOpaque=' + cfConfig.eligibleForLiveGeneration +
+      ', paidFallback=false, FLUX=false'
+    );
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
       cloudinary: cloudinaryReady ? cloudinary : undefined,
       syncCloudinary: cloudinaryReady,
       enableOptionalFlux: false,
-      sdxlArtworkProvider: sdxlReady ? sdxlProvider : undefined,
+      cloudflareLeonardoProvider: defaultCloudflareLeonardoProvider,
     });
+    const readiness = assetPipeline.evaluateReadiness();
+    if (strictRaster && !readiness.strictModeEnabled) {
+      throw new Error('Strict raster preflight mismatch: REQUIRE_AI_RASTER_ARTWORK must remain enabled.');
+    }
     const prepared = await assetPipeline.prepareEpisodeAssets(manifest);
     for (const character of manifest.characters) {
       const pack = prepared.characterPacks?.[character.id];
@@ -171,8 +165,12 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
         }
       }
     }
-    const rasterStats = rasterizeManifestAssetsToPng(manifest);
-    console.log('SVG->PNG rasterizer=' + (rasterStats.tool || 'NONE') + ' total=' + rasterStats.totalUniqueSvgs + ' converted=' + rasterStats.converted + ' cached=' + rasterStats.cached + ' failed=' + rasterStats.failed);
+    if (strictRaster) {
+      console.log('Strict raster mode active: skipping SVG->PNG fallback rasterizer.');
+    } else {
+      const rasterStats = rasterizeManifestAssetsToPng(manifest);
+      console.log('SVG->PNG rasterizer=' + (rasterStats.tool || 'NONE') + ' total=' + rasterStats.totalUniqueSvgs + ' converted=' + rasterStats.converted + ' cached=' + rasterStats.cached + ' failed=' + rasterStats.failed);
+    }
   }
   fs.writeFileSync(path.join(outDir, 'manifest.resolved.json'), JSON.stringify(manifest, null, 2), 'utf-8');
   let totalLipSync = 0;
@@ -523,7 +521,12 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
     if (!isSafeHttpsDownloadUrl(url)) {
       throw new Error('Blocked non-HTTPS or disallowed download host.');
     }
-    const resp = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30000) });
+    const headers = {};
+    const bearer = (process.env.PIPELINE_ACCESS_TOKEN || '').trim();
+    if (bearer) {
+      headers.Authorization = 'Bearer ' + bearer;
+    }
+    const resp = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(30000) });
     if (!resp.ok) {
       throw new Error('HTTP ' + resp.status);
     }

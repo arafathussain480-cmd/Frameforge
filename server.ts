@@ -3771,24 +3771,38 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   }));
 
+  const authorizePipelineRunnerRequest = async (
+    req: Request,
+    run: { id: string; ownerUserId?: string | null },
+  ): Promise<boolean> => {
+    const authHeader = String(req.headers.authorization ?? '').trim();
+    const bearer = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    if (bearer) {
+      const configuredRunnerToken = (process.env.PIPELINE_ACCESS_TOKEN ?? '').trim();
+      if (configuredRunnerToken && constantTimeEqual(bearer, configuredRunnerToken)) {
+        return true;
+      }
+      if (verifyManifestAccessToken(run.id, bearer)) {
+        return true;
+      }
+    }
+    const session = await resolveSessionFromRequest(req, repo);
+    if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
+      return true;
+    }
+    return false;
+  };
+
   app.get('/api/pipeline/runs/:id/manifest', asyncHandler(async (req: Request, res: Response) => {
     const run = await activePipelineEngine.getRun(req.params.id);
     if (!run) {
       res.status(404).json({ error: 'Production run not found.' });
       return;
     }
-    const signedToken = safeString(req.query.token, 256);
-    let authorized = false;
-    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
-      authorized = true;
-    } else {
-      const session = await resolveSessionFromRequest(req, repo);
-      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
-        authorized = true;
-      }
-    }
-    if (!authorized) {
-      res.status(403).json({ error: 'Forbidden: valid manifest token or owner session required.' });
+    if (!(await authorizePipelineRunnerRequest(req, run))) {
+      res.status(403).json({ error: 'Forbidden: valid Authorization Bearer token or owner session required.' });
       return;
     }
     if (!run.assets.manifest2d) {
@@ -3804,7 +3818,6 @@ export function createApp(options: CreateAppOptions = {}) {
       manifest: run.assets.manifest2d,
       voiceJobId: run.assets.voiceJobId ?? null,
       appUrl: derivedHttpsOrigin,
-      signedToken: signedToken || null,
     });
     res.json(enrichedManifest);
   }));
@@ -3815,18 +3828,8 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(404).json({ error: 'Production run not found.' });
       return;
     }
-    const signedToken = safeString(req.query.token, 256);
-    let authorized = false;
-    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
-      authorized = true;
-    } else {
-      const session = await resolveSessionFromRequest(req, repo);
-      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
-        authorized = true;
-      }
-    }
-    if (!authorized) {
-      res.status(403).json({ error: 'Forbidden: valid token or owner session required.' });
+    if (!(await authorizePipelineRunnerRequest(req, run))) {
+      res.status(403).json({ error: 'Forbidden: valid Authorization Bearer token or owner session required.' });
       return;
     }
     if (!run.assets.voiceJobId) {
@@ -3874,18 +3877,8 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(404).json({ error: 'Production run not found.' });
       return;
     }
-    const signedToken = safeString(req.query.token, 256);
-    let authorized = false;
-    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
-      authorized = true;
-    } else {
-      const session = await resolveSessionFromRequest(req, repo);
-      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
-        authorized = true;
-      }
-    }
-    if (!authorized) {
-      res.status(403).json({ error: 'Forbidden: valid token or owner session required.' });
+    if (!(await authorizePipelineRunnerRequest(req, run))) {
+      res.status(403).json({ error: 'Forbidden: valid Authorization Bearer token or owner session required.' });
       return;
     }
     const logoPath = defaultMediaSettingsStore.getLogoFilePath();
@@ -3925,18 +3918,8 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(404).json({ error: 'Production run not found.' });
       return;
     }
-    const signedToken = safeString(req.query.token, 256);
-    let authorized = false;
-    if (signedToken && verifyManifestAccessToken(run.id, signedToken)) {
-      authorized = true;
-    } else {
-      const session = await resolveSessionFromRequest(req, repo);
-      if (session && (session.user.role === 'admin' || run.ownerUserId === session.user.id)) {
-        authorized = true;
-      }
-    }
-    if (!authorized) {
-      res.status(403).json({ error: 'Forbidden: valid progress token or owner session required.' });
+    if (!(await authorizePipelineRunnerRequest(req, run))) {
+      res.status(403).json({ error: 'Forbidden: valid Authorization Bearer token or owner session required.' });
       return;
     }
     const body = req.body as Record<string, unknown> | null;
@@ -4812,8 +4795,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/api/cartoon2d/readiness', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
     const cfConfig = defaultCloudflareLeonardoProvider.getConfiguration();
     const neuronBudget = await defaultWorkersAiNeuronBudget.getDailyStatus();
-    const strictModeEnabled =
-      process.env.REQUIRE_SDXL_ARTWORK === 'true' || process.env.REQUIRE_AI_RASTER_ARTWORK === 'true';
+    const strictModeEnabled = process.env.REQUIRE_AI_RASTER_ARTWORK === 'true';
     const defaultRigVersion =
       process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true' ? 'synfig-rig-v2' : 'synfig-rig-v1';
 
@@ -4833,8 +4815,6 @@ export function createApp(options: CreateAppOptions = {}) {
         },
         fluxCartoonEnabled: false,
         geminiImageEligible: false,
-        sdxlWorkerConfigured: Boolean(process.env.SDXL_WORKER_URL),
-        sdxlWorkerRequired: false,
       },
       neuronBudget,
       tools: {

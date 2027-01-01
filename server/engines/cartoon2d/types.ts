@@ -198,7 +198,7 @@ export interface CharacterRigAssetPack {
   expressions?: Partial<Record<CharacterExpression, Record<string, string>>>;
   /** Optional per-viseme mouth artwork paths/URLs mapped to all 8 visemes. */
   visemes?: Partial<Record<MouthViseme, string>>;
-  /** Complete SDXL full-body reference artwork; retained separately from articulated parts. */
+  /** Complete full-body reference artwork; retained separately from articulated parts. */
   fullBodyImagePath?: string;
   fullBodyImageUrl?: string;
   fullBodyChecksumSha256?: string;

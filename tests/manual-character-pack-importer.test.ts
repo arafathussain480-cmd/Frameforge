@@ -110,8 +110,8 @@ async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-manual-pack-'));
   const packDir = path.join(tmpDir, 'pack');
   const cacheDir = path.join(tmpDir, 'cache');
-  const prevStrict = process.env.REQUIRE_SDXL_ARTWORK;
-  process.env.REQUIRE_SDXL_ARTWORK = 'true';
+  const prevStrict = process.env.REQUIRE_AI_RASTER_ARTWORK;
+  process.env.REQUIRE_AI_RASTER_ARTWORK = 'true';
 
   try {
     // 1. Spec template covers 26 parts, 9 expressions x 3 layers, 8 visemes, 4 views
@@ -343,10 +343,10 @@ async function main() {
     assert.equal(propResult.propsGeneratedCount, 0);
     assert.equal(cfCalls, 1, 'Environment background reused from cache; prop reused from verified manual PNG');
 
-    console.log('PASS: Manual transparent-PNG character & prop importers validate strictly, support single-slot mobile upload & preview confinement, reject fake/opaque/mismatched assets, and run end-to-end in CartoonAssetPipeline strict mode with zero HTTPS SDXL URL required.');
+    console.log('PASS: Manual transparent-PNG character & prop importers validate strictly, support single-slot mobile upload & preview confinement, reject fake/opaque/mismatched assets, and run end-to-end in CartoonAssetPipeline strict mode with zero external conditioning URL required.');
   } finally {
-    if (prevStrict === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
-    else process.env.REQUIRE_SDXL_ARTWORK = prevStrict;
+    if (prevStrict === undefined) delete process.env.REQUIRE_AI_RASTER_ARTWORK;
+    else process.env.REQUIRE_AI_RASTER_ARTWORK = prevStrict;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

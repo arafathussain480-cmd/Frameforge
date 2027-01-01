@@ -9,8 +9,8 @@ import { WorkersAiNeuronBudget } from '../server/engines/images/workersAiNeuronB
 
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-readiness-'));
-  const prevStrict = process.env.REQUIRE_SDXL_ARTWORK;
-  process.env.REQUIRE_SDXL_ARTWORK = 'true';
+  const prevStrict = process.env.REQUIRE_AI_RASTER_ARTWORK;
+  process.env.REQUIRE_AI_RASTER_ARTWORK = 'true';
 
   try {
     const budget = new WorkersAiNeuronBudget({
@@ -66,7 +66,6 @@ async function main() {
     const report = evaluateCartoonProductionReadiness(fullBlockedEpisode, {
       strictModeEnabled: true,
       cloudflareLeonardoConfig: cfProvider.getConfiguration(),
-      sdxlWorkerConfigured: false,
       neuronBudgetStatus: budgetStatus,
     });
     assert.equal(report.readyForStrictRasterRender, false);
@@ -136,25 +135,17 @@ async function main() {
     assert.equal(fetchCalls, 0, 'zero Cloudflare HTTP calls when animals block strict render');
     assert.equal((await budget.getDailyStatus()).totalAccountedNeurons, 0);
 
-    // 4. REQUIRE_AI_RASTER_ARTWORK=true alone (without REQUIRE_SDXL_ARTWORK) must also fail closed
-    delete process.env.REQUIRE_SDXL_ARTWORK;
-    const prevAiStrict = process.env.REQUIRE_AI_RASTER_ARTWORK;
-    process.env.REQUIRE_AI_RASTER_ARTWORK = 'true';
-    try {
-      await assert.rejects(
-        () => pipeline.prepareEpisodeAssets(propBlockedEpisode),
-        /stopped before spending Neurons on environment backgrounds/i,
-      );
-      assert.equal(fetchCalls, 0, 'REQUIRE_AI_RASTER_ARTWORK=true alone must stop before fetch');
-    } finally {
-      if (prevAiStrict === undefined) delete process.env.REQUIRE_AI_RASTER_ARTWORK;
-      else process.env.REQUIRE_AI_RASTER_ARTWORK = prevAiStrict;
-    }
+    // 4. Verify strict mode works solely via REQUIRE_AI_RASTER_ARTWORK without any SDXL env var
+    await assert.rejects(
+      () => pipeline.prepareEpisodeAssets(propBlockedEpisode),
+      /stopped before spending Neurons on environment backgrounds/i,
+    );
+    assert.equal(fetchCalls, 0, 'REQUIRE_AI_RASTER_ARTWORK=true must stop before fetch');
 
     console.log('PASS: Production readiness evaluator, synfig-rig-v1 default, 9 expressions, 26 rig parts, 8 visemes, and unified strict pre-flight guards pass with 0 Neurons spent.');
   } finally {
-    if (prevStrict === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
-    else process.env.REQUIRE_SDXL_ARTWORK = prevStrict;
+    if (prevStrict === undefined) delete process.env.REQUIRE_AI_RASTER_ARTWORK;
+    else process.env.REQUIRE_AI_RASTER_ARTWORK = prevStrict;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

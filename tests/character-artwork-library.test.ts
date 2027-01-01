@@ -3,7 +3,6 @@ import { deflateSync } from 'node:zlib';
 import { hasTransparentPngPixels } from '../server/engines/cartoon2d/artwork/pngTransparency.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildFullCharacterReferencePrompt } from '../server/engines/cartoon2d/artwork/characterArtworkLibrary.ts';
 import { resolveCharacterPartAsset } from '../server/engines/cartoon2d/rigs/rig-v2/characterRigSchema.ts';
-import { SdxlArtworkProvider, SdxlArtworkProviderError } from '../server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
 import type { CharacterDesign } from '../server/engines/cartoon2d/types.ts';
 import { CHARACTER_BODY_PARTS } from '../server/engines/cartoon2d/rigs/rig-v2/characterRigSchema.ts';
 
@@ -28,7 +27,7 @@ assert.match(prompt, /not 3D/);
 assert.match(prompt, /no watermark/);
 assert.match(prompt, /Transparent background/);
 assert.ok(prompt.length <= 11500);
-console.log('PASS: complete character SDXL prompt preserves character identity, appearance and palette.');
+console.log('PASS: complete character raster prompt preserves character identity, appearance and palette.');
 
 function pngChunk(type: string, payload: Buffer): Buffer {
   const out = Buffer.alloc(12 + payload.length);
@@ -87,7 +86,7 @@ const attachedViews = attachGeneratedPartsToRigViews(proceduralViews, generatedP
 assert.equal(attachedViews.front?.left_hand, proceduralViews.front.left_hand, 'front view must keep its own artwork');
 assert.equal(attachedViews.profile?.left_hand, proceduralViews.profile.left_hand, 'profile view must keep its own artwork');
 assert.equal(attachedViews.back?.left_hand, proceduralViews.back.left_hand, 'back view must keep its own artwork');
-assert.equal(attachedViews.three_quarter?.left_hand, generatedParts.left_hand, 'three-quarter view must use generated SDXL part');
+assert.equal(attachedViews.three_quarter?.left_hand, generatedParts.left_hand, 'three-quarter view must use generated raster part');
 assert.equal(attachedViews.three_quarter?.torso, generatedParts.torso, 'generated torso must override procedural three-quarter torso');
 assert.equal(resolveCharacterPartAsset({ views: attachedViews }, 'three_quarter', 'left_hand').url, generatedParts.left_hand, 'Synfig rig resolver must select generated part');
 assert.equal(resolveCharacterPartAsset({ views: attachedViews }, 'front', 'left_hand').url, proceduralViews.front.left_hand, 'Synfig rig resolver must retain front fallback');
@@ -118,8 +117,8 @@ assert.match(buildCharacterViewReferencePrompt(character, 'profile'), /90-degree
 assert.match(buildCharacterViewReferencePrompt(character, 'back'), /rear view facing away/);
 console.log('PASS: four camera-view prompts preserve character identity and specify distinct turnaround angles.');
 
-const originalStrictMode = process.env.REQUIRE_SDXL_ARTWORK;
-process.env.REQUIRE_SDXL_ARTWORK = 'true';
+const originalStrictMode = process.env.REQUIRE_AI_RASTER_ARTWORK;
+process.env.REQUIRE_AI_RASTER_ARTWORK = 'true';
 try {
   const strictViews = {
     front: { left_hand: 'assets/generated/front-left-hand.png' },
@@ -141,31 +140,9 @@ try {
     },
   }, 'front', 'left_hand');
   assert.equal(blockedLegacy.url, null, 'strict mode must reject legacy SVG view artwork');
+  assert.match(blockedLegacy.fallbackReason ?? '', /Missing native AI raster PNG part asset/);
 } finally {
-  if (originalStrictMode === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
-  else process.env.REQUIRE_SDXL_ARTWORK = originalStrictMode;
+  if (originalStrictMode === undefined) delete process.env.REQUIRE_AI_RASTER_ARTWORK;
+  else process.env.REQUIRE_AI_RASTER_ARTWORK = originalStrictMode;
 }
-console.log('PASS: strict rig resolver selects native SDXL PNG parts across all four views and rejects SVG.');
-
-
-const provider = new SdxlArtworkProvider();
-async function expectInvalidArtworkRequest(request: Record<string, unknown>, message: string): Promise<void> {
-  try {
-    await provider.generate({ requestId: 'part-contract-test', kind: 'character_part', prompt: 'isolated cartoon part', ...request } as any);
-    assert.fail(message);
-  } catch (error) {
-    assert.ok(error instanceof SdxlArtworkProviderError, message);
-    assert.equal((error as SdxlArtworkProviderError).code, 'invalid_request', message);
-  }
-}
-await expectInvalidArtworkRequest({ characterPart: 'wing', characterId: 'amina', characterIdentityKey: 'stable-amina-key' }, 'unknown body parts must be rejected');
-await expectInvalidArtworkRequest({ characterPart: 'left_hand', characterId: 'amina' }, 'character parts must include a stable identity key');
-await expectInvalidArtworkRequest({ characterPart: 'left_hand', characterIdentityKey: 'stable-amina-key' }, 'character parts must include a character id');
-try {
-  await provider.generate({ requestId: 'wrong-kind', kind: 'character_reference', prompt: 'full character', characterPart: 'left_hand' } as any);
-  assert.fail('characterPart must not leak into non-part requests');
-} catch (error) {
-  assert.ok(error instanceof SdxlArtworkProviderError);
-  assert.equal((error as SdxlArtworkProviderError).code, 'invalid_request');
-}
-console.log('PASS: SDXL character-part requests reject unknown parts and require stable character identity.');
+console.log('PASS: strict rig resolver selects native transparent PNG parts across all four views and rejects SVG.');

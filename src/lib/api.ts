@@ -609,8 +609,6 @@ export const api = {
         };
         fluxCartoonEnabled: false;
         geminiImageEligible: false;
-        sdxlWorkerConfigured: boolean;
-        sdxlWorkerRequired: false;
       };
       neuronBudget: {
         dayUtc: string;

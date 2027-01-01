@@ -16,7 +16,7 @@ export interface CharacterArtworkAsset {
 
 
 /**
- * Generated SDXL character parts are conditioned on the full-body three-quarter
+ * Generated character parts are conditioned on the full-body three-quarter
  * reference. Override only that view; front/profile/back retain their own
  * separately materialized artwork until view-specific cutouts exist.
  */
@@ -246,7 +246,7 @@ export async function saveFullCharacterReference(
     height,
     prompt,
     characterIdentityKey: computeCharacterIdentityHash(character),
-    tags: ['frameforge', 'sdxl', '2d-cartoon', 'full-character', character.role],
+    tags: ['frameforge', '2d-cartoon', 'full-character', character.role],
     metadata: {
       characterId: character.id,
       characterName: character.name,

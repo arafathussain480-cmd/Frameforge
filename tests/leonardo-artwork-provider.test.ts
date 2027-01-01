@@ -395,8 +395,8 @@ async function main() {
   // 11. CartoonAssetPipeline integration: strict opaque environment works + writes .meta.json + cache reuse;
   //     opaque Leonardo provider is NOT used for transparent character/prop slots.
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-cf-leo-'));
-  const previousStrict = process.env.REQUIRE_SDXL_ARTWORK;
-  process.env.REQUIRE_SDXL_ARTWORK = 'true';
+  const previousStrict = process.env.REQUIRE_AI_RASTER_ARTWORK;
+  process.env.REQUIRE_AI_RASTER_ARTWORK = 'true';
   try {
     let cfEnvCalls = 0;
     const pipeline = new CartoonAssetPipeline({
@@ -459,8 +459,8 @@ async function main() {
     await pipeline.prepareEpisodeAssets(manifest);
     assert.equal(cfEnvCalls, 1, 'second prepareEpisodeAssets call should reuse cached raster background');
   } finally {
-    if (previousStrict === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
-    else process.env.REQUIRE_SDXL_ARTWORK = previousStrict;
+    if (previousStrict === undefined) delete process.env.REQUIRE_AI_RASTER_ARTWORK;
+    else process.env.REQUIRE_AI_RASTER_ARTWORK = previousStrict;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
   } finally {

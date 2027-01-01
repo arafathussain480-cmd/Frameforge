@@ -1,90 +1,31 @@
-# SDXL artwork worker contract
+# FrameForge 2D Cartoon Artwork Pipeline ($0 No-GPU Policy)
 
-FrameForge's 2D cartoon artwork pipeline uses a self-hosted SDXL Base 1.0 worker through ComfyUI. It does not call a paid hosted image API.
+SDXL/ComfyUI API and GPU workers have been completely removed from FrameForge. Production 2D cartoon artwork uses only the two approved zero-cost routes below.
 
-## Runtime and safety policy
+## Approved artwork routes
 
-- Model: SDXL Base 1.0.
-- Runtime: ComfyUI on an available self-hosted GPU session (T4 is the current target).
-- Paid fallback: disabled.
-- FLUX: disabled for 2D cartoon production.
-- Voice generation and the separate realistic-cinematic mode are outside this integration.
-- The worker reports a generation cost of $0; GPU availability is temporary and is not guaranteed.
+1. **Characters, 26 rig parts, views, 9×3 expressions, 8 visemes, and transparent props:**
+   - Supplied as verified transparent PNG assets through `manualCharacterPackImporter.ts` and the dashboard Character Library drawer (`/api/characters/:id/cartoon-pack*`, `/api/cartoon2d/props/import`).
+   - Every asset requires valid PNG headers (`16..4096`), real transparent alpha pixels, `≤ 10 MiB`, `licenseConfirmed: true`, `costUsd: 0`, and SHA-256 provenance (`pack-provenance.json` / `.provenance.json`).
+   - Missing required artwork fails closed safely; SVG or procedural placeholders are never used in strict mode.
 
-## Worker configuration
+2. **Opaque Bangladeshi environment backgrounds only:**
+   - Generated via `CloudflareLeonardoArtworkProvider` (`@cf/leonardo/phoenix-1.0` and `@cf/leonardo/lucid-origin`).
+   - Strictly bounded by `WorkersAiNeuronBudget` (shared immutable `10,000` Neurons/day free allowance; hard stop on quota exhaustion or paid/overage flags).
+   - Cloudflare Leonardo supports opaque backgrounds only—never transparency or character reference conditioning.
 
-The render runner reads these deployment secrets/environment variables:
+## Prohibited / blocked routes
 
-- `SDXL_WORKER_URL`: current HTTPS worker/tunnel URL.
-- `SDXL_WORKER_TOKEN`: bearer token shared with the worker.
-- `SDXL_WORKER_TIMEOUT_MS`: render-side request timeout.
+- **SDXL / ComfyUI API & GPU workers:** Removed.
+- **Direct Leonardo.ai REST API (`LEONARDO_API_KEY`):** Disabled (PAYG track).
+- **Google Gemini image generation:** Blocked under the strict `$0` policy.
+- **FLUX (`@cf/black-forest-labs/flux-2-klein-4b`):** Disabled for 2D cartoon production.
+- **Paid fallbacks or silent billing:** Forbidden.
 
-The Kaggle notebook starts ComfyUI and the FastAPI worker. The worker process also requires:
+## Strict mode flag
 
-- `COMFYUI_URL`: normally `http://127.0.0.1:8188`.
-- `SDXL_WORKER_TOKEN`: long random bearer token.
-- `SDXL_PUBLIC_BASE_URL`: public HTTPS tunnel URL used for signed image delivery.
-- `SDXL_IMAGE_SIGNING_SECRET`: independent signing secret.
-- `SDXL_CHECKPOINT`: defaults to `sd_xl_base_1.0.safetensors`.
+Set `REQUIRE_AI_RASTER_ARTWORK=true` to enforce strict raster artwork validation:
 
-Never commit tokens, signing secrets, or temporary tunnel URLs. Update the GitHub `SDXL_WORKER_URL` secret whenever the Kaggle quick-tunnel URL changes.
-
-## Health and compatibility gate
-
-`GET /health` reports readiness, GPU/checkpoint information, and policy/build fields. Strict rendering requires all of the following:
-
-- `ready: true`
-- `provider: "sdxl-comfyui"`
-- `model: "sdxl-base-1.0"`
-- `workerBuild: "cutout-rgba-v2"`
-- `cutoutFormatVersion: 2`
-- `backgroundRemovalAvailable: true`
-- `paidFallbackEnabled: false`
-- `fluxEnabled: false`
-
-The render runner checks this before artwork generation. An unavailable, unhealthy, or outdated worker stops the render before generation starts.
-
-## Artwork generation contract
-
-`POST /v1/artwork/generate` accepts the supported artwork kinds:
-
-- `character_reference`
-- `character_pose`
-- `character_part`
-- `character_expression`
-- `environment_background`
-- `story_prop`
-
-Requests are fixed to `provider: "sdxl-comfyui"`, `model: "sdxl-base-1.0"`, `allowPaidFallback: false`, and `allowFlux: false`. The worker rejects requests that violate this policy. Character artwork is processed by the local background-removal runtime and must return a PNG with real transparent pixels. Reference-image conditioning is supported for identity and view consistency.
-
-## Rig V2 pipeline integration
-
-The Rig V2 asset pipeline can generate and cache:
-
-- A full-body transparent character identity reference.
-- Transparent character turnaround references for the camera views required by the episode.
-- The 26 articulated character body-part PNG assets for each required view.
-- Requested facial-expression overlays and all eight mouth visemes.
-- A scene-specific SDXL environment background image.
-
-The existing Synfig Rig V2, motion, timing, camera, lip-sync, and FFmpeg assembly systems remain responsible for animation and video assembly. SDXL supplies artwork; it does not replace the animation engine.
-
-## Strict production mode
-
-The GitHub Actions render workflow sets `REQUIRE_SDXL_ARTWORK=true`.
-
-In this mode:
-
-- The worker must pass the live compatibility gate before generation.
-- Missing or invalid transparent character references, body parts, required views, expression layers, or visemes fail episode preparation. Procedural SVG character fallback is rejected.
-- Each scene must have a verified SDXL environment image. The strict branch uses that image as the environment background and does not materialize or restore the legacy procedural SVG sky/mid/ground/foreground planes.
-- A failed SDXL environment request is fatal in strict mode; the non-strict procedural environment fallback is not accepted.
-- Paid APIs and FLUX remain disabled.
-
-Outside strict mode, legacy procedural assets may still be used for development/compatibility. Do not interpret a non-strict render as proof that the SDXL-only production path passed.
-
-## Background and production limitations
-
-An SDXL environment background is currently a single generated image, not a true independently generated five-layer parallax environment. Synfig supplies the existing rigging and animation; this integration does not claim automatic depth segmentation of the SDXL background.
-
-The worker needs an active Kaggle GPU/ComfyUI session during generation. It is not an always-on service. A passing code gate or worker health check alone does not establish production readiness: the strict worker health check, a real SDXL render, MP4 inspection, and the visual/technical QA gate must all pass before the cartoon pipeline is called production-ready.
+- Pre-flight validates verified character pack, 26 transparent body parts, required views, 9 expressions, 8 visemes, transparent props, and animals before calling Cloudflare for backgrounds.
+- Opaque environment backgrounds must come from verified cache, Cloudinary restore, or `CloudflareLeonardoArtworkProvider`.
+- Rig compilation defaults to `synfig-rig-v1`; `synfig-rig-v2` remains opt-in.

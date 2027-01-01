@@ -291,14 +291,23 @@ export async function reportProgressRemoteSafe(
   progressUrl: string | null | undefined,
   record: EpisodeProgressRecord,
   fetchImpl: typeof fetch = fetch,
+  bearerToken?: string | null,
 ): Promise<void> {
   if (!progressUrl) return;
   try {
     const parsed = new URL(progressUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return;
+    // Never transmit bearer/access tokens inside URL query parameters.
+    const token = (bearerToken ?? process.env.PIPELINE_ACCESS_TOKEN ?? '').trim();
+    parsed.searchParams.delete('token');
+    parsed.searchParams.delete('access_token');
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     await fetchImpl(parsed.toString(), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(record),
       signal: AbortSignal.timeout(5_000),
     });
@@ -410,17 +419,24 @@ export class EpisodeProgressTracker {
   public readonly record: EpisodeProgressRecord;
   public readonly progressPath: string;
   private readonly progressUrl: string | null;
+  private readonly bearerToken: string | null;
 
-  constructor(record: EpisodeProgressRecord, progressPath: string, progressUrl?: string | null) {
+  constructor(
+    record: EpisodeProgressRecord,
+    progressPath: string,
+    progressUrl?: string | null,
+    bearerToken?: string | null,
+  ) {
     this.record = record;
     this.progressPath = progressPath;
     this.progressUrl = progressUrl ?? null;
+    this.bearerToken = bearerToken ?? null;
   }
 
   private async persist(): Promise<void> {
     this.record.updatedAt = new Date().toISOString();
     writeProgressAtomic(this.progressPath, this.record);
-    await reportProgressRemoteSafe(this.progressUrl, this.record);
+    await reportProgressRemoteSafe(this.progressUrl, this.record, fetch, this.bearerToken);
   }
 
   public getScene(sceneId: string): SceneProgressEntry | undefined {

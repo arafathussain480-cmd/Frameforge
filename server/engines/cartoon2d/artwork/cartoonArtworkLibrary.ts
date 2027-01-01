@@ -105,8 +105,8 @@ export interface CartoonArtworkLibraryLookup {
 }
 
 /**
- * Restores a previously generated image from Cloudinary when the temporary SDXL
- * worker is unavailable. Rejected assets are never returned; downloaded bytes
+ * Restores a previously generated image from Cloudinary when no live artwork
+ * provider is available. Rejected assets are never returned; downloaded bytes
  * are SHA-256 checked before they can enter the local render cache.
  */
 export async function restoreCartoonArtworkFromLibrary(

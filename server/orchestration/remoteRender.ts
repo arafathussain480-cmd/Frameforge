@@ -17,13 +17,36 @@ const execFileAsync = promisify(execFile);
 
 const EPISODE_WORKFLOW_FILE = 'render-2d-episode.yml';
 
+const EPHEMERAL_MANIFEST_KEY = crypto.randomBytes(32).toString('hex');
+
 function getManifestSigningKey(): string {
   return (
     (process.env.WORKER_CALLBACK_SECRET ?? '').trim() ||
     (process.env.DASHBOARD_SESSION_SECRET ?? '').trim() ||
     (process.env.CLOUDINARY_API_SECRET ?? '').trim() ||
-    'frameforge-ephemeral-manifest-key'
+    EPHEMERAL_MANIFEST_KEY
   );
+}
+
+/** Strips query tokens, Bearer credentials, and known secret values from log/error text. */
+export function redactSecretsFromText(input: string): string {
+  let out = input
+    .replace(/([?&](?:token|access_token|api_key|sig|signature)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]');
+  for (const envName of [
+    'WORKER_CALLBACK_SECRET',
+    'DASHBOARD_SESSION_SECRET',
+    'CLOUDINARY_API_SECRET',
+    'GITHUB_TOKEN',
+    'PIPELINE_ACCESS_TOKEN',
+    'CLOUDFLARE_AI_API_TOKEN',
+  ]) {
+    const val = (process.env[envName] ?? '').trim();
+    if (val && val.length >= 8) {
+      out = out.split(val).join('[REDACTED]');
+    }
+  }
+  return out;
 }
 
 export function createManifestAccessToken(runId: string, expiresAtMs: number): string {
@@ -59,9 +82,7 @@ export async function buildManifestWithSignedAssets(params: {
 }): Promise<EpisodeManifest> {
   const cloned = structuredClone(params.manifest);
   const baseUrl = (params.appUrl ?? '').trim().replace(/\/+$/, '');
-  const token =
-    params.signedToken?.trim() ||
-    createManifestAccessToken(params.runId, Date.now() + 2 * 60 * 60 * 1000);
+  void params.signedToken;
 
   // Attach completed Mithi voice segment durations & signed HTTPS URLs.
   if (params.voiceJobId) {
@@ -95,7 +116,8 @@ export async function buildManifestWithSignedAssets(params: {
             }
             line.voiceSegmentId = match.segmentId;
             if (baseUrl.startsWith('https://') && match.exists) {
-              line.audioUrl = `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/voice/${encodeURIComponent(match.downloadKey)}?token=${encodeURIComponent(token)}`;
+              // Authenticated via Authorization: Bearer header (PIPELINE_ACCESS_TOKEN); never embed tokens in URL query strings.
+              line.audioUrl = `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/voice/${encodeURIComponent(match.downloadKey)}`;
             }
             // Do not expose server-local disk paths to remote runners.
             delete line.audioFilePath;
@@ -134,7 +156,7 @@ export async function buildManifestWithSignedAssets(params: {
       mimeType: media.logo.logo?.mimeType ?? null,
       logoUrl:
         hasLogoFile && baseUrl.startsWith('https://')
-          ? `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/logo?token=${encodeURIComponent(token)}`
+          ? `${baseUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/logo`
           : null,
     },
   };
@@ -327,9 +349,11 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
     };
   }
 
-  const accessToken = createManifestAccessToken(params.runId, Date.now() + 2 * 60 * 60 * 1000);
-  const manifestUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/manifest?token=${encodeURIComponent(accessToken)}`;
-  const progressUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/progress?token=${encodeURIComponent(accessToken)}`;
+  // Never embed signed tokens inside GitHub Actions workflow_dispatch inputs (persisted in run history).
+  // Runners must authenticate using the PIPELINE_ACCESS_TOKEN GitHub Secret sent via Authorization: Bearer.
+  const manifestUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/manifest`;
+  const progressUrl = `${cfg.appUrl}/api/pipeline/runs/${encodeURIComponent(params.runId)}/progress`;
+  const rigVersion = process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true' ? 'synfig-rig-v2' : 'synfig-rig-v1';
 
   // Record estimated GitHub Actions minutes for quota visibility (never blocks unverified default setup).
   try {
@@ -359,6 +383,8 @@ export async function dispatchAndAwaitRemote2dEpisodeRender(params: {
         job_id: params.runId,
         manifest_url: manifestUrl,
         progress_url: progressUrl,
+        rig_version: rigVersion,
+        require_ai_raster_artwork: process.env.REQUIRE_AI_RASTER_ARTWORK === 'false' ? 'false' : 'true',
         require_tts: params.requireTts ? 'true' : 'false',
         allow_gemini_tts_fallback: 'false',
       },

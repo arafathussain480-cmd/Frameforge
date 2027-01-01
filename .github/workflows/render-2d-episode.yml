@@ -8,9 +8,21 @@ on:
         description: "Frameforge job ID"
         required: true
       manifest_url:
-        description: "Optional HTTPS URL to an episode manifest JSON (omit to use the small 3-second, one-character SDXL pilot)"
+        description: "Optional HTTPS URL to an episode manifest JSON (omit to run the minimal smoke manifest; never include tokens in URL)"
         required: false
         default: ""
+      rig_version:
+        description: "Rig compiler version (synfig-rig-v1 default; synfig-rig-v2 opt-in)"
+        required: false
+        default: "synfig-rig-v1"
+        type: choice
+        options:
+          - synfig-rig-v1
+          - synfig-rig-v2
+      require_ai_raster_artwork:
+        description: "Fail closed if required verified transparent PNG character/prop packs or raster backgrounds are missing"
+        required: false
+        default: "true"
       require_tts:
         description: "Legacy flag (default false). Production voice generation runs via Mithi on the app server before dispatch."
         required: false
@@ -20,7 +32,7 @@ on:
         required: false
         default: "false"
       progress_url:
-        description: "Optional HTTPS endpoint to receive live progress.json updates during rendering"
+        description: "Optional HTTPS endpoint to receive live progress.json updates (authenticated via Authorization Bearer secret, never URL query tokens)"
         required: false
         default: ""
 
@@ -61,6 +73,8 @@ jobs:
         id: manifest
         env:
           MANIFEST_URL: ${{ inputs.manifest_url }}
+          RIG_VERSION: ${{ inputs.rig_version }}
+          PIPELINE_ACCESS_TOKEN: ${{ secrets.PIPELINE_ACCESS_TOKEN }}
         run: |
           mkdir -p out
           if [ -n "$MANIFEST_URL" ]; then
@@ -69,7 +83,14 @@ jobs:
                 const fs = require('node:fs');
                 const url = new URL(process.env.MANIFEST_URL);
                 if (url.protocol !== 'https:') throw new Error('manifest_url must use https://');
-                const res = await fetch(url.toString());
+                if (url.searchParams.has('token') || url.searchParams.has('access_token')) {
+                  throw new Error('manifest_url must not contain secret tokens in query parameters. Configure PIPELINE_ACCESS_TOKEN secret instead.');
+                }
+                const headers = {};
+                if (process.env.PIPELINE_ACCESS_TOKEN) {
+                  headers.Authorization = 'Bearer ' + process.env.PIPELINE_ACCESS_TOKEN;
+                }
+                const res = await fetch(url.toString(), { headers, redirect: 'error' });
                 if (!res.ok) throw new Error('Failed to fetch manifest: HTTP ' + res.status);
                 const text = await res.text();
                 JSON.parse(text);
@@ -77,55 +98,58 @@ jobs:
               })().catch((err) => { console.error(err.message); process.exit(1); });
             "
           else
-            cat <<'JSON' > out/manifest.json
-          {
-            "schemaVersion": 1,
-            "rigCompilerVersion": "synfig-rig-v2",
-            "id": "sdxl_single_scene_pilot",
-            "title": "FrameForge SDXL Single-Character Pilot",
-            "width": 640,
-            "height": 360,
-            "fps": 24,
-            "characters": [
-              {
-                "id": "mira",
-                "name": "Mira",
-                "role": "lead",
-                "description": "Curious inventor",
-                "personality": "Optimistic",
-                "voiceId": "Kore",
-                "voiceStyle": "Cheerful",
-                "heightScale": 1.0,
-                "buildScale": 1.0,
-                "palette": {
-                  "skinHex": "#F1C7A3",
-                  "hairHex": "#1F2937",
-                  "shirtHex": "#3B82F6",
-                  "pantsHex": "#1E293B",
-                  "accentHex": "#F59E0B"
-                },
-                "rigVersion": "synfig-rig-v2"
-              }
-            ],
-            "scenes": [
-              {
-                "id": "scene_01",
-                "index": 1,
-                "title": "Park Arrival",
-                "durationSeconds": 3,
-                "backgroundPreset": "sunny_park",
-                "cameraMove": "pan_right",
-                "transitionOut": "cut",
-                "transitionDurationSeconds": 0,
-                "characters": [
-                  { "characterId": "mira", "positionX": -0.6, "facing": "right", "expression": "happy", "action": "wave" }
+            node -e "
+              const fs = require('node:fs');
+              const rigVersion = process.env.RIG_VERSION === 'synfig-rig-v2' ? 'synfig-rig-v2' : 'synfig-rig-v1';
+              const manifest = {
+                schemaVersion: 1,
+                rigCompilerVersion: rigVersion,
+                id: 'frameforge_smoke_pilot',
+                title: 'FrameForge Single-Character Pilot',
+                width: 640,
+                height: 360,
+                fps: 24,
+                characters: [
+                  {
+                    id: 'mira',
+                    name: 'Mira',
+                    role: 'lead',
+                    description: 'Curious inventor',
+                    personality: 'Optimistic',
+                    voiceId: 'Kore',
+                    voiceStyle: 'Cheerful',
+                    heightScale: 1.0,
+                    buildScale: 1.0,
+                    palette: {
+                      skinHex: '#F1C7A3',
+                      hairHex: '#1F2937',
+                      shirtHex: '#3B82F6',
+                      pantsHex: '#1E293B',
+                      accentHex: '#F59E0B',
+                    },
+                    rigVersion,
+                  },
                 ],
-                "dialogue": [],
-                "musicCues": []
-              }
-            ]
-          }
-          JSON
+                scenes: [
+                  {
+                    id: 'scene_01',
+                    index: 1,
+                    title: 'Park Arrival',
+                    durationSeconds: 3,
+                    backgroundPreset: 'sunny_park',
+                    cameraMove: 'pan_right',
+                    transitionOut: 'cut',
+                    transitionDurationSeconds: 0,
+                    characters: [
+                      { characterId: 'mira', positionX: -0.6, facing: 'right', expression: 'happy', action: 'wave' },
+                    ],
+                    dialogue: [],
+                    musicCues: [],
+                  },
+                ],
+              };
+              fs.writeFileSync('out/manifest.json', JSON.stringify(manifest, null, 2), 'utf8');
+            "
           fi
           node --import tsx -e "
             import fs from 'node:fs';
@@ -165,11 +189,14 @@ jobs:
           MEDIA_STORAGE_PROVIDER: cloudinary
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PERSISTENCE_BACKEND: ${{ secrets.DATABASE_URL != '' && 'postgres' || 'file' }}
-          SDXL_WORKER_URL: ${{ secrets.SDXL_WORKER_URL }}
-          SDXL_WORKER_TOKEN: ${{ secrets.SDXL_WORKER_TOKEN }}
-          SDXL_WORKER_TIMEOUT_MS: '900000'
-          REQUIRE_SDXL_ARTWORK: 'true'
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_AI_API_TOKEN: ${{ secrets.CLOUDFLARE_AI_API_TOKEN }}
+          CLOUDFLARE_AI_ENABLE: ${{ secrets.CLOUDFLARE_AI_ENABLE }}
+          CLOUDFLARE_AI_ZERO_COST_CONFIRMED: ${{ secrets.CLOUDFLARE_AI_ZERO_COST_CONFIRMED }}
+          REQUIRE_AI_RASTER_ARTWORK: ${{ inputs.require_ai_raster_artwork }}
+          RIG_COMPILER_VERSION: ${{ inputs.rig_version }}
           REQUIRE_TTS: ${{ inputs.require_tts }}
+          PIPELINE_ACCESS_TOKEN: ${{ secrets.PIPELINE_ACCESS_TOKEN }}
           AUDIO_CACHE_DIR: out/audio-cache
           SCENE_CACHE_DIR: out/scene-cache
           PROGRESS_FILE: out/progress.json

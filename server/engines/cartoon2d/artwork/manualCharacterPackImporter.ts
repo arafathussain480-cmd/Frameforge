@@ -457,7 +457,7 @@ export function importManualCharacterPackToCache(input: {
 /**
  * Verifies whether a character cache directory contains a provenance-backed,
  * user-supplied transparent PNG full-body reference (so local offline packs
- * do not falsely fail demanding a public HTTPS SDXL conditioning URL).
+ * do not falsely fail demanding a public HTTPS conditioning URL).
  */
 export function hasVerifiedLocalManualCharacterPack(
   characterDir: string,

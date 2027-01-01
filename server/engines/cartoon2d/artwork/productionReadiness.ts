@@ -51,10 +51,6 @@ export interface CartoonProductionReadinessReport {
       supportsReferenceConditioning: false;
       blockedReason: string | null;
     };
-    sdxlOptionalGpuWorker: {
-      configured: boolean;
-      required: false;
-    };
     geminiImage: {
       eligible: false;
       blockedReason: string;
@@ -80,7 +76,6 @@ export interface CartoonProductionReadinessReport {
 export interface EvaluateReadinessOptions {
   strictModeEnabled?: boolean;
   cloudflareLeonardoConfig?: CloudflareLeonardoConfigStatus | null;
-  sdxlWorkerConfigured?: boolean;
   neuronBudgetStatus?: WorkersAiDailyNeuronStatus | null;
   cachedCharacterIds?: Set<string>;
   cachedPropIds?: Set<string>;
@@ -97,7 +92,7 @@ export function evaluateCartoonProductionReadiness(
 ): CartoonProductionReadinessReport {
   const strictModeEnabled =
     options.strictModeEnabled ??
-    (process.env.REQUIRE_SDXL_ARTWORK === 'true' || process.env.REQUIRE_AI_RASTER_ARTWORK === 'true');
+    (process.env.REQUIRE_AI_RASTER_ARTWORK === 'true');
 
   const characters = episode.characters ?? [];
   const scenes = episode.scenes ?? [];
@@ -107,7 +102,6 @@ export function evaluateCartoonProductionReadiness(
   );
 
   const cf = options.cloudflareLeonardoConfig ?? null;
-  const sdxlConfigured = Boolean(options.sdxlWorkerConfigured);
   const cachedChars = options.cachedCharacterIds ?? new Set<string>();
   const cachedProps = options.cachedPropIds ?? new Set<string>();
   const budget = options.neuronBudgetStatus ?? null;
@@ -140,12 +134,12 @@ export function evaluateCartoonProductionReadiness(
     .filter((_, idx) => !cachedProps.has(props[idx].propId));
 
   if (strictModeEnabled) {
-    if (uncachedCharacterIds.length > 0 && !sdxlConfigured) {
+    if (uncachedCharacterIds.length > 0) {
       blockers.push({
         category: 'characters',
         code: 'transparent_reference_character_provider_unavailable',
         message:
-          'No eligible $0, no-GPU provider supports transparent cutout + reference-conditioned character generation. Cloudflare Leonardo (@cf/leonardo/phoenix-1.0, @cf/leonardo/lucid-origin) supports opaque backgrounds only and cannot be substituted for character rigs.',
+          'No eligible $0, no-GPU provider supports transparent cutout + reference-conditioned character generation. Supply verified transparent PNG character packs via manualCharacterPackImporter. Cloudflare Leonardo supports opaque backgrounds only.',
         affectedIds: uncachedCharacterIds,
       });
       blockers.push({
@@ -156,12 +150,12 @@ export function evaluateCartoonProductionReadiness(
       });
     }
 
-    if (uncachedPropIds.length > 0 && !sdxlConfigured) {
+    if (uncachedPropIds.length > 0) {
       blockers.push({
         category: 'props',
         code: 'transparent_prop_provider_unavailable',
         message:
-          'No eligible $0, no-GPU provider supplies transparent PNG prop cutouts. Refusing SVG prop placeholders and stopping before spending Neurons on backgrounds.',
+          'No eligible $0, no-GPU provider supplies transparent PNG prop cutouts. Import verified transparent PNG props; refusing SVG prop placeholders and stopping before spending Neurons on backgrounds.',
         affectedIds: uncachedPropIds,
       });
     }
@@ -176,7 +170,7 @@ export function evaluateCartoonProductionReadiness(
       });
     }
 
-    if (scenes.length > 0 && !cfEligible && !sdxlConfigured) {
+    if (scenes.length > 0 && !cfEligible) {
       blockers.push({
         category: 'environments',
         code: 'environment_raster_provider_unavailable',
@@ -203,11 +197,6 @@ export function evaluateCartoonProductionReadiness(
       'Cloudflare Workers AI usage includes estimated unreported Neurons (inline usage omitted on binary responses); estimates are counted conservatively toward the 10,000 Neurons/day cap and are NOT confirmed usage.',
     );
   }
-  if (sdxlConfigured) {
-    warnings.push(
-      'Optional SDXL/ComfyUI worker URL is configured. FrameForge no-GPU mode does not require or activate GPU workers.',
-    );
-  }
 
   return {
     readyForStrictRasterRender: blockers.length === 0,
@@ -229,10 +218,6 @@ export function evaluateCartoonProductionReadiness(
         supportsTransparency: false,
         supportsReferenceConditioning: false,
         blockedReason: cfBlockedReason,
-      },
-      sdxlOptionalGpuWorker: {
-        configured: sdxlConfigured,
-        required: false,
       },
       geminiImage: {
         eligible: false,

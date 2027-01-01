@@ -277,10 +277,10 @@ export function resolveCharacterPartAsset(
   view: CharacterViewAngle,
   part: CharacterBodyPart,
 ): ResolvedPartAsset {
-  // Strict production mode may consume only native SDXL part URLs.
+  // Strict production mode may consume only native transparent PNG part URLs.
   // Legacy per-view SVGs (including rasterized PNG copies) are never accepted
-  // as substitutes. Until separate SDXL views exist, unsupported angles fail closed.
-  if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+  // as substitutes. Until separate views exist, unsupported angles fail closed.
+  if (process.env.REQUIRE_AI_RASTER_ARTWORK === 'true') {
     const strictCandidate = (view === 'three_quarter' ? pack?.partUrls?.[part] : undefined)
       ?? pack?.views?.[view]?.[part];
     if (strictCandidate && isUsableAssetPathOrUrl(strictCandidate) && /\.png(?:$|[?#])/i.test(strictCandidate)) {
@@ -295,7 +295,7 @@ export function resolveCharacterPartAsset(
       part,
       url: null,
       source: 'fallback_procedural',
-      fallbackReason: `Missing native SDXL PNG part asset for ${view}/${part}; legacy SVG artwork is disabled`,
+      fallbackReason: `Missing native AI raster PNG part asset for ${view}/${part}; legacy SVG artwork is disabled`,
     };
   }
 
@@ -310,7 +310,7 @@ export function resolveCharacterPartAsset(
         part,
         url: null,
         source: 'fallback_procedural',
-        fallbackReason: `Missing or unreadable SDXL part asset for ${part}`,
+        fallbackReason: `Missing or unreadable raster part asset for ${part}`,
       };
     }
   }

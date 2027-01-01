@@ -1053,8 +1053,8 @@ function buildEightVisemeSwitchXml(
   // Prefer illustrated SVG mouth artwork from rigAssetPack.visemes when available; fall back safely.
   const visemeLayers = ALL_VISEMES.map((v) => {
     const resolved = resolveCharacterVisemeAsset(design.rigAssetPack, v);
-    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !resolved.url) {
-      throw new Error(`Strict SDXL render cannot use procedural mouth artwork for ${design.id}/${v}.`);
+    if (process.env.REQUIRE_AI_RASTER_ARTWORK === 'true' && !resolved.url) {
+      throw new Error(`Strict raster render cannot use procedural mouth artwork for ${design.id}/${v}.`);
     }
     const content = resolved.url
       ? importImageLayer(`Viseme_${v}_Art`, resolved.url, 0.24, 0, 0)
@@ -1295,26 +1295,26 @@ function compileCharacterRigLayerV2(
   const partUrl = (part: Parameters<typeof resolveCharacterPartAsset>[2]): string | undefined =>
     resolveCharacterPartAsset(design.rigAssetPack, view, part).url ?? undefined;
 
-  if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+  if (process.env.REQUIRE_AI_RASTER_ARTWORK === 'true') {
     const missingParts = CHARACTER_BODY_PARTS.filter((part) => {
       const resolved = resolveCharacterPartAsset(design.rigAssetPack, view, part);
       return !resolved.url || !/\.png(?:$|[?#])/i.test(resolved.url);
     });
     if (missingParts.length) {
-      throw new Error(`Strict SDXL character artwork is incomplete for ${design.id} (${view}); missing transparent PNG body parts: ${missingParts.join(', ')}. SVG/procedural character fallback is disabled.`);
+      throw new Error(`Strict raster character artwork is incomplete for ${design.id} (${view}); missing transparent PNG body parts: ${missingParts.join(', ')}. SVG/procedural character fallback is disabled.`);
     }
     const missingVisemes = ALL_VISEMES.filter((viseme) => {
       const resolved = resolveCharacterVisemeAsset(design.rigAssetPack, viseme);
       return !resolved.url || !/\.png(?:$|[?#])/i.test(resolved.url);
     });
     if (missingVisemes.length) {
-      throw new Error(`Strict SDXL lip artwork is incomplete for ${design.id}; missing PNG visemes: ${missingVisemes.join(', ')}. Procedural mouth fallback is disabled.`);
+      throw new Error(`Strict raster lip artwork is incomplete for ${design.id}; missing PNG visemes: ${missingVisemes.join(', ')}. Procedural mouth fallback is disabled.`);
     }
     const expressionLayers = (['eyebrows', 'eyelids', 'mouth'] as const)
       .map((layer) => ({ layer, url: resolveExpressionAssetUrl(design, placement.expression, layer) }))
       .filter((asset) => !asset.url || !/\.png(?:$|[?#])/i.test(asset.url));
     if (expressionLayers.length) {
-      throw new Error(`Strict SDXL expression artwork is incomplete for ${design.id} (${placement.expression}); missing PNG layers: ${expressionLayers.map((asset) => asset.layer).join(', ')}.`);
+      throw new Error(`Strict raster expression artwork is incomplete for ${design.id} (${placement.expression}); missing PNG layers: ${expressionLayers.map((asset) => asset.layer).join(', ')}.`);
     }
   }
 
@@ -1855,13 +1855,13 @@ function buildEnvironmentPlanesV2(
     foreground: resolveEnvironmentLayerAsset(scene.environmentSpec, 'foreground').url,
   };
 
-  if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+  if (process.env.REQUIRE_AI_RASTER_ARTWORK === 'true') {
     if (!urls.far) {
-      throw new Error(`Required SDXL background PNG is missing for scene ${scene.id}; refusing procedural SVG environment artwork.`);
+      throw new Error(`Required AI raster background PNG is missing for scene ${scene.id}; refusing procedural SVG environment artwork.`);
     }
     return {
       skyXml: '',
-      farXml: importImageLayer('SDXL_Environment_Background', urls.far, 1, 0, 0, ENV_LAYER_BOUNDS),
+      farXml: importImageLayer('AI_Raster_Environment_Background', urls.far, 1, 0, 0, ENV_LAYER_BOUNDS),
       midXml: '',
       actorGroundXml: '',
       fgXml: '',
