@@ -565,6 +565,12 @@ export class ImageQuotaLedger {
     };
   }
 
+  public async listRecordsForDayUtc(dayUtc: string): Promise<ImageUsageRecord[]> {
+    const monthUtc = dayUtc.slice(0, 7);
+    const records = await this.listRecordsForMonth(monthUtc);
+    return records.filter((r) => utcDayKey(r.createdAt) === dayUtc);
+  }
+
   private async persistRecord(rec: ImageUsageRecord): Promise<void> {
     if (this.isPg()) {
       const pool = getPool();

@@ -11,9 +11,15 @@ import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
+import {
+  CloudflareLeonardoArtworkProvider,
+  LeonardoArtworkError,
+  type CloudflareLeonardoModelId,
+} from './artwork/leonardoArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
+import { validateGeneratedImageBuffer } from '../images/validation.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -137,6 +143,7 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private sdxlArtworkProvider?: SdxlArtworkProvider;
+  private cloudflareLeonardoProvider?: CloudflareLeonardoArtworkProvider;
 
   constructor(options: {
     cacheRootDir: string;
@@ -146,6 +153,7 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     sdxlArtworkProvider?: SdxlArtworkProvider;
+    cloudflareLeonardoProvider?: CloudflareLeonardoArtworkProvider;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -154,16 +162,34 @@ export class CartoonAssetPipeline {
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
     this.sdxlArtworkProvider = options.sdxlArtworkProvider;
+    this.cloudflareLeonardoProvider = options.cloudflareLeonardoProvider;
+  }
+
+  private getActiveEnvironmentProvider(): { provider: string; eligible: boolean } {
+    const cfConfig = this.cloudflareLeonardoProvider?.getConfiguration();
+    if (cfConfig?.eligibleForLiveGeneration) {
+      return { provider: cfConfig.provider, eligible: true };
+    }
+    if (this.sdxlArtworkProvider?.getConfiguration().configured) {
+      return { provider: 'sdxl-comfyui', eligible: true };
+    }
+    return { provider: 'none', eligible: false };
   }
 
   public getServiceStatus() {
     const cloud = this.cloudinary?.getConfiguration?.() ?? { configured: false };
     const flux = this.fluxProvider?.getConfiguration?.() ?? { configured: false };
+    const cfLeonardo = this.cloudflareLeonardoProvider?.getConfiguration();
+    const activeEnv = this.getActiveEnvironmentProvider();
     return {
       cloudinaryConfigured: Boolean(cloud.configured),
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
       sdxlArtworkConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
+      cloudflareLeonardoConfigured: Boolean(cfLeonardo?.configured),
+      cloudflareLeonardoEligible: Boolean(cfLeonardo?.eligibleForLiveGeneration),
+      geminiImageBlockedByZeroCostPolicy: true,
+      activeProvider: activeEnv.provider,
     };
   }
 
@@ -186,7 +212,17 @@ export class CartoonAssetPipeline {
     const environmentLayersByScene: Record<string, Record<string, string>> = {};
     const environmentMetaByScene: Record<string, { environmentType: any; packId: string; packHash: string; layers: Record<string, string> }> = {};
 
-    const materializeSdxlEnvironment = async (scene: EpisodeManifest['scenes'][number], environmentType: string, timeOfDay: string, weather: string): Promise<string | null> => {
+    const materializeSdxlEnvironment = async (scene: EpisodeManifest['scenes'][number], environmentType: string, timeOfDay: string, weather: string): Promise<{
+      filePath: string;
+      source: string;
+      model: string;
+      checksumSha256: string;
+      width: number;
+      height: number;
+      estimatedNeurons: number | null;
+      costUsd: null;
+      costStatus: string;
+    } | null> => {
       const prompt = [
         'Cinematic highly detailed 2D animated film background, hand-painted layered environment art',
         `Setting: ${environmentType}`,
@@ -199,15 +235,37 @@ export class CartoonAssetPipeline {
       const identity = crypto.createHash('sha256').update(prompt).digest('hex');
       const targetDir = path.join(this.cacheRootDir, 'environments', 'sdxl');
       const targetPath = path.join(targetDir, `${identity}.png`);
-      if (fs.existsSync(targetPath)) {
+      const metaPath = path.join(targetDir, `${identity}.meta.json`);
+      for (const cachedExt of ['png', 'jpg', 'webp'] as const) {
+        const candidatePath = path.join(targetDir, `${identity}.${cachedExt}`);
+        if (!fs.existsSync(candidatePath)) continue;
         try {
-          const cached = validateCartoonAssetBuffer(fs.readFileSync(targetPath), 'png');
-          if (cached.ok && cached.width && cached.height) return targetPath;
+          const cachedBytes = fs.readFileSync(candidatePath);
+          const cached = cachedExt === 'png'
+            ? validateCartoonAssetBuffer(cachedBytes, 'png')
+            : validateGeneratedImageBuffer(cachedBytes);
+          if (cached.ok && cached.width && cached.height) {
+            let meta: Record<string, unknown> = {};
+            try {
+              if (fs.existsSync(metaPath)) meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            } catch { /* ignore unreadable sidecar */ }
+            return {
+              filePath: candidatePath,
+              source: typeof meta.source === 'string' ? meta.source : 'cached-raster',
+              model: typeof meta.model === 'string' ? meta.model : 'unknown',
+              checksumSha256: crypto.createHash('sha256').update(cachedBytes).digest('hex'),
+              width: cached.width,
+              height: cached.height,
+              estimatedNeurons: typeof meta.estimatedNeurons === 'number' ? meta.estimatedNeurons : null,
+              costUsd: null,
+              costStatus: typeof meta.costStatus === 'string' ? meta.costStatus : 'unverified',
+            };
+          }
         } catch { /* Rebuild a corrupt cache entry. */ }
       }
       try {
-        // Cloudinary is the durable fallback: restore verified artwork before
-        // checking whether the temporary Colab/T4 worker is online.
+        // Cloudinary is the durable library cache: restore verified artwork before
+        // calling any upstream generation endpoint.
         if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
           const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
             kind: 'environment_background',
@@ -224,10 +282,100 @@ export class CartoonAssetPipeline {
               fs.writeFileSync(tempPath, restored.data);
               fs.renameSync(tempPath, targetPath);
               cacheHits++;
-              return targetPath;
+              return {
+                filePath: targetPath,
+                source: 'cloudinary-library',
+                model: 'cached-approved-raster',
+                checksumSha256: restored.checksumSha256,
+                width: validation.width,
+                height: validation.height,
+                estimatedNeurons: null,
+                costUsd: null,
+                costStatus: 'reused_cached_asset',
+              };
             }
           }
         }
+
+        // Priority 1 (no-GPU): Cloudflare Workers AI Leonardo opaque background generation
+        // Strictly gated by CLOUDFLARE_AI_ENABLE=true + CLOUDFLARE_AI_ZERO_COST_CONFIRMED=true.
+        if (this.cloudflareLeonardoProvider?.getConfiguration().eligibleForLiveGeneration) {
+          const envModelRaw = (process.env.CLOUDFLARE_LEONARDO_ENV_MODEL ?? '').trim();
+          const cfModel: CloudflareLeonardoModelId =
+            envModelRaw === '@cf/leonardo/lucid-origin'
+              ? '@cf/leonardo/lucid-origin'
+              : '@cf/leonardo/phoenix-1.0';
+          const cfResult = await this.cloudflareLeonardoProvider.generate({
+            requestId: `env-cf-${identity.slice(0, 28)}`,
+            modelId: cfModel,
+            prompt: prompt.slice(0, 2000),
+            negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
+            width: 1024,
+            height: 576,
+          });
+          const ext = cfResult.imageInfo.extension === 'jpg' ? 'jpg' : cfResult.imageInfo.extension === 'webp' ? 'webp' : 'png';
+          const cfPath = path.join(targetDir, `${identity}.${ext}`);
+          fs.mkdirSync(targetDir, { recursive: true });
+          const tempPath = `${cfPath}.${process.pid}.tmp`;
+          fs.writeFileSync(tempPath, cfResult.imageBuffer);
+          fs.renameSync(tempPath, cfPath);
+          const metaRecord = {
+            source: cfResult.provider,
+            transport: cfResult.transport,
+            model: cfResult.modelId,
+            upstreamModelIdentifier: cfResult.upstreamModelIdentifier,
+            requestId: cfResult.requestId,
+            sha256: cfResult.sha256,
+            width: cfResult.width,
+            height: cfResult.height,
+            hasTransparentPixels: cfResult.hasTransparentPixels,
+            estimatedNeurons: cfResult.estimatedNeurons,
+            actualNeurons: cfResult.actualNeurons,
+            usageSource: cfResult.usageSource,
+            costUsd: cfResult.costUsd,
+            costStatus: cfResult.costStatus,
+            billingTrack: cfResult.billingTrack,
+          };
+          fs.writeFileSync(path.join(targetDir, `${identity}.meta.json`), JSON.stringify(metaRecord, null, 2));
+          generatedCount++;
+          if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured && ext === 'png') {
+            try {
+              const libraryResult = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                kind: 'environment_background',
+                data: cfResult.imageBuffer,
+                checksumSha256: cfResult.sha256,
+                width: cfResult.width,
+                height: cfResult.height,
+                prompt,
+                environmentType,
+                timeOfDay,
+                weather,
+                tags: ['frameforge', 'cloudflare-workers-ai', cfResult.modelId, '2d-cartoon', environmentType, timeOfDay, weather],
+                metadata: { sceneId: scene.id, ...metaRecord },
+              });
+              if (libraryResult.ok) {
+                if (libraryResult.uploaded) cloudinaryUploadedCount++;
+                if (libraryResult.reused) cloudinaryReusedCount++;
+              } else {
+                cloudinaryFailedCount++;
+              }
+            } catch {
+              cloudinaryFailedCount++;
+            }
+          }
+          return {
+            filePath: cfPath,
+            source: cfResult.provider,
+            model: cfResult.modelId,
+            checksumSha256: cfResult.sha256,
+            width: cfResult.width,
+            height: cfResult.height,
+            estimatedNeurons: cfResult.estimatedNeurons,
+            costUsd: null,
+            costStatus: cfResult.costStatus,
+          };
+        }
+
         if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
         const result = await this.sdxlArtworkProvider.generate({
           requestId: `env-${identity.slice(0, 32)}`,
@@ -247,15 +395,16 @@ export class CartoonAssetPipeline {
         const tempPath = `${targetPath}.${process.pid}.tmp`;
         fs.writeFileSync(tempPath, bytes);
         fs.renameSync(tempPath, targetPath);
+        const checksumSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
 
-        // Persist only genuine SDXL raster artwork. Procedural SVG placeholders are
+        // Persist only genuine raster artwork. Procedural SVG placeholders are
         // intentionally excluded from the professional artwork library.
         if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
           try {
             const libraryResult = await saveCartoonArtworkToLibrary(this.cloudinary, {
               kind: 'environment_background',
               data: bytes,
-              checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+              checksumSha256,
               width: validation.width,
               height: validation.height,
               prompt,
@@ -276,10 +425,28 @@ export class CartoonAssetPipeline {
             cloudinaryFailedCount++;
           }
         }
-        return targetPath;
-  
-      } catch {
-        // Keep the existing procedural environment when the temporary GPU worker is offline.
+        return {
+          filePath: targetPath,
+          source: 'sdxl-comfyui',
+          model: result.model,
+          checksumSha256,
+          width: validation.width,
+          height: validation.height,
+          estimatedNeurons: null,
+          costUsd: null,
+          costStatus: 'self_hosted_gpu_unverified',
+        };
+      } catch (err) {
+        // Never silently swallow quota, billing, auth, or strict-mode provider failures.
+        if (
+          err instanceof LeonardoArtworkError &&
+          (err.code === 'quota_exhausted' || err.code === 'billing_required' || err.code === 'auth_failed' || err.code === 'zero_cost_unconfirmed')
+        ) {
+          throw err;
+        }
+        if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+          throw err;
+        }
         return null;
       }
     };
@@ -884,34 +1051,35 @@ export class CartoonAssetPipeline {
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
-      const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
+      const sdxlEnvironment = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
+      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironment) {
         throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
       }
       if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-        // Strict production mode: SDXL supplies the complete background image.
+        // Strict production mode: verified AI raster provider supplies the background image.
         // Do not materialize, restore, or rasterize the legacy procedural SVG planes.
+        const envPath = sdxlEnvironment!.filePath;
         const sdxlLayers: Record<string, string> = {
           sky: '',
-          far: sdxlEnvironmentPath!,
+          far: envPath,
           mid: '',
           ground: '',
           foreground: '',
         };
         const sdxlPackHash = crypto.createHash('sha256')
-          .update(`sdxl-background:${scene.id}:${sdxlEnvironmentPath}`)
+          .update(`raster-background:${scene.id}:${envPath}:${sdxlEnvironment!.checksumSha256}`)
           .digest('hex').slice(0, 16);
         environmentLayersByScene[scene.id] = sdxlLayers;
         scene.environmentSpec = {
           ...(scene.environmentSpec ?? {}),
           environmentType: envType,
-          packId: `sdxl-${envType}-${sdxlPackHash}`,
+          packId: `raster-${envType}-${sdxlPackHash}`,
           packHash: sdxlPackHash,
           layerAssetUrls: sdxlLayers,
         };
         environmentMetaByScene[scene.id] = {
           environmentType: envType,
-          packId: `sdxl-${envType}-${sdxlPackHash}`,
+          packId: `raster-${envType}-${sdxlPackHash}`,
           packHash: sdxlPackHash,
           layers: sdxlLayers,
         };
@@ -920,8 +1088,15 @@ export class CartoonAssetPipeline {
           sceneId: scene.id,
           environmentType: envType,
           cached: false,
-          source: 'sdxl-comfyui',
-          imagePath: sdxlEnvironmentPath,
+          source: sdxlEnvironment!.source,
+          model: sdxlEnvironment!.model,
+          checksumSha256: sdxlEnvironment!.checksumSha256,
+          width: sdxlEnvironment!.width,
+          height: sdxlEnvironment!.height,
+          estimatedNeurons: sdxlEnvironment!.estimatedNeurons,
+          costUsd: sdxlEnvironment!.costUsd,
+          costStatus: sdxlEnvironment!.costStatus,
+          imagePath: envPath,
           layerAssetUrls: sdxlLayers,
         });
       } else {

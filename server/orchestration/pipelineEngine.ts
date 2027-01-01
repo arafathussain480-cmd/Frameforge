@@ -22,6 +22,7 @@ import { runEpisodeQualityControl } from '../engines/cartoon2d/episodeQualityCon
 import { bindEpisodeCharactersToLibrary } from '../engines/cartoon2d/characterLibraryBridge.ts';
 import { CartoonAssetPipeline } from '../engines/cartoon2d/assetPipeline.ts';
 import { SdxlArtworkProvider } from '../engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
+import { defaultCloudflareLeonardoProvider } from '../engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
 import {
   buildSubtitleBundle,
   resolveSubtitleLanguageForMode,
@@ -2135,12 +2136,20 @@ export class PipelineEngine {
               syncCloudinary: true,
               enableOptionalFlux: false,
               sdxlArtworkProvider,
+              cloudflareLeonardoProvider: defaultCloudflareLeonardoProvider,
             });
             const resolved = await assetPipeline.prepareEpisodeAssets(manifest);
             const characterPackCount = resolved.assets.filter((asset) => asset.type === 'character').length;
             const environmentPackCount = resolved.assets.filter((asset) => asset.type === 'environment').length;
             assetPackSummary = ` · v2 packs: ${characterPackCount} chars, ${environmentPackCount} envs, ${resolved.cacheHits} cache hit(s)`;
           } catch (err) {
+            if (
+              process.env.REQUIRE_SDXL_ARTWORK === 'true' ||
+              process.env.REQUIRE_AI_RASTER_ARTWORK === 'true'
+            ) {
+              const message = err instanceof Error ? err.message : String(err);
+              throw new StageExecutionError(`Strict raster artwork preparation failed: ${message}`);
+            }
             void err;
           }
         }
