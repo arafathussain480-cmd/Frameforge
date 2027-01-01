@@ -20,6 +20,10 @@ import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from '.
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
 import { validateGeneratedImageBuffer } from '../images/validation.ts';
+import {
+  evaluateCartoonProductionReadiness,
+  type CartoonProductionReadinessReport,
+} from './artwork/productionReadiness.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -196,6 +200,15 @@ export class CartoonAssetPipeline {
   // Backwards-compatible alias.
   public getStatus() {
     return this.getServiceStatus();
+  }
+
+  public evaluateReadiness(episode: EpisodeManifest): CartoonProductionReadinessReport {
+    return evaluateCartoonProductionReadiness(episode, {
+      strictModeEnabled:
+        process.env.REQUIRE_SDXL_ARTWORK === 'true' || process.env.REQUIRE_AI_RASTER_ARTWORK === 'true',
+      cloudflareLeonardoConfig: this.cloudflareLeonardoProvider?.getConfiguration() ?? null,
+      sdxlWorkerConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
+    });
   }
 
   public async prepareEpisodeAssets(episode: EpisodeManifest) {
@@ -1040,6 +1053,40 @@ export class CartoonAssetPipeline {
       });
     }
 
+    // Zero-cost pre-flight before generating opaque environment backgrounds in strict mode:
+    // never spend Cloudflare Neurons on backgrounds if uncached props or animals are guaranteed to fail closed.
+    if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
+      const sdxlConfigured = Boolean(this.sdxlArtworkProvider?.getConfiguration().configured);
+      if (!sdxlConfigured) {
+        if ((episode.animals ?? []).length > 0) {
+          throw new Error(
+            `Strict raster mode refuses procedural SVG animal packs (${(episode.animals ?? []).map((a) => a.id).join(', ')}). Stopped before generating environment backgrounds.`,
+          );
+        }
+        const uncachedProps: string[] = [];
+        for (const s of episode.scenes ?? []) {
+          for (const prop of s.environmentSpec?.props ?? []) {
+            const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
+            const rasterPath = expectedPath.replace(/\.svg$/i, '.png');
+            let validCached = false;
+            if (fs.existsSync(rasterPath)) {
+              try {
+                const cached = fs.readFileSync(rasterPath);
+                const check = validateCartoonAssetBuffer(cached, 'png');
+                validCached = Boolean(check.ok && check.width && check.height && hasTransparentPngPixels(cached));
+              } catch { /* invalid cache */ }
+            }
+            if (!validCached) uncachedProps.push(`${s.id}:${prop.id}`);
+          }
+        }
+        if (uncachedProps.length > 0 && !(this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured)) {
+          throw new Error(
+            `Required SDXL raster prop artwork is unavailable (${uncachedProps.join(', ')}). Refusing SVG fallback and stopped before spending Neurons on environment backgrounds.`,
+          );
+        }
+      }
+    }
+
     for (const scene of episode.scenes ?? []) {
       const envType = resolveEnvironmentTypeFromScene(scene);
       const timeOfDay = scene.timeOfDay ?? 'day';
@@ -1181,6 +1228,7 @@ export class CartoonAssetPipeline {
         const materialized = strictRaster
           ? { filePath: expectedPath, kind: prop.kind, anchor: getPropAnchor(prop.kind) }
           : materializePropAsset({ prop, cacheRootDir: this.cacheRootDir });
+        let propGeneratedThisRun = false;
         let finalPropPath = materialized.filePath;
         if (strictRaster) {
           // Strict cartoon mode accepts only generated/previously cached PNG props.
@@ -1235,6 +1283,7 @@ export class CartoonAssetPipeline {
               throw new Error(`SDXL prop ${prop.id} failed transparent PNG validation.`);
             }
             generatedCount++;
+            propGeneratedThisRun = true;
             if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
               try {
                 const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
@@ -1266,12 +1315,19 @@ export class CartoonAssetPipeline {
         }
         prop.assetUrl = finalPropPath;
         propAssetsByScene[scene.id][prop.id] = { ...materialized, filePath: finalPropPath };
-        if (fs.existsSync(finalPropPath) && finalPropPath.endsWith('.png')) propsCacheHits++;
+        if (propGeneratedThisRun) propsGeneratedCount++;
+        else if (fs.existsSync(finalPropPath) && finalPropPath.endsWith('.png')) propsCacheHits++;
         else propsGeneratedCount++;
       }
     }
 
     // Phase G: Materialize & cache reusable layered SVG animal asset packs (no-op when episode has no animals).
+    // Strict raster mode must fail closed instead of silently creating procedural SVG animals.
+    if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && (episode.animals ?? []).length > 0) {
+      throw new Error(
+        `Strict raster mode refuses procedural SVG animal packs (${(episode.animals ?? []).map((a) => a.id).join(', ')}).`,
+      );
+    }
     const animalPacks: Record<string, AnimalRigAssetPack> = {};
     let animalsGeneratedCount = 0;
     let animalsCacheHits = 0;

@@ -1,0 +1,244 @@
+import { ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS } from '../rigs/rig-v2/characterRigSchema.ts';
+import type { EpisodeManifest } from '../types.ts';
+import type { CloudflareLeonardoConfigStatus } from './leonardoArtworkProvider.ts';
+import type { WorkersAiDailyNeuronStatus } from '../../images/workersAiNeuronBudget.ts';
+
+export type ReadinessBlockerCategory =
+  | 'characters'
+  | 'expressions_visemes'
+  | 'props'
+  | 'environments'
+  | 'animals'
+  | 'quota'
+  | 'policy';
+
+export interface ReadinessBlocker {
+  category: ReadinessBlockerCategory;
+  code: string;
+  message: string;
+  affectedIds: string[];
+}
+
+export interface CartoonProductionReadinessReport {
+  readyForStrictRasterRender: boolean;
+  strictModeEnabled: boolean;
+  requiredCounts: {
+    characters: number;
+    bodyPartsPerCharacter: number;
+    visemesPerCharacter: number;
+    scenes: number;
+    props: number;
+    animals: number;
+  };
+  providers: {
+    cloudflareLeonardo: {
+      eligibleForOpaqueEnvironments: boolean;
+      supportsTransparency: false;
+      supportsReferenceConditioning: false;
+      blockedReason: string | null;
+    };
+    sdxlOptionalGpuWorker: {
+      configured: boolean;
+      required: false;
+    };
+    geminiImage: {
+      eligible: false;
+      blockedReason: string;
+    };
+    fluxCartoon: {
+      enabled: false;
+      blockedReason: string;
+    };
+  };
+  neuronBudget: {
+    hardFreeLimitNeurons: number;
+    effectiveDailyLimitNeurons: number;
+    reportedNeuronsUsed: number;
+    estimatedUnreportedNeurons: number;
+    totalAccountedNeurons: number;
+    remainingNeurons: number;
+    usageIsFullyConfirmed: boolean;
+  } | null;
+  blockers: ReadinessBlocker[];
+  warnings: string[];
+}
+
+export interface EvaluateReadinessOptions {
+  strictModeEnabled?: boolean;
+  cloudflareLeonardoConfig?: CloudflareLeonardoConfigStatus | null;
+  sdxlWorkerConfigured?: boolean;
+  neuronBudgetStatus?: WorkersAiDailyNeuronStatus | null;
+  cachedCharacterIds?: Set<string>;
+  cachedPropIds?: Set<string>;
+}
+
+/**
+ * Pure zero-cost pre-flight readiness gate for strict 2D cartoon production.
+ * Makes ZERO network or provider calls so no Cloudflare Neurons are ever spent
+ * on an episode that is guaranteed to fail closed on missing character/prop/animal assets.
+ */
+export function evaluateCartoonProductionReadiness(
+  episode: EpisodeManifest,
+  options: EvaluateReadinessOptions = {},
+): CartoonProductionReadinessReport {
+  const strictModeEnabled =
+    options.strictModeEnabled ??
+    (process.env.REQUIRE_SDXL_ARTWORK === 'true' || process.env.REQUIRE_AI_RASTER_ARTWORK === 'true');
+
+  const characters = episode.characters ?? [];
+  const scenes = episode.scenes ?? [];
+  const animals = episode.animals ?? [];
+  const props = scenes.flatMap((scene) =>
+    (scene.environmentSpec?.props ?? []).map((prop) => ({ sceneId: scene.id, propId: prop.id })),
+  );
+
+  const cf = options.cloudflareLeonardoConfig ?? null;
+  const sdxlConfigured = Boolean(options.sdxlWorkerConfigured);
+  const cachedChars = options.cachedCharacterIds ?? new Set<string>();
+  const cachedProps = options.cachedPropIds ?? new Set<string>();
+  const budget = options.neuronBudgetStatus ?? null;
+
+  const blockers: ReadinessBlocker[] = [];
+  const warnings: string[] = [];
+
+  let cfBlockedReason: string | null = null;
+  if (!cf) {
+    cfBlockedReason = 'Cloudflare Workers AI Leonardo adapter not attached.';
+  } else if (cf.paidPlanBlocked) {
+    cfBlockedReason = 'Blocked: paid/overage flags are forbidden under the $0 policy.';
+  } else if (!cf.enabled) {
+    cfBlockedReason = 'Disabled: set CLOUDFLARE_AI_ENABLE=true after confirming Workers Free hard-stop.';
+  } else if (!cf.zeroCostConfirmed) {
+    cfBlockedReason = 'Unconfirmed: set CLOUDFLARE_AI_ZERO_COST_CONFIRMED=true after verifying Free plan.';
+  } else if (!cf.configured) {
+    cfBlockedReason = `Missing credentials: ${cf.missingEnvVars.join(', ')}.`;
+  } else if (budget && budget.remainingNeurons <= 0) {
+    cfBlockedReason = `Daily free quota exhausted (${budget.totalAccountedNeurons}/${budget.effectiveDailyLimitNeurons} Neurons accounted).`;
+  }
+
+  const cfEligible = Boolean(cf?.eligibleForLiveGeneration && !cfBlockedReason);
+
+  const uncachedCharacterIds = characters
+    .map((c) => c.id)
+    .filter((id) => !cachedChars.has(id));
+  const uncachedPropIds = props
+    .map((p) => `${p.sceneId}:${p.propId}`)
+    .filter((_, idx) => !cachedProps.has(props[idx].propId));
+
+  if (strictModeEnabled) {
+    if (uncachedCharacterIds.length > 0 && !sdxlConfigured) {
+      blockers.push({
+        category: 'characters',
+        code: 'transparent_reference_character_provider_unavailable',
+        message:
+          'No eligible $0, no-GPU provider supports transparent cutout + reference-conditioned character generation. Cloudflare Leonardo (@cf/leonardo/phoenix-1.0, @cf/leonardo/lucid-origin) supports opaque backgrounds only and cannot be substituted for character rigs.',
+        affectedIds: uncachedCharacterIds,
+      });
+      blockers.push({
+        category: 'expressions_visemes',
+        code: 'viseme_expression_raster_provider_unavailable',
+        message: `Strict mode requires identity-consistent raster expressions and all ${ALL_MOUTH_VISEMES.length} mouth visemes (${ALL_MOUTH_VISEMES.join(', ')}). Refusing SVG fallback.`,
+        affectedIds: uncachedCharacterIds,
+      });
+    }
+
+    if (uncachedPropIds.length > 0 && !sdxlConfigured) {
+      blockers.push({
+        category: 'props',
+        code: 'transparent_prop_provider_unavailable',
+        message:
+          'No eligible $0, no-GPU provider supplies transparent PNG prop cutouts. Refusing SVG prop placeholders and stopping before spending Neurons on backgrounds.',
+        affectedIds: uncachedPropIds,
+      });
+    }
+
+    if (animals.length > 0) {
+      blockers.push({
+        category: 'animals',
+        code: 'strict_raster_animal_provider_unavailable',
+        message:
+          'Strict raster mode refuses procedural SVG animal packs; no eligible $0 AI raster animal rig provider is configured.',
+        affectedIds: animals.map((a) => a.id),
+      });
+    }
+
+    if (scenes.length > 0 && !cfEligible && !sdxlConfigured) {
+      blockers.push({
+        category: 'environments',
+        code: 'environment_raster_provider_unavailable',
+        message:
+          cfBlockedReason ??
+          'No eligible AI raster provider is configured for environment backgrounds.',
+        affectedIds: scenes.map((s) => s.id),
+      });
+    }
+
+    if (budget && budget.paidPlanBlocked) {
+      blockers.push({
+        category: 'policy',
+        code: 'paid_plan_forbidden',
+        message:
+          'CLOUDFLARE_AI_PAID_PLAN / CLOUDFLARE_AI_ALLOW_OVERAGE must remain disabled under the strict $0 policy.',
+        affectedIds: [],
+      });
+    }
+  }
+
+  if (budget && !budget.usageIsFullyConfirmed) {
+    warnings.push(
+      'Cloudflare Workers AI usage includes estimated unreported Neurons (inline usage omitted on binary responses); estimates are counted conservatively toward the 10,000 Neurons/day cap and are NOT confirmed usage.',
+    );
+  }
+  if (sdxlConfigured) {
+    warnings.push(
+      'Optional SDXL/ComfyUI worker URL is configured. FrameForge no-GPU mode does not require or activate GPU workers.',
+    );
+  }
+
+  return {
+    readyForStrictRasterRender: blockers.length === 0,
+    strictModeEnabled,
+    requiredCounts: {
+      characters: characters.length,
+      bodyPartsPerCharacter: CHARACTER_BODY_PARTS.length,
+      visemesPerCharacter: ALL_MOUTH_VISEMES.length,
+      scenes: scenes.length,
+      props: props.length,
+      animals: animals.length,
+    },
+    providers: {
+      cloudflareLeonardo: {
+        eligibleForOpaqueEnvironments: cfEligible,
+        supportsTransparency: false,
+        supportsReferenceConditioning: false,
+        blockedReason: cfBlockedReason,
+      },
+      sdxlOptionalGpuWorker: {
+        configured: sdxlConfigured,
+        required: false,
+      },
+      geminiImage: {
+        eligible: false,
+        blockedReason:
+          'Blocked by $0 policy: gemini-3.1-flash-lite-image requires a paid API key.',
+      },
+      fluxCartoon: {
+        enabled: false,
+        blockedReason: 'FLUX is explicitly disabled for 2D cartoon artwork.',
+      },
+    },
+    neuronBudget: budget
+      ? {
+          hardFreeLimitNeurons: budget.hardFreeLimitNeurons,
+          effectiveDailyLimitNeurons: budget.effectiveDailyLimitNeurons,
+          reportedNeuronsUsed: budget.reportedNeuronsUsed,
+          estimatedUnreportedNeurons: budget.estimatedUnreportedNeurons,
+          totalAccountedNeurons: budget.totalAccountedNeurons,
+          remainingNeurons: budget.remainingNeurons,
+          usageIsFullyConfirmed: budget.usageIsFullyConfirmed,
+        }
+      : null,
+    blockers,
+    warnings,
+  };
+}
