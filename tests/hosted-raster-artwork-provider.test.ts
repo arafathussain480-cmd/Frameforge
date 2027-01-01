@@ -254,7 +254,7 @@ test('SenseNova reference edit uses the edits endpoint and validates returned PN
       prompt: 'Preserve the character identity; change only the expression.',
       referenceImageUrl: 'https://assets.example.test/character-master.png',
     });
-    assert.equal(requestUrl, 'https://token.sensenova.cn/v1/images/edits');
+    assert.equal(requestUrl, 'https://token.sensenova.ai/v1/images/edits');
     assert.equal(requestBody.model, 'sensenova-u1.6-lite');
     assert.deepEqual(requestBody.images, [{ image_url: 'https://assets.example.test/character-master.png' }]);
     assert.equal(requestBody.watermark, false);
