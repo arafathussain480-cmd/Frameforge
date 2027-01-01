@@ -10,6 +10,7 @@ import { ProductionModesPage } from './components/ProductionModesPage';
 import { ProductionStudioPage } from './components/ProductionStudioPage';
 import { RenderHistoryPage } from './components/RenderHistoryPage';
 import { SettingsPage } from './components/SettingsPage';
+import { SettingsErrorBoundary } from './components/SettingsErrorBoundary';
 import { StoragePage } from './components/StoragePage';
 import { ThumbnailStudioPanel } from './components/ThumbnailStudioPanel';
 import { api, onUnauthorized, type AuthUser } from './lib/api';
@@ -225,11 +226,13 @@ export default function App() {
       )}
 
       {section === 'settings' && (
-        <SettingsPage
-          status={status}
-          currentUser={currentUser}
-          onDataChanged={() => loadAll(false)}
-        />
+        <SettingsErrorBoundary>
+          <SettingsPage
+            status={status}
+            currentUser={currentUser}
+            onDataChanged={() => loadAll(false)}
+          />
+        </SettingsErrorBoundary>
       )}
     </AppShell>
   );
