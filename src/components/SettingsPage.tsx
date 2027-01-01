@@ -8,6 +8,7 @@ import type {
   SystemStatus,
   VoiceSystemStatusSnapshot,
 } from '../types';
+import { ArtworkProvidersCard } from './ArtworkProvidersCard';
 import { ChannelMediaSettingsCard } from './ChannelMediaSettingsCard';
 import { GitHubSetupGuide } from './GitHubSetupGuide';
 import { QuotaGovernanceCard } from './QuotaGovernanceCard';
@@ -392,6 +393,12 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
           </p>
         )}
       </section>
+
+      {/* Multi-Provider AI Artwork & Sogni Krea 2 Turbo ($0 Governance) */}
+      <ArtworkProvidersCard
+        isAdmin={isAdmin}
+        canCheckAccount={Boolean(currentUser && currentUser.role !== 'viewer')}
+      />
 
       {/* Automatic Subtitles, Channel Logo Watermark & Policy Defaults */}
       <ChannelMediaSettingsCard isAdmin={isAdmin} />

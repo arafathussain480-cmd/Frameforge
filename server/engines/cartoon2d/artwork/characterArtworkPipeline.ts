@@ -41,6 +41,12 @@ import {
   type CharacterArtworkProviderAuditReport,
 } from './providerCapabilities.ts';
 import { SenseNovaArtworkError, SenseNovaArtworkProvider } from './sensenovaArtworkProvider.ts';
+import {
+  SOGNI_KREA_TURBO_MODEL_ID,
+  SogniArtworkError,
+  SogniKreaArtworkProvider,
+} from './sogniKreaProvider.ts';
+import type { ArtworkProviderRegistry } from './providerRegistry.ts';
 
 export type CharacterGenerationSlotCategory =
   | 'full_body_reference'
@@ -333,6 +339,159 @@ export class SenseNovaCharacterAdapter implements CharacterArtworkProviderAdapte
   }
 }
 
+export class SogniKreaCharacterAdapter implements CharacterArtworkProviderAdapter {
+  public readonly providerId = 'sogni-krea-2-turbo';
+  public readonly modelId = SOGNI_KREA_TURBO_MODEL_ID;
+  private readonly provider: SogniKreaArtworkProvider;
+
+  constructor(provider: SogniKreaArtworkProvider = new SogniKreaArtworkProvider()) {
+    this.provider = provider;
+  }
+
+  public getCapabilities(): CharacterGenerationCapabilities {
+    const cfg = this.provider.getConfiguration();
+    return {
+      providerId: this.providerId,
+      modelId: this.modelId,
+      supportsTextToImage: true,
+      supportsReferenceConditioning: true,
+      supportsImageToImage: true,
+      supportsTransparency: false,
+      supportsMultiViewConsistency: false,
+      supportsExpressionConsistency: false,
+      supportsIdentityConsistency: false,
+      commercialUseAllowed: true,
+      zeroCostConfirmed: cfg.zeroCostConfirmed && cfg.enabled && !cfg.paidSparkBlocked,
+      forbiddenForCartoon: false,
+      paidBlocked: cfg.paidSparkBlocked,
+    };
+  }
+
+  public async checkAvailability() {
+    const cfg = this.provider.getConfiguration();
+    if (!cfg.eligibleForLiveGeneration) {
+      return {
+        ok: false,
+        reason: cfg.paidSparkBlocked
+          ? 'Paid Spark/subscription flags are forbidden under strict $0 policy.'
+          : !cfg.enabled
+            ? 'SOGNI_ENABLE is not true.'
+            : !cfg.zeroCostConfirmed
+              ? 'SOGNI_ZERO_COST_CONFIRMED is not true.'
+              : 'SOGNI_API_KEY is not configured.',
+      };
+    }
+    const budget = await this.provider.getBudgetStatus();
+    if (budget.accountSnapshot?.requiresPaymentVerification && !cfg.paymentMethodExempt) {
+      return {
+        ok: false,
+        remainingQuotaUnits: 0,
+        reason:
+          budget.accountSnapshot.blockingReason ??
+          'Sogni web account requires payment verification unless exempt.',
+      };
+    }
+    if (budget.pausedQuotaExhausted || budget.remainingMonthlySpark <= 0) {
+      return {
+        ok: false,
+        remainingQuotaUnits: 0,
+        reason: `Sogni free monthly Spark exhausted (${budget.monthlyAccountedSpark}/${budget.effectiveMonthlyLimitSpark} Spark; resets ${budget.resetsAtMonthlyUtc}).`,
+      };
+    }
+    return { ok: true, remainingQuotaUnits: budget.remainingMonthlySpark };
+  }
+
+  private mapError(err: unknown): CharacterArtworkPipelineError {
+    if (err instanceof SogniArtworkError) {
+      const codeMap: Record<SogniArtworkError['code'], CharacterArtworkPipelineErrorCode> = {
+        not_configured: 'auth_failed',
+        disabled_by_policy: 'zero_cost_unconfirmed',
+        zero_cost_unconfirmed: 'zero_cost_unconfirmed',
+        payment_verification_required: 'billing_required',
+        billing_required: 'billing_required',
+        quota_exhausted: 'quota_exhausted',
+        auth_failed: 'auth_failed',
+        invalid_request: 'provider_failed',
+        timeout: 'provider_failed',
+        invalid_response: 'provider_failed',
+        invalid_image: 'invalid_image',
+        provider_failed: 'provider_failed',
+      };
+      return new CharacterArtworkPipelineError(codeMap[err.code], err.message, this.providerId, err.httpStatus);
+    }
+    return new CharacterArtworkPipelineError(
+      'provider_failed',
+      err instanceof Error ? err.message : String(err),
+      this.providerId,
+    );
+  }
+
+  public async generateFullBodyReference(input: {
+    requestId: string;
+    character: CharacterDesign;
+    prompt: string;
+    width: number;
+    height: number;
+  }) {
+    try {
+      const res = await this.provider.generate({
+        requestId: input.requestId,
+        task: 'character_generation',
+        prompt: input.prompt,
+        width: input.width,
+        height: input.height,
+      });
+      return {
+        imageBuffer: res.imageBuffer,
+        seed: res.seed,
+        providerRequestId: res.projectId,
+        remoteUrl: res.imageUrl,
+      };
+    } catch (err) {
+      throw this.mapError(err);
+    }
+  }
+
+  public async generateConditionedAsset(input: {
+    requestId: string;
+    slot: string;
+    category: CharacterGenerationSlotCategory;
+    character?: CharacterDesign;
+    view?: CharacterViewAngle;
+    part?: CharacterBodyPart;
+    expression?: CharacterExpression;
+    layer?: FacialExpressionLayer;
+    viseme?: MouthViseme;
+    prop?: EnvironmentPropSpec;
+    prompt: string;
+    referenceImageBuffer: Buffer;
+    referenceImageUrl?: string | null;
+    width: number;
+    height: number;
+  }) {
+    try {
+      const res = await this.provider.generate({
+        requestId: input.requestId,
+        task: 'character_editing',
+        prompt: input.prompt,
+        width: input.width,
+        height: input.height,
+        startingImage: input.referenceImageBuffer,
+        startingImageStrength: 0.52,
+      });
+      return {
+        imageBuffer: res.imageBuffer,
+        seed: res.seed,
+        providerRequestId: res.projectId,
+        usedReferenceConditioning: res.usedStartingImage,
+        remoteUrl: res.imageUrl,
+      };
+    } catch (err) {
+      throw this.mapError(err);
+    }
+  }
+}
+
 export interface CompletedCheckpointSlot {
   slot: string;
   category: CharacterGenerationSlotCategory;
@@ -411,6 +570,7 @@ export interface CharacterArtworkPipelineOptions {
   generateViewReferences?: boolean;
   storyProps?: Array<{ prop: EnvironmentPropSpec; prompt?: string }>;
   resumeFromCheckpoint?: boolean;
+  providerRegistry?: ArtworkProviderRegistry | null;
   dbQuery?: typeof queryDb;
   env?: NodeJS.ProcessEnv;
 }
@@ -596,6 +756,7 @@ export class CharacterArtworkGenerationPipeline {
   constructor(options: { adapters?: CharacterArtworkProviderAdapter[]; env?: NodeJS.ProcessEnv } = {}) {
     this.env = options.env ?? process.env;
     this.adapters = options.adapters ?? [
+      new SogniKreaCharacterAdapter(new SogniKreaArtworkProvider({ env: this.env })),
       new SenseNovaCharacterAdapter(new SenseNovaArtworkProvider({ env: this.env })),
       new CloudflareLeonardoCharacterAdapter(
         new CloudflareLeonardoArtworkProvider({ env: this.env }),
@@ -1300,6 +1461,9 @@ export class CharacterArtworkGenerationPipeline {
             );
       const isQuota = pipelineErr.code === 'quota_exhausted' || pipelineErr.httpStatus === 429;
       const failedSlot = plannedSlots.find((s) => !checkpoint.completedSlots[s.slot])?.slot ?? null;
+      if (isQuota && options.providerRegistry && activeCaps.providerId === 'sogni-krea-2-turbo') {
+        await options.providerRegistry.pauseOnQuotaExhausted('sogni-krea-2-turbo', pipelineErr.message).catch(() => {});
+      }
       checkpoint.lastError = {
         code: pipelineErr.code,
         message: pipelineErr.message,

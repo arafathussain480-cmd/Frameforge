@@ -79,6 +79,17 @@ import {
 } from './server/engines/cartoon2d/artwork/manualCharacterPackImporter.ts';
 import { defaultCloudflareLeonardoProvider } from './server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
 import { defaultWorkersAiNeuronBudget } from './server/engines/images/workersAiNeuronBudget.ts';
+import {
+  SogniKreaArtworkProvider,
+  defaultSogniKreaProvider,
+} from './server/engines/cartoon2d/artwork/sogniKreaProvider.ts';
+import {
+  ARTWORK_TASKS,
+  ArtworkProviderRegistry,
+  defaultArtworkProviderRegistry,
+  type ArtworkTaskType,
+  type RegisteredArtworkProviderId,
+} from './server/engines/cartoon2d/artwork/providerRegistry.ts';
 import { ALL_PROP_KINDS, getPropAssetPath } from './server/engines/cartoon2d/environments/propLibrary.ts';
 import type { CharacterDesign, DialogueLine, SceneSpec } from './server/engines/cartoon2d/types.ts';
 import { listCinematicCapabilities } from './server/engines/cinematic/providers.ts';
@@ -531,6 +542,8 @@ export interface CreateAppOptions {
   characterStoreOverride?: CharacterReferenceStore;
   thumbnailServiceOverride?: ThumbnailStudioService;
   voiceManagerOverride?: VoiceAutomationManager;
+  sogniKreaProviderOverride?: SogniKreaArtworkProvider;
+  artworkProviderRegistryOverride?: ArtworkProviderRegistry;
   repoOverride?: StateRepository;
   youtubeFetchOverride?: typeof fetch;
   loginMaxAttempts?: number;
@@ -549,6 +562,8 @@ export function createApp(options: CreateAppOptions = {}) {
   const activeCharacterStore = options.characterStoreOverride ?? defaultCharacterStore;
   const activeThumbnailService = options.thumbnailServiceOverride ?? defaultThumbnailService;
   const activeVoiceManager = options.voiceManagerOverride ?? defaultVoiceManager;
+  const activeSogniProvider = options.sogniKreaProviderOverride ?? defaultSogniKreaProvider;
+  const activeArtworkRegistry = options.artworkProviderRegistryOverride ?? defaultArtworkProviderRegistry;
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
 
   const safeAudit = async (
@@ -4795,6 +4810,8 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/api/cartoon2d/readiness', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
     const cfConfig = defaultCloudflareLeonardoProvider.getConfiguration();
     const neuronBudget = await defaultWorkersAiNeuronBudget.getDailyStatus();
+    const sogniConfig = activeSogniProvider.getConfiguration();
+    const sparkBudget = await activeSogniProvider.getBudgetStatus();
     const strictModeEnabled = process.env.REQUIRE_AI_RASTER_ARTWORK === 'true';
     const defaultRigVersion =
       process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true' ? 'synfig-rig-v2' : 'synfig-rig-v1';
@@ -4813,10 +4830,25 @@ export function createApp(options: CreateAppOptions = {}) {
           supportsReferenceConditioning: false,
           missingEnvVars: cfConfig.missingEnvVars,
         },
+        sogniKreaTurbo: {
+          enabled: sogniConfig.enabled,
+          configured: sogniConfig.configured,
+          zeroCostConfirmed: sogniConfig.zeroCostConfirmed,
+          paymentMethodExempt: sogniConfig.paymentMethodExempt,
+          paidSparkBlocked: sogniConfig.paidSparkBlocked,
+          eligibleForOpaqueEnvironments:
+            sogniConfig.eligibleForLiveGeneration && !sparkBudget.pausedQuotaExhausted,
+          eligibleForConceptAndReferenceEdits:
+            sogniConfig.eligibleForLiveGeneration && !sparkBudget.pausedQuotaExhausted,
+          supportsTransparency: false,
+          supportsReferenceConditioning: true,
+          missingEnvVars: sogniConfig.missingEnvVars,
+        },
         fluxCartoonEnabled: false,
         geminiImageEligible: false,
       },
       neuronBudget,
+      sparkBudget,
       tools: {
         ffmpeg: hasExecutableOnPath('ffmpeg'),
         ffprobe: hasExecutableOnPath('ffprobe'),
@@ -4826,6 +4858,159 @@ export function createApp(options: CreateAppOptions = {}) {
       supportedPropKinds: [...ALL_PROP_KINDS],
     });
   }));
+
+  const VALID_ARTWORK_PROVIDERS = new Set<RegisteredArtworkProviderId>([
+    'sogni-krea-2-turbo',
+    'cloudflare-leonardo-phoenix',
+    'cloudflare-leonardo-lucid',
+    'sensenova-u1.6-lite',
+    'flux-2-klein-4b',
+  ]);
+
+  app.get('/api/artwork/providers', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
+    res.json(snapshot);
+  }));
+
+  app.get('/api/artwork/providers/history', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
+    res.json({
+      checkedAt: snapshot.checkedAt,
+      history: snapshot.recentHistory,
+      errors: snapshot.recentErrors,
+    });
+  }));
+
+  app.patch(
+    '/api/artwork/providers/:providerId',
+    requireAuth,
+    requireRole('admin'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const providerId = safeString(req.params.providerId, 80).trim() as RegisteredArtworkProviderId;
+      if (!VALID_ARTWORK_PROVIDERS.has(providerId)) {
+        res.status(404).json({ error: `Unknown artwork provider: ${providerId}` });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        (body.maxDailySpendUsd !== undefined && Number(body.maxDailySpendUsd) !== 0) ||
+        (body.maxMonthlySpendUsd !== undefined && Number(body.maxMonthlySpendUsd) !== 0)
+      ) {
+        res.status(400).json({ error: 'maxDailySpendUsd and maxMonthlySpendUsd must remain $0 under strict $0 policy.' });
+        return;
+      }
+      try {
+        const updatedProvider = await activeArtworkRegistry.updateProviderConfig(providerId, {
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          priority: typeof body.priority === 'number' ? Math.trunc(body.priority) : undefined,
+          dailyGenerationLimit:
+            typeof body.dailyGenerationLimit === 'number' ? Math.trunc(body.dailyGenerationLimit) : undefined,
+          monthlyGenerationLimit:
+            typeof body.monthlyGenerationLimit === 'number' ? Math.trunc(body.monthlyGenerationLimit) : undefined,
+          maxDailySpendUsd: 0,
+          maxMonthlySpendUsd: 0,
+          defaultWidth: typeof body.defaultWidth === 'number' ? Math.trunc(body.defaultWidth) : undefined,
+          defaultHeight: typeof body.defaultHeight === 'number' ? Math.trunc(body.defaultHeight) : undefined,
+          defaultSteps: typeof body.defaultSteps === 'number' ? Math.trunc(body.defaultSteps) : undefined,
+          paused: typeof body.paused === 'boolean' ? body.paused : undefined,
+          pauseReason: typeof body.pauseReason === 'string' ? safeString(body.pauseReason, 300) : undefined,
+        });
+        await safeAudit(req, 'artwork.provider.update', {
+          targetType: 'artwork_provider',
+          targetId: providerId,
+          metadata: {
+            enabled: updatedProvider.enabled,
+            priority: updatedProvider.priority,
+            dailyGenerationLimit: updatedProvider.dailyGenerationLimit,
+            monthlyGenerationLimit: updatedProvider.monthlyGenerationLimit,
+            paused: updatedProvider.paused,
+          },
+        });
+        const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
+        res.json({ provider: updatedProvider, snapshot });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update artwork provider.' });
+      }
+    }),
+  );
+
+  app.post(
+    '/api/artwork/providers/:providerId/pause',
+    requireAuth,
+    requireRole('admin'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const providerId = safeString(req.params.providerId, 80).trim() as RegisteredArtworkProviderId;
+      if (!VALID_ARTWORK_PROVIDERS.has(providerId)) {
+        res.status(404).json({ error: `Unknown artwork provider: ${providerId}` });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const paused = body.paused !== false;
+      const reason = safeString(body.reason, 300).trim() || 'Paused manually by administrator.';
+      const updatedProvider = paused
+        ? await activeArtworkRegistry.pauseOnQuotaExhausted(providerId, reason)
+        : await activeArtworkRegistry.resumeProvider(providerId);
+
+      await safeAudit(req, 'artwork.provider.pause_toggle', {
+        targetType: 'artwork_provider',
+        targetId: providerId,
+        metadata: { paused: updatedProvider.paused, pauseReason: updatedProvider.pauseReason },
+      });
+      const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
+      res.json({ provider: updatedProvider, snapshot });
+    }),
+  );
+
+  app.patch(
+    '/api/artwork/routing',
+    requireAuth,
+    requireRole('admin'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const task = safeString(body.task, 60).trim() as ArtworkTaskType;
+      if (!ARTWORK_TASKS.includes(task)) {
+        res.status(400).json({ error: `Invalid artwork task: ${task}` });
+        return;
+      }
+      const rawOrder = Array.isArray(body.providerOrder) ? body.providerOrder : [];
+      const providerOrder = rawOrder
+        .map((item) => safeString(item, 80).trim() as RegisteredArtworkProviderId)
+        .filter((pid) => VALID_ARTWORK_PROVIDERS.has(pid));
+
+      try {
+        const routing = await activeArtworkRegistry.updateTaskRouting(task, providerOrder);
+        await safeAudit(req, 'artwork.routing.update', {
+          targetType: 'artwork_routing',
+          targetId: task,
+          metadata: { providerOrder: routing[task] },
+        });
+        const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
+        res.json({ routing, snapshot });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid routing update.' });
+      }
+    }),
+  );
+
+  app.post(
+    '/api/artwork/providers/sogni-krea-2-turbo/check-account',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const eligibility = await activeSogniProvider.checkAccountEligibility();
+      await safeAudit(req, 'artwork.provider.sogni_account_check', {
+        targetType: 'artwork_provider',
+        targetId: 'sogni-krea-2-turbo',
+        metadata: {
+          eligibleForFreeGeneration: eligibility.eligibleForFreeGeneration,
+          requiresPaymentVerification: eligibility.requiresPaymentVerification,
+          freeSparkAvailable: eligibility.freeSparkAvailable,
+        },
+      });
+      const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
+      res.json({ eligibility, snapshot });
+    }),
+  );
 
   app.get('/api/characters/:id/cartoon-pack', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const charId = safeString(req.params.id, 120);

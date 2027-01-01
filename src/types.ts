@@ -1398,7 +1398,143 @@ export interface MonetizationPolicyReport {
   disclaimer: string;
 }
 
+export type RegisteredArtworkProviderId =
+  | 'sogni-krea-2-turbo'
+  | 'cloudflare-leonardo-phoenix'
+  | 'cloudflare-leonardo-lucid'
+  | 'sensenova-u1.6-lite'
+  | 'flux-2-klein-4b';
 
+export type ArtworkTaskType =
+  | 'character_generation'
+  | 'character_editing'
+  | 'environment_artwork'
+  | 'props_generation'
+  | 'thumbnails';
 
+export interface SogniAccountEligibilitySnapshot {
+  checkedAt: string;
+  username: string | null;
+  emailVerified: boolean;
+  paymentVerifiedOrExempt: boolean;
+  requiresPaymentVerification: boolean;
+  freeSparkAvailable: number;
+  premiumSparkBalance: number;
+  settledSparkBalance: number;
+  totalNetSparkBalance: number;
+  sogniTokenBalance: number;
+  eligibleForFreeGeneration: boolean;
+  blockingReason: string | null;
+}
 
+export interface SogniSparkMonthlyStatus {
+  monthUtc: string;
+  dayUtc: string;
+  resetsAtMonthlyUtc: string;
+  hardFreeMonthlyLimitSpark: number;
+  effectiveMonthlyLimitSpark: number;
+  effectiveDailyLimitSpark: number | null;
+  maxSpendUsd: 0;
+  freeCreditOnlyMode: true;
+  paidSparkBlocked: boolean;
+  paidFallbackEnabled: false;
+  monthlyAccountedSpark: number;
+  monthlyEstimatedOnlySpark: number;
+  monthlySettledSpark: number;
+  dailyAccountedSpark: number;
+  remainingMonthlySpark: number;
+  remainingDailySpark: number | null;
+  pausedQuotaExhausted: boolean;
+  inFlightCount: number;
+  quotaBlockedCountMonth: number;
+  recordCountMonth: number;
+  accountSnapshot: SogniAccountEligibilitySnapshot | null;
+}
 
+export interface WorkersAiDailyNeuronStatus {
+  dayUtc: string;
+  resetsAtUtc: string;
+  hardFreeDailyLimitNeurons: number;
+  effectiveDailyLimitNeurons: number;
+  totalAccountedNeurons: number;
+  estimatedOnlyNeurons: number;
+  remainingNeurons: number;
+  inFlightNeurons: number;
+  recordCountToday: number;
+  quotaBlockedCountToday: number;
+  paidFallbackEnabled: false;
+}
+
+export interface RegisteredArtworkProviderView {
+  providerId: RegisteredArtworkProviderId;
+  displayName: string;
+  modelId: string;
+  enabled: boolean;
+  priority: number;
+  dailyGenerationLimit: number;
+  monthlyGenerationLimit: number;
+  maxDailySpendUsd: 0;
+  maxMonthlySpendUsd: 0;
+  defaultWidth: number;
+  defaultHeight: number;
+  defaultSteps: number;
+  paused: boolean;
+  pauseReason: string | null;
+  supportedTasks: ArtworkTaskType[];
+  capabilities: {
+    supportsTextToImage: boolean;
+    supportsImageToImage: boolean;
+    supportsReferenceConditioning: boolean;
+    supportsTransparency: boolean;
+    forbiddenForCartoonArtwork: boolean;
+  };
+  freeTierSummary: string;
+  commercialLicenseNote: string;
+  updatedAt: string;
+  configuredInEnv: boolean;
+  eligibleForRuntime: boolean;
+  runtimeBlockReasons: string[];
+  dailyUsedCount: number;
+  monthlyUsedCount: number;
+}
+
+export interface ArtworkErrorLogEntry {
+  id: string;
+  providerId: RegisteredArtworkProviderId;
+  task: ArtworkTaskType | string;
+  message: string;
+  occurredAt: string;
+}
+
+export interface ArtworkGenerationHistoryEntry {
+  id: string;
+  providerId: RegisteredArtworkProviderId;
+  modelId: string;
+  task: ArtworkTaskType | string;
+  requestId: string;
+  status: 'succeeded' | 'failed' | 'quota_blocked' | 'policy_blocked';
+  dayUtc: string;
+  monthUtc: string;
+  sparkUsed: number | null;
+  neuronsUsed: number | null;
+  costUsd: 0;
+  cloudinaryUrl: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+export interface ArtworkProviderRegistrySnapshot {
+  checkedAt: string;
+  dayUtc: string;
+  monthUtc: string;
+  maxSpendUsd: 0;
+  paidFallbackEnabled: false;
+  providers: RegisteredArtworkProviderView[];
+  routing: Record<ArtworkTaskType, RegisteredArtworkProviderId[]>;
+  budgets: {
+    sogniSpark: SogniSparkMonthlyStatus;
+    cloudflareNeurons: WorkersAiDailyNeuronStatus;
+  };
+  recentErrors: ArtworkErrorLogEntry[];
+  recentHistory: ArtworkGenerationHistoryEntry[];
+}

@@ -16,6 +16,8 @@ export interface CartoonArtworkLibraryInput {
   environmentType?: string;
   timeOfDay?: string;
   weather?: string;
+  assetVersion?: number;
+  commercialLicenseStatus?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -82,6 +84,15 @@ export async function saveCartoonArtworkToLibrary(
     input.modelId ??
     (typeof input.metadata?.modelId === 'string' ? input.metadata.modelId : null) ??
     'unknown';
+  const resolvedVersion =
+    typeof input.assetVersion === 'number' && Number.isInteger(input.assetVersion) && input.assetVersion >= 1
+      ? input.assetVersion
+      : 1;
+  const resolvedLicense =
+    input.commercialLicenseStatus ??
+    (typeof input.metadata?.commercialLicenseNotice === 'string'
+      ? input.metadata.commercialLicenseNotice.slice(0, 240)
+      : null);
   const runQuery = options.dbQuery ?? queryDb;
 
   if ((process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() === 'postgres') {
@@ -89,12 +100,14 @@ export async function saveCartoonArtworkToLibrary(
       `INSERT INTO cartoon_artwork_assets
         (id, asset_hash, asset_kind, provider_id, model_id, cloudinary_public_id, secure_url, checksum_sha256,
          width, height, size_bytes, prompt, character_identity_key, environment_type,
-         time_of_day, weather, tags, metadata)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::text[],$18::jsonb)
+         time_of_day, weather, tags, metadata, asset_version, commercial_license_status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::text[],$18::jsonb,$19,$20)
        ON CONFLICT (asset_hash) DO UPDATE SET
          secure_url = EXCLUDED.secure_url,
          provider_id = EXCLUDED.provider_id,
          model_id = EXCLUDED.model_id,
+         asset_version = GREATEST(cartoon_artwork_assets.asset_version, EXCLUDED.asset_version),
+         commercial_license_status = COALESCE(EXCLUDED.commercial_license_status, cartoon_artwork_assets.commercial_license_status),
          updated_at = now()`,
       [
         `art_${assetHash.slice(0, 24)}`, assetHash, input.kind,
@@ -105,6 +118,8 @@ export async function saveCartoonArtworkToLibrary(
         input.environmentType ?? null, input.timeOfDay ?? null, input.weather ?? null,
         [...new Set((input.tags ?? []).map(t => t.trim().toLowerCase()).filter(Boolean))].slice(0, 64),
         JSON.stringify(input.metadata ?? {}),
+        resolvedVersion,
+        resolvedLicense,
       ],
     );
   }

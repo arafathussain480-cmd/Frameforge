@@ -855,6 +855,72 @@ export const api = {
     }),
   getSubtitleDownloadUrl: (runId: string) =>
     `/api/pipeline/runs/${encodeURIComponent(runId)}/subtitles.srt`,
+
+  // Multi-Provider AI Artwork Registry & Sogni Spark Governance ($0 Only)
+  getArtworkProviders: () =>
+    requestJson<import('../types').ArtworkProviderRegistrySnapshot>('/api/artwork/providers'),
+  getArtworkHistory: () =>
+    requestJson<{
+      checkedAt: string;
+      history: import('../types').ArtworkGenerationHistoryEntry[];
+      errors: import('../types').ArtworkErrorLogEntry[];
+    }>('/api/artwork/providers/history'),
+  updateArtworkProvider: (
+    providerId: import('../types').RegisteredArtworkProviderId,
+    patch: {
+      enabled?: boolean;
+      priority?: number;
+      dailyGenerationLimit?: number;
+      monthlyGenerationLimit?: number;
+      maxDailySpendUsd?: 0;
+      maxMonthlySpendUsd?: 0;
+      defaultWidth?: number;
+      defaultHeight?: number;
+      defaultSteps?: number;
+      paused?: boolean;
+      pauseReason?: string | null;
+    },
+  ) =>
+    requestJson<{
+      provider: import('../types').RegisteredArtworkProviderView;
+      snapshot: import('../types').ArtworkProviderRegistrySnapshot;
+    }>(`/api/artwork/providers/${encodeURIComponent(providerId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  toggleArtworkProviderPause: (
+    providerId: import('../types').RegisteredArtworkProviderId,
+    paused: boolean,
+    reason?: string,
+  ) =>
+    requestJson<{
+      provider: import('../types').RegisteredArtworkProviderView;
+      snapshot: import('../types').ArtworkProviderRegistrySnapshot;
+    }>(`/api/artwork/providers/${encodeURIComponent(providerId)}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ paused, reason }),
+    }),
+  updateArtworkRouting: (
+    task: import('../types').ArtworkTaskType,
+    providerOrder: import('../types').RegisteredArtworkProviderId[],
+  ) =>
+    requestJson<{
+      routing: Record<
+        import('../types').ArtworkTaskType,
+        import('../types').RegisteredArtworkProviderId[]
+      >;
+      snapshot: import('../types').ArtworkProviderRegistrySnapshot;
+    }>('/api/artwork/routing', {
+      method: 'PATCH',
+      body: JSON.stringify({ task, providerOrder }),
+    }),
+  checkSogniAccount: () =>
+    requestJson<{
+      eligibility: import('../types').SogniAccountEligibilitySnapshot;
+      snapshot: import('../types').ArtworkProviderRegistrySnapshot;
+    }>('/api/artwork/providers/sogni-krea-2-turbo/check-account', {
+      method: 'POST',
+    }),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

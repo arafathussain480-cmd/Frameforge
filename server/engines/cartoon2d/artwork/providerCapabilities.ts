@@ -8,7 +8,16 @@ import {
   type SenseNovaConfiguration,
 } from './sensenovaArtworkProvider.ts';
 
+import {
+  SogniKreaArtworkProvider,
+  SOGNI_KREA_COMMERCIAL_LICENSE_NOTICE,
+  SOGNI_KREA_TURBO_MODEL_ID,
+  type SogniKreaConfigStatus,
+} from './sogniKreaProvider.ts';
+import type { SogniSparkMonthlyStatus } from './sogniSparkBudget.ts';
+
 export type AuditedArtworkProviderId =
+  | 'sogni-krea-2-turbo'
   | 'cloudflare-leonardo-phoenix'
   | 'cloudflare-leonardo-lucid'
   | 'sensenova-u1.6-lite'
@@ -79,6 +88,37 @@ export interface CharacterArtworkProviderAuditReport {
 }
 
 export const AUDITED_PROVIDER_CAPABILITIES: readonly ProviderCapabilitySpec[] = [
+  {
+    providerId: 'sogni-krea-2-turbo',
+    displayName: 'Sogni Supernet — Krea 2 Turbo',
+    modelId: SOGNI_KREA_TURBO_MODEL_ID,
+    implementedInRepo: true,
+    repoModulePath: 'server/engines/cartoon2d/artwork/sogniKreaProvider.ts',
+    capabilities: {
+      textToImage: true,
+      referenceConditioning: true,
+      imageToImage: true,
+      transparentPngAlpha: false,
+      multiViewConsistency: false,
+      expressionConsistency: false,
+      characterIdentityConsistency: false,
+    },
+    commercialUse: {
+      status: 'allowed',
+      summary: SOGNI_KREA_COMMERCIAL_LICENSE_NOTICE,
+    },
+    zeroCostPolicy: {
+      hasRecurringFreeAllowance: true,
+      freeQuotaSummary:
+        'Sogni Monthly Boost grants up to 400 free Spark/month (claimed when balance < 800; resets UTC monthly). Paid Spark, Unlimited subscriptions, auto top-up, and paid fallback are strictly blocked ($0 max spend). Web accounts require payment verification unless exempt.',
+      requiresPaidFallbackOrCredits: false,
+      requiresLocalOrCustomGpu: false,
+      forbiddenForCartoonArtwork: false,
+      blockedByZeroCostPolicy: false,
+    },
+    auditNotes:
+      'Integrated via @sogni-ai/sogni-client + Sogni REST. Supports fast text-to-image and single startingImage img2img concept/reference edits at 8 default steps, plus opaque environment scenes and thumbnails. Does NOT output native transparent RGBA PNG cutouts and does NOT guarantee 26-part/multi-view/expression rig lock without verified cutout tools.',
+  },
   {
     providerId: 'cloudflare-leonardo-phoenix',
     displayName: 'Cloudflare Workers AI — Leonardo Phoenix 1.0',
@@ -326,11 +366,17 @@ function hasBoolEnv(env: NodeJS.ProcessEnv, key: string): boolean {
 
 export function auditCharacterArtworkProviders(options: {
   env?: NodeJS.ProcessEnv;
+  sogniKreaConfig?: SogniKreaConfigStatus | null;
+  sogniBudgetStatus?: SogniSparkMonthlyStatus | null;
   cloudflareLeonardoConfig?: CloudflareLeonardoConfigStatus | null;
   senseNovaConfig?: SenseNovaConfiguration | null;
   neuronBudgetStatus?: WorkersAiDailyNeuronStatus | null;
 } = {}): CharacterArtworkProviderAuditReport {
   const env = options.env ?? process.env;
+  const sogniConfig =
+    options.sogniKreaConfig ??
+    new SogniKreaArtworkProvider({ env }).getConfiguration();
+  const sogniBudget = options.sogniBudgetStatus ?? null;
   const cfConfig =
     options.cloudflareLeonardoConfig ??
     new CloudflareLeonardoArtworkProvider({ env }).getConfiguration();
@@ -372,6 +418,44 @@ export function auditCharacterArtworkProviders(options: {
   };
 
   const providers: AuditedProviderRuntimeStatus[] = AUDITED_PROVIDER_CAPABILITIES.map((spec) => {
+    if (spec.providerId === 'sogni-krea-2-turbo') {
+      const reasons: string[] = [];
+      if (sogniConfig.paidSparkBlocked) {
+        reasons.push('Paid Spark, Unlimited subscription, auto top-up, or maxSpendUsd > 0 flags are forbidden under $0 policy.');
+      }
+      if (!sogniConfig.enabled) reasons.push('SOGNI_ENABLE is not true.');
+      if (!sogniConfig.zeroCostConfirmed) reasons.push('SOGNI_ZERO_COST_CONFIRMED is not true.');
+      if (!sogniConfig.configured) reasons.push('Missing SOGNI_API_KEY.');
+      if (sogniBudget) {
+        if (sogniBudget.accountSnapshot?.requiresPaymentVerification && !sogniConfig.paymentMethodExempt) {
+          reasons.push(
+            sogniBudget.accountSnapshot.blockingReason ??
+              'Sogni web account requires verified payment method eligibility unless exempt.',
+          );
+        }
+        if (sogniBudget.pausedQuotaExhausted || sogniBudget.remainingMonthlySpark <= 0) {
+          reasons.push(
+            `Sogni free monthly Spark quota exhausted (${sogniBudget.monthlyAccountedSpark}/${sogniBudget.effectiveMonthlyLimitSpark} Spark accounted; resets ${sogniBudget.resetsAtMonthlyUtc}).`,
+          );
+        }
+      }
+      const envEligible = reasons.length === 0 && sogniConfig.eligibleForLiveGeneration;
+      return {
+        ...spec,
+        runtime: {
+          configured: sogniConfig.configured,
+          enabled: sogniConfig.enabled,
+          zeroCostConfirmed: sogniConfig.zeroCostConfirmed,
+          eligibleForOpaqueEnvironments: envEligible,
+          eligibleForTransparentCharacterPack: false,
+          blockingReasons: [
+            ...reasons,
+            'Supports text-to-image and single startingImage img2img concept/reference edits, NOT native transparent RGBA PNG cutouts or deterministic multi-view/expression/26-part rig packs.',
+          ],
+        },
+      };
+    }
+
     if (spec.providerId === 'cloudflare-leonardo-phoenix' || spec.providerId === 'cloudflare-leonardo-lucid') {
       return evaluateCloudflareLeonardo(spec);
     }

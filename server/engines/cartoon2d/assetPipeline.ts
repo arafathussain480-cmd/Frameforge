@@ -30,6 +30,11 @@ import {
   hasVerifiedCharacterArtworkPack,
   type CharacterArtworkProviderAdapter,
 } from './artwork/characterArtworkPipeline.ts';
+import {
+  SogniArtworkError,
+  SogniKreaArtworkProvider,
+} from './artwork/sogniKreaProvider.ts';
+import type { ArtworkProviderRegistry } from './artwork/providerRegistry.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -153,6 +158,8 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private cloudflareLeonardoProvider?: CloudflareLeonardoArtworkProvider;
+  private sogniKreaProvider?: SogniKreaArtworkProvider;
+  private providerRegistry?: ArtworkProviderRegistry;
   private characterArtworkPipeline?: CharacterArtworkGenerationPipeline;
   private characterArtworkAdapters?: CharacterArtworkProviderAdapter[];
   private dbQuery?: typeof queryDb;
@@ -165,6 +172,8 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     cloudflareLeonardoProvider?: CloudflareLeonardoArtworkProvider;
+    sogniKreaProvider?: SogniKreaArtworkProvider;
+    providerRegistry?: ArtworkProviderRegistry;
     characterArtworkPipeline?: CharacterArtworkGenerationPipeline;
     characterArtworkAdapters?: CharacterArtworkProviderAdapter[];
     dbQuery?: typeof queryDb;
@@ -176,6 +185,8 @@ export class CartoonAssetPipeline {
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
     this.cloudflareLeonardoProvider = options.cloudflareLeonardoProvider;
+    this.sogniKreaProvider = options.sogniKreaProvider;
+    this.providerRegistry = options.providerRegistry;
     this.characterArtworkPipeline = options.characterArtworkPipeline;
     this.characterArtworkAdapters = options.characterArtworkAdapters;
     this.dbQuery = options.dbQuery;
@@ -186,6 +197,10 @@ export class CartoonAssetPipeline {
     if (cfConfig?.eligibleForLiveGeneration) {
       return { provider: cfConfig.provider, eligible: true };
     }
+    const sogniConfig = this.sogniKreaProvider?.getConfiguration();
+    if (sogniConfig?.eligibleForLiveGeneration) {
+      return { provider: sogniConfig.provider, eligible: true };
+    }
     return { provider: 'none', eligible: false };
   }
 
@@ -193,6 +208,7 @@ export class CartoonAssetPipeline {
     const cloud = this.cloudinary?.getConfiguration?.() ?? { configured: false };
     const flux = this.fluxProvider?.getConfiguration?.() ?? { configured: false };
     const cfLeonardo = this.cloudflareLeonardoProvider?.getConfiguration();
+    const sogniKrea = this.sogniKreaProvider?.getConfiguration();
     const activeEnv = this.getActiveEnvironmentProvider();
     return {
       cloudinaryConfigured: Boolean(cloud.configured),
@@ -200,6 +216,8 @@ export class CartoonAssetPipeline {
       paidFallbackEnabled: false,
       cloudflareLeonardoConfigured: Boolean(cfLeonardo?.configured),
       cloudflareLeonardoEligible: Boolean(cfLeonardo?.eligibleForLiveGeneration),
+      sogniKreaConfigured: Boolean(sogniKrea?.configured),
+      sogniKreaEligible: Boolean(sogniKrea?.eligibleForLiveGeneration),
       geminiImageBlockedByZeroCostPolicy: true,
       activeProvider: activeEnv.provider,
     };
@@ -214,6 +232,7 @@ export class CartoonAssetPipeline {
     return evaluateCartoonProductionReadiness(episode, {
       strictModeEnabled: process.env.REQUIRE_AI_RASTER_ARTWORK === 'true',
       cloudflareLeonardoConfig: this.cloudflareLeonardoProvider?.getConfiguration() ?? null,
+      sogniKreaConfig: this.sogniKreaProvider?.getConfiguration() ?? null,
     });
   }
 
@@ -321,6 +340,117 @@ export class CartoonAssetPipeline {
           }
         }
 
+        // Multi-provider routing for opaque 2D environment backgrounds ($0 free tier only).
+        let preferSogniEnv = false;
+        let selectedEnvConfig: { defaultWidth: number; defaultHeight: number; defaultSteps: number } | null = null;
+        if (this.providerRegistry) {
+          const decision = await this.providerRegistry.selectProviderForTask({
+            task: 'environment_artwork',
+          });
+          if (decision.selectedProviderId === 'sogni-krea-2-turbo' && this.sogniKreaProvider?.getConfiguration().eligibleForLiveGeneration) {
+            preferSogniEnv = true;
+            selectedEnvConfig = decision.selectedConfig;
+          }
+        }
+
+        const runSogniEnv = async () => {
+          if (!this.sogniKreaProvider?.getConfiguration().eligibleForLiveGeneration) return null;
+          const sogniReqId = `env-sg-${identity.slice(0, 28)}`;
+          const sgResult = await this.sogniKreaProvider.generate({
+            requestId: sogniReqId,
+            task: 'environment_artwork',
+            prompt: prompt.slice(0, 2000),
+            negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
+            width: selectedEnvConfig?.defaultWidth ?? 1024,
+            height: selectedEnvConfig?.defaultHeight ?? 576,
+            steps: selectedEnvConfig?.defaultSteps ?? 8,
+          });
+          const ext = sgResult.imageInfo.extension === 'jpg' ? 'jpg' : sgResult.imageInfo.extension === 'webp' ? 'webp' : 'png';
+          const sgPath = path.join(targetDir, `${identity}.${ext}`);
+          fs.mkdirSync(targetDir, { recursive: true });
+          const tempPath = `${sgPath}.${process.pid}.tmp`;
+          fs.writeFileSync(tempPath, sgResult.imageBuffer);
+          fs.renameSync(tempPath, sgPath);
+          const metaRecord = {
+            source: sgResult.provider,
+            transport: sgResult.transport,
+            model: sgResult.modelId,
+            requestId: sgResult.requestId,
+            projectId: sgResult.projectId,
+            jobId: sgResult.jobId,
+            sha256: sgResult.sha256,
+            width: sgResult.width,
+            height: sgResult.height,
+            hasTransparentPixels: sgResult.hasTransparentPixels,
+            estimatedSpark: sgResult.estimatedSpark,
+            actualSpark: sgResult.actualSpark,
+            costUsd: 0,
+            costStatus: 'free_credit_only_spark',
+            commercialLicenseNotice: sgResult.commercialLicenseNotice,
+          };
+          fs.writeFileSync(path.join(targetDir, `${identity}.meta.json`), JSON.stringify(metaRecord, null, 2));
+          generatedCount++;
+          let cloudinaryUrl: string | null = null;
+          if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured && ext === 'png') {
+            try {
+              const libraryResult = await saveCartoonArtworkToLibrary(
+                this.cloudinary,
+                {
+                  kind: 'environment_background',
+                  providerId: sgResult.provider,
+                  modelId: sgResult.modelId,
+                  data: sgResult.imageBuffer,
+                  checksumSha256: sgResult.sha256,
+                  width: sgResult.width,
+                  height: sgResult.height,
+                  prompt,
+                  environmentType,
+                  timeOfDay,
+                  weather,
+                  commercialLicenseStatus: sgResult.commercialLicenseNotice.slice(0, 240),
+                  tags: ['frameforge', 'sogni-krea-2-turbo', sgResult.modelId, '2d-cartoon', environmentType, timeOfDay, weather],
+                  metadata: { sceneId: scene.id, ...metaRecord },
+                },
+                { dbQuery: this.dbQuery },
+              );
+              cloudinaryUrl = libraryResult.secureUrl;
+              if (libraryResult.ok) {
+                if (libraryResult.uploaded) cloudinaryUploadedCount++;
+                if (libraryResult.reused) cloudinaryReusedCount++;
+              } else {
+                cloudinaryFailedCount++;
+              }
+            } catch {
+              cloudinaryFailedCount++;
+            }
+          }
+          await this.providerRegistry?.recordGenerationEvent({
+            providerId: 'sogni-krea-2-turbo',
+            modelId: sgResult.modelId,
+            task: 'environment_artwork',
+            requestId: sgResult.requestId,
+            status: 'succeeded',
+            sparkUsed: sgResult.actualSpark ?? sgResult.estimatedSpark,
+            cloudinaryUrl,
+          }).catch(() => {});
+          return {
+            filePath: sgPath,
+            source: sgResult.provider,
+            model: sgResult.modelId,
+            checksumSha256: sgResult.sha256,
+            width: sgResult.width,
+            height: sgResult.height,
+            estimatedNeurons: null,
+            costUsd: null,
+            costStatus: 'free_credit_only_spark',
+          };
+        };
+
+        if (preferSogniEnv) {
+          const res = await runSogniEnv();
+          if (res) return res;
+        }
+
         // Priority 1 (no-GPU): Cloudflare Workers AI Leonardo opaque background generation
         // Strictly gated by CLOUDFLARE_AI_ENABLE=true + CLOUDFLARE_AI_ZERO_COST_CONFIRMED=true.
         if (this.cloudflareLeonardoProvider?.getConfiguration().eligibleForLiveGeneration) {
@@ -362,6 +492,7 @@ export class CartoonAssetPipeline {
           };
           fs.writeFileSync(path.join(targetDir, `${identity}.meta.json`), JSON.stringify(metaRecord, null, 2));
           generatedCount++;
+          let cfCloudUrl: string | null = null;
           if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured && ext === 'png') {
             try {
               const libraryResult = await saveCartoonArtworkToLibrary(
@@ -381,6 +512,7 @@ export class CartoonAssetPipeline {
                 },
                 { dbQuery: this.dbQuery },
               );
+              cfCloudUrl = libraryResult.secureUrl;
               if (libraryResult.ok) {
                 if (libraryResult.uploaded) cloudinaryUploadedCount++;
                 if (libraryResult.reused) cloudinaryReusedCount++;
@@ -391,6 +523,15 @@ export class CartoonAssetPipeline {
               cloudinaryFailedCount++;
             }
           }
+          await this.providerRegistry?.recordGenerationEvent({
+            providerId: cfModel === '@cf/leonardo/lucid-origin' ? 'cloudflare-leonardo-lucid' : 'cloudflare-leonardo-phoenix',
+            modelId: cfResult.modelId,
+            task: 'environment_artwork',
+            requestId: cfResult.requestId,
+            status: 'succeeded',
+            neuronsUsed: cfResult.actualNeurons ?? cfResult.estimatedNeurons,
+            cloudinaryUrl: cfCloudUrl,
+          }).catch(() => {});
           return {
             filePath: cfPath,
             source: cfResult.provider,
@@ -404,9 +545,33 @@ export class CartoonAssetPipeline {
           };
         }
 
+        const fallbackSogni = await runSogniEnv();
+        if (fallbackSogni) return fallbackSogni;
+
         return null;
       } catch (err) {
         // Never silently swallow quota, billing, auth, or strict-mode provider failures.
+        if (
+          err instanceof SogniArtworkError &&
+          (err.code === 'quota_exhausted' ||
+            err.code === 'billing_required' ||
+            err.code === 'payment_verification_required' ||
+            err.code === 'auth_failed' ||
+            err.code === 'zero_cost_unconfirmed')
+        ) {
+          if (err.code === 'quota_exhausted') {
+            await this.providerRegistry?.pauseOnQuotaExhausted('sogni-krea-2-turbo', err.message).catch(() => {});
+          }
+          await this.providerRegistry?.recordGenerationEvent({
+            providerId: 'sogni-krea-2-turbo',
+            modelId: 'krea2_turbo_fp8_scaled',
+            task: 'environment_artwork',
+            requestId: `env-sg-${identity.slice(0, 28)}`,
+            status: err.code === 'quota_exhausted' ? 'quota_blocked' : 'policy_blocked',
+            errorMessage: err.message,
+          }).catch(() => {});
+          throw err;
+        }
         if (
           err instanceof LeonardoArtworkError &&
           (err.code === 'quota_exhausted' || err.code === 'billing_required' || err.code === 'auth_failed' || err.code === 'zero_cost_unconfirmed')

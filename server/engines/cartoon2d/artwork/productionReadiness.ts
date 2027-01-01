@@ -1,6 +1,8 @@
 import { ALL_MOUTH_VISEMES, CHARACTER_BODY_PARTS } from '../rigs/rig-v2/characterRigSchema.ts';
 import type { EpisodeManifest } from '../types.ts';
 import type { CloudflareLeonardoConfigStatus } from './leonardoArtworkProvider.ts';
+import type { SogniKreaConfigStatus } from './sogniKreaProvider.ts';
+import type { SogniSparkMonthlyStatus } from './sogniSparkBudget.ts';
 import type { WorkersAiDailyNeuronStatus } from '../../images/workersAiNeuronBudget.ts';
 
 export type ReadinessBlockerCategory =
@@ -59,6 +61,13 @@ export interface CartoonProductionReadinessReport {
       enabled: false;
       blockedReason: string;
     };
+    sogniKreaTurbo?: {
+      eligibleForOpaqueEnvironments: boolean;
+      eligibleForConceptAndReferenceEdits: boolean;
+      supportsTransparency: false;
+      supportsReferenceConditioning: true;
+      blockedReason: string | null;
+    };
   };
   neuronBudget: {
     hardFreeLimitNeurons: number;
@@ -69,6 +78,15 @@ export interface CartoonProductionReadinessReport {
     remainingNeurons: number;
     usageIsFullyConfirmed: boolean;
   } | null;
+  sparkBudget?: {
+    monthUtc: string;
+    resetsAtMonthlyUtc: string;
+    hardFreeMonthlyLimitSpark: number;
+    effectiveMonthlyLimitSpark: number;
+    monthlyAccountedSpark: number;
+    remainingMonthlySpark: number;
+    pausedQuotaExhausted: boolean;
+  } | null;
   blockers: ReadinessBlocker[];
   warnings: string[];
 }
@@ -76,7 +94,9 @@ export interface CartoonProductionReadinessReport {
 export interface EvaluateReadinessOptions {
   strictModeEnabled?: boolean;
   cloudflareLeonardoConfig?: CloudflareLeonardoConfigStatus | null;
+  sogniKreaConfig?: SogniKreaConfigStatus | null;
   neuronBudgetStatus?: WorkersAiDailyNeuronStatus | null;
+  sogniBudgetStatus?: SogniSparkMonthlyStatus | null;
   cachedCharacterIds?: Set<string>;
   cachedPropIds?: Set<string>;
 }
@@ -102,9 +122,11 @@ export function evaluateCartoonProductionReadiness(
   );
 
   const cf = options.cloudflareLeonardoConfig ?? null;
+  const sogni = options.sogniKreaConfig ?? null;
   const cachedChars = options.cachedCharacterIds ?? new Set<string>();
   const cachedProps = options.cachedPropIds ?? new Set<string>();
   const budget = options.neuronBudgetStatus ?? null;
+  const sparkBudget = options.sogniBudgetStatus ?? null;
 
   const blockers: ReadinessBlocker[] = [];
   const warnings: string[] = [];
@@ -124,7 +146,27 @@ export function evaluateCartoonProductionReadiness(
     cfBlockedReason = `Daily free quota exhausted (${budget.totalAccountedNeurons}/${budget.effectiveDailyLimitNeurons} Neurons accounted).`;
   }
 
+  let sogniBlockedReason: string | null = null;
+  if (!sogni) {
+    sogniBlockedReason = 'Sogni Krea 2 Turbo adapter not attached.';
+  } else if (sogni.paidSparkBlocked) {
+    sogniBlockedReason = 'Blocked: paid Spark/subscription flags are forbidden under $0 policy.';
+  } else if (!sogni.enabled) {
+    sogniBlockedReason = 'Disabled: set SOGNI_ENABLE=true after verifying Monthly Boost free Spark eligibility.';
+  } else if (!sogni.zeroCostConfirmed) {
+    sogniBlockedReason = 'Unconfirmed: set SOGNI_ZERO_COST_CONFIRMED=true after verifying free-credit-only mode.';
+  } else if (!sogni.configured) {
+    sogniBlockedReason = `Missing credentials: ${sogni.missingEnvVars.join(', ')}.`;
+  } else if (sparkBudget?.accountSnapshot?.requiresPaymentVerification && !sogni.paymentMethodExempt) {
+    sogniBlockedReason =
+      sparkBudget.accountSnapshot.blockingReason ??
+      'Sogni web account requires payment verification unless exempt (SOGNI_PAYMENT_METHOD_EXEMPT=true).';
+  } else if (sparkBudget && (sparkBudget.pausedQuotaExhausted || sparkBudget.remainingMonthlySpark <= 0)) {
+    sogniBlockedReason = `Monthly free Spark exhausted (${sparkBudget.monthlyAccountedSpark}/${sparkBudget.effectiveMonthlyLimitSpark} Spark; resets ${sparkBudget.resetsAtMonthlyUtc}).`;
+  }
+
   const cfEligible = Boolean(cf?.eligibleForLiveGeneration && !cfBlockedReason);
+  const sogniEligible = Boolean(sogni?.eligibleForLiveGeneration && !sogniBlockedReason);
 
   const uncachedCharacterIds = characters
     .map((c) => c.id)
@@ -139,7 +181,7 @@ export function evaluateCartoonProductionReadiness(
         category: 'characters',
         code: 'transparent_reference_character_provider_unavailable',
         message:
-          'No eligible $0, no-GPU provider supports transparent cutout + reference-conditioned character generation. Supply verified transparent PNG character packs via manualCharacterPackImporter. Cloudflare Leonardo supports opaque backgrounds only.',
+          'No eligible $0, no-GPU provider supports transparent cutout + reference-conditioned character generation. Supply verified transparent PNG character packs via manualCharacterPackImporter. Cloudflare Leonardo and Sogni Krea 2 Turbo output opaque raster images only.',
         affectedIds: uncachedCharacterIds,
       });
       blockers.push({
@@ -155,7 +197,7 @@ export function evaluateCartoonProductionReadiness(
         category: 'props',
         code: 'transparent_prop_provider_unavailable',
         message:
-          'No eligible $0, no-GPU provider supplies transparent PNG prop cutouts. Import verified transparent PNG props; refusing SVG prop placeholders and stopping before spending Neurons on backgrounds.',
+          'No eligible $0, no-GPU provider supplies transparent PNG prop cutouts. Import verified transparent PNG props; refusing SVG prop placeholders and stopping before spending Neurons or Spark on backgrounds.',
         affectedIds: uncachedPropIds,
       });
     }
@@ -170,12 +212,13 @@ export function evaluateCartoonProductionReadiness(
       });
     }
 
-    if (scenes.length > 0 && !cfEligible) {
+    if (scenes.length > 0 && !cfEligible && !sogniEligible) {
       blockers.push({
         category: 'environments',
         code: 'environment_raster_provider_unavailable',
         message:
           cfBlockedReason ??
+          sogniBlockedReason ??
           'No eligible AI raster provider is configured for environment backgrounds.',
         affectedIds: scenes.map((s) => s.id),
       });
@@ -228,6 +271,17 @@ export function evaluateCartoonProductionReadiness(
         enabled: false,
         blockedReason: 'FLUX is explicitly disabled for 2D cartoon artwork.',
       },
+      ...(sogni
+        ? {
+            sogniKreaTurbo: {
+              eligibleForOpaqueEnvironments: sogniEligible,
+              eligibleForConceptAndReferenceEdits: sogniEligible,
+              supportsTransparency: false as const,
+              supportsReferenceConditioning: true as const,
+              blockedReason: sogniBlockedReason,
+            },
+          }
+        : {}),
     },
     neuronBudget: budget
       ? {
@@ -240,6 +294,19 @@ export function evaluateCartoonProductionReadiness(
           usageIsFullyConfirmed: budget.usageIsFullyConfirmed,
         }
       : null,
+    ...(sparkBudget
+      ? {
+          sparkBudget: {
+            monthUtc: sparkBudget.monthUtc,
+            resetsAtMonthlyUtc: sparkBudget.resetsAtMonthlyUtc,
+            hardFreeMonthlyLimitSpark: sparkBudget.hardFreeMonthlyLimitSpark,
+            effectiveMonthlyLimitSpark: sparkBudget.effectiveMonthlyLimitSpark,
+            monthlyAccountedSpark: sparkBudget.monthlyAccountedSpark,
+            remainingMonthlySpark: sparkBudget.remainingMonthlySpark,
+            pausedQuotaExhausted: sparkBudget.pausedQuotaExhausted,
+          },
+        }
+      : {}),
     blockers,
     warnings,
   };
