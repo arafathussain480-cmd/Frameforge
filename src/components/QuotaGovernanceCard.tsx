@@ -35,7 +35,10 @@ function statusTone(status: string): 'success' | 'warning' | 'error' | 'muted' {
   return 'muted';
 }
 
-function formatUnitValue(value: number, unit: string): string {
+function formatUnitValue(value: number | null | undefined, unit: string): string {
+  // API responses can be older than the dashboard bundle or omit newly added
+  // telemetry fields. Never let missing usage data crash the entire Settings page.
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   if (unit === 'bytes') return formatBytes(value);
   return value.toLocaleString();
 }
