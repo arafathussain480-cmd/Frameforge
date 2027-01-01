@@ -478,9 +478,33 @@ export function hasVerifiedLocalManualCharacterPack(
     ) {
       return false;
     }
-    const bytes = fs.readFileSync(fullBodyPath);
-    const png = readPngHeader(bytes);
-    return png.ok && hasTransparentPngPixels(bytes);
+    const checksums = prov.assetChecksumsSha256;
+    if (!checksums || typeof checksums !== 'object' || Array.isArray(checksums)) return false;
+
+    const entries = Object.entries(checksums);
+    if (entries.length === 0 || !Object.prototype.hasOwnProperty.call(checksums, 'full-body-reference.png')) {
+      return false;
+    }
+
+    // Verify every imported asset, not only the master reference. Otherwise a
+    // valid reference could authorize modified/replaced rig parts, expressions,
+    // or visemes after import.
+    for (const [relativePath, expectedSha] of entries) {
+      if (typeof expectedSha !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedSha)) return false;
+      const assetPath = safeResolveWithinPack(characterDir, relativePath);
+      if (!assetPath || !fs.existsSync(assetPath)) return false;
+
+      const assetBytes = fs.readFileSync(assetPath);
+      const actualSha = crypto.createHash('sha256').update(assetBytes).digest('hex');
+      if (actualSha !== expectedSha.toLowerCase()) return false;
+
+      const png = readPngHeader(assetBytes);
+      if (!png.ok || !hasTransparentPngPixels(assetBytes)) return false;
+    }
+
+    const fullBodyBytes = fs.readFileSync(fullBodyPath);
+    const fullBodyPng = readPngHeader(fullBodyBytes);
+    return fullBodyPng.ok && hasTransparentPngPixels(fullBodyBytes);
   } catch {
     return false;
   }
