@@ -1,4 +1,4 @@
-name: SenseNova U1.6 Lite international access probe
+name: SenseNova model access probe (GET /models)
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +7,19 @@ on:
         required: true
         type: boolean
         default: false
+      api_region:
+        description: "Region matching your SenseNova API key"
+        required: true
+        type: choice
+        options:
+          - international
+          - mainland_china
+        default: international
+      target_model:
+        description: "Exact image model ID to verify in GET /models"
+        required: false
+        type: string
+        default: "sensenova-u1.6-lite"
 permissions:
   contents: read
 concurrency:
@@ -24,9 +37,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check international API authentication and model listing (GET only)
+      - name: Check SenseNova authentication and model listing (GET only)
         env:
-          SENSENOVA_U1_FAST_API_KEY: ${{ secrets.SENSENOVA_U1_FAST_API_KEY }}
-          SENSENOVA_U16_LITE_BASE_URL: https://token.sensenova.ai/v1
+          SENSENOVA_API_KEY: ${{ secrets.SENSENOVA_API_KEY || secrets.SENSENOVA_U1_FAST_API_KEY }}
+          SENSENOVA_REGION: ${{ inputs.api_region }}
+          SENSENOVA_BASE_URL: ${{ inputs.api_region == 'mainland_china' && 'https://token.sensenova.cn/v1' || 'https://token.sensenova.ai/v1' }}
+          SENSENOVA_IMAGE_MODEL: ${{ inputs.target_model }}
           FRAMEFORGE_U16_LITE_AUTH_PROBE: 'true'
         run: node scripts/sensenova-u16-lite-international-access-probe.mjs
