@@ -15,7 +15,7 @@ import type {
   HostedRasterArtworkResult,
 } from './hostedRasterArtworkProvider.ts';
 
-const DEFAULT_BASE_URL = 'https://token.sensenova.cn/v1';
+const DEFAULT_BASE_URL = 'https://token.sensenova.ai/v1';
 const MODEL_ID = 'sensenova-u1.6-lite';
 
 export class SenseNovaArtworkProviderError extends Error {
