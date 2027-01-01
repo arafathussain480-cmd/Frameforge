@@ -78,6 +78,7 @@ import { planEpisodeAnimalInteractions } from './server/engines/cartoon2d/animal
 import { rasterizeManifestAssetsToPng } from './server/engines/cartoon2d/svgRasterizer.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
 import { SdxlArtworkProvider } from './server/engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
+import { LeonardoArtworkProvider } from './server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 (async () => {
   const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
@@ -105,6 +106,8 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       timeoutMs: Number(process.env.SDXL_WORKER_TIMEOUT_MS || 900000),
     });
     const sdxlReady = sdxlProvider.getConfiguration().configured;
+    const leonardoProvider = new LeonardoArtworkProvider();
+    const leonardoReady = leonardoProvider.getConfiguration().configured;
     if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlReady) {
       throw new Error('SDXL artwork is required for this v2 render, but SDXL_WORKER_URL or SDXL_WORKER_TOKEN is missing/invalid. Refusing SVG/procedural fallback.');
     }
@@ -121,13 +124,14 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
         (health.gpu || 'GPU details unavailable') +
         (health.vramMb ? ', VRAM=' + health.vramMb + 'MB' : ''));
     }
-    console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
+    console.log('Artwork providers: Cloudinary=' + cloudinaryReady + ', Cloudflare Leonardo=' + leonardoReady + ', SDXL self-hosted=' + sdxlReady + ', paidFallback=false, FLUX=false');
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
       cloudinary: cloudinaryReady ? cloudinary : undefined,
       syncCloudinary: cloudinaryReady,
       enableOptionalFlux: false,
       sdxlArtworkProvider: sdxlReady ? sdxlProvider : undefined,
+      leonardoArtworkProvider: leonardoReady ? leonardoProvider : undefined,
     });
     const prepared = await assetPipeline.prepareEpisodeAssets(manifest);
     for (const character of manifest.characters) {
