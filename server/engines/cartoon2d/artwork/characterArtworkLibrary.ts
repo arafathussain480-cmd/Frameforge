@@ -198,10 +198,12 @@ export function buildCharacterVisemePrompt(
 export async function restoreFullCharacterReference(
   storage: MediaStorageAdapter,
   characterIdentityKey: string,
+  options: { dbQuery?: typeof queryDb } = {},
 ): Promise<CharacterArtworkAsset | null> {
   if (!characterIdentityKey || !storage.getConfiguration().configured || storage.providerId !== 'cloudinary') return null;
   if ((process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() !== 'postgres') return null;
-  const found = await queryDb<{
+  const runQuery = options.dbQuery ?? queryDb;
+  const found = await runQuery<{
     secure_url: string; checksum_sha256: string; width: number; height: number;
   }>(
     `SELECT secure_url, checksum_sha256, width, height
@@ -236,23 +238,28 @@ export async function saveFullCharacterReference(
   width: number,
   height: number,
   prompt = buildFullCharacterReferencePrompt(character),
+  options: { dbQuery?: typeof queryDb } = {},
 ): Promise<{ ok: boolean; secureUrl: string | null; reused: boolean; message: string }> {
   const checksumSha256 = crypto.createHash('sha256').update(data).digest('hex');
-  const result = await saveCartoonArtworkToLibrary(storage, {
-    kind: 'character_reference',
-    data,
-    checksumSha256,
-    width,
-    height,
-    prompt,
-    characterIdentityKey: computeCharacterIdentityHash(character),
-    tags: ['frameforge', '2d-cartoon', 'full-character', character.role],
-    metadata: {
-      characterId: character.id,
-      characterName: character.name,
-      characterProfileId: character.characterProfileId ?? null,
-      referenceType: 'full_body_master',
+  const result = await saveCartoonArtworkToLibrary(
+    storage,
+    {
+      kind: 'character_reference',
+      data,
+      checksumSha256,
+      width,
+      height,
+      prompt,
+      characterIdentityKey: computeCharacterIdentityHash(character),
+      tags: ['frameforge', '2d-cartoon', 'full-character', character.role],
+      metadata: {
+        characterId: character.id,
+        characterName: character.name,
+        characterProfileId: character.characterProfileId ?? null,
+        referenceType: 'full_body_master',
+      },
     },
-  });
+    { dbQuery: options.dbQuery },
+  );
   return { ok: result.ok, secureUrl: result.secureUrl, reused: result.reused, message: result.message };
 }

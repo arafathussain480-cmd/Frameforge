@@ -4,6 +4,8 @@ import { queryDb } from '../../../db/client.ts';
 
 export interface CartoonArtworkLibraryInput {
   kind: 'character_reference' | 'character_expression' | 'character_pose' | 'character_part' | 'environment_background' | 'story_prop' | 'animal_reference';
+  providerId?: string;
+  modelId?: string;
   data: Buffer;
   checksumSha256: string;
   width: number;
@@ -34,6 +36,7 @@ export interface CartoonArtworkLibraryResult {
 export async function saveCartoonArtworkToLibrary(
   storage: MediaStorageAdapter,
   input: CartoonArtworkLibraryInput,
+  options: { dbQuery?: typeof queryDb } = {},
 ): Promise<CartoonArtworkLibraryResult> {
   const cfg = storage.getConfiguration();
   if (!cfg.configured || storage.providerId !== 'cloudinary') {
@@ -71,18 +74,32 @@ export async function saveCartoonArtworkToLibrary(
     uploaded = true;
   }
 
+  const resolvedProviderId =
+    input.providerId ??
+    (typeof input.metadata?.providerId === 'string' ? input.metadata.providerId : null) ??
+    'provider-neutral-free';
+  const resolvedModelId =
+    input.modelId ??
+    (typeof input.metadata?.modelId === 'string' ? input.metadata.modelId : null) ??
+    'unknown';
+  const runQuery = options.dbQuery ?? queryDb;
+
   if ((process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() === 'postgres') {
-    await queryDb(
+    await runQuery(
       `INSERT INTO cartoon_artwork_assets
-        (id, asset_hash, asset_kind, cloudinary_public_id, secure_url, checksum_sha256,
+        (id, asset_hash, asset_kind, provider_id, model_id, cloudinary_public_id, secure_url, checksum_sha256,
          width, height, size_bytes, prompt, character_identity_key, environment_type,
          time_of_day, weather, tags, metadata)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[],$16::jsonb)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::text[],$18::jsonb)
        ON CONFLICT (asset_hash) DO UPDATE SET
          secure_url = EXCLUDED.secure_url,
+         provider_id = EXCLUDED.provider_id,
+         model_id = EXCLUDED.model_id,
          updated_at = now()`,
       [
-        `art_${assetHash.slice(0, 24)}`, assetHash, input.kind, publicId, secureUrl,
+        `art_${assetHash.slice(0, 24)}`, assetHash, input.kind,
+        resolvedProviderId, resolvedModelId,
+        publicId, secureUrl,
         input.checksumSha256.toLowerCase(), input.width, input.height, input.data.length,
         input.prompt.slice(0, 12000), input.characterIdentityKey ?? null,
         input.environmentType ?? null, input.timeOfDay ?? null, input.weather ?? null,
@@ -99,6 +116,7 @@ export async function saveCartoonArtworkToLibrary(
 export interface CartoonArtworkLibraryLookup {
   kind: CartoonArtworkLibraryInput['kind'];
   prompt: string;
+  characterIdentityKey?: string;
   environmentType?: string;
   timeOfDay?: string;
   weather?: string;
@@ -112,11 +130,13 @@ export interface CartoonArtworkLibraryLookup {
 export async function restoreCartoonArtworkFromLibrary(
   storage: MediaStorageAdapter,
   lookup: CartoonArtworkLibraryLookup,
-): Promise<{ data: Buffer; width: number; height: number; checksumSha256: string } | null> {
+  options: { dbQuery?: typeof queryDb } = {},
+): Promise<{ data: Buffer; width: number; height: number; checksumSha256: string; secureUrl: string } | null> {
   if (!storage.getConfiguration().configured || storage.providerId !== 'cloudinary') return null;
   if ((process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() !== 'postgres') return null;
 
-  const found = await queryDb<{
+  const runQuery = options.dbQuery ?? queryDb;
+  const found = await runQuery<{
     secure_url: string;
     checksum_sha256: string;
     width: number;
@@ -129,12 +149,19 @@ export async function restoreCartoonArtworkFromLibrary(
         AND COALESCE(environment_type, '') = COALESCE($3, '')
         AND COALESCE(time_of_day, '') = COALESCE($4, '')
         AND COALESCE(weather, '') = COALESCE($5, '')
+        AND ($6::text IS NULL OR character_identity_key = $6)
         AND approval_status <> 'rejected'
       ORDER BY CASE WHEN approval_status = 'approved' THEN 0 ELSE 1 END,
                created_at DESC
       LIMIT 1`,
-    [lookup.kind, lookup.prompt.slice(0, 12000), lookup.environmentType ?? null,
-      lookup.timeOfDay ?? null, lookup.weather ?? null],
+    [
+      lookup.kind,
+      lookup.prompt.slice(0, 12000),
+      lookup.environmentType ?? null,
+      lookup.timeOfDay ?? null,
+      lookup.weather ?? null,
+      lookup.characterIdentityKey ?? null,
+    ],
   );
   const row = found.rows[0];
   if (!row?.secure_url || !/^[a-f0-9]{64}$/i.test(row.checksum_sha256)) return null;
@@ -146,5 +173,6 @@ export async function restoreCartoonArtworkFromLibrary(
     width: Number(row.width),
     height: Number(row.height),
     checksumSha256: row.checksum_sha256.toLowerCase(),
+    secureUrl: row.secure_url,
   };
 }

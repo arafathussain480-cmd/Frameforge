@@ -10,6 +10,7 @@ import { getPropAnchor, getPropAssetPath, materializePropAsset } from './environ
 import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
+import type { queryDb } from '../../db/client.ts';
 import {
   CloudflareLeonardoArtworkProvider,
   LeonardoArtworkError,
@@ -24,6 +25,11 @@ import {
   type CartoonProductionReadinessReport,
 } from './artwork/productionReadiness.ts';
 import { hasVerifiedLocalManualCharacterPack } from './artwork/manualCharacterPackImporter.ts';
+import {
+  CharacterArtworkGenerationPipeline,
+  hasVerifiedCharacterArtworkPack,
+  type CharacterArtworkProviderAdapter,
+} from './artwork/characterArtworkPipeline.ts';
 
 
 function rasterizeSvgAsset(assetPath: string, required = false, width?: number, height?: number): string {
@@ -147,6 +153,9 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private cloudflareLeonardoProvider?: CloudflareLeonardoArtworkProvider;
+  private characterArtworkPipeline?: CharacterArtworkGenerationPipeline;
+  private characterArtworkAdapters?: CharacterArtworkProviderAdapter[];
+  private dbQuery?: typeof queryDb;
 
   constructor(options: {
     cacheRootDir: string;
@@ -156,6 +165,9 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     cloudflareLeonardoProvider?: CloudflareLeonardoArtworkProvider;
+    characterArtworkPipeline?: CharacterArtworkGenerationPipeline;
+    characterArtworkAdapters?: CharacterArtworkProviderAdapter[];
+    dbQuery?: typeof queryDb;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -164,6 +176,9 @@ export class CartoonAssetPipeline {
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
     this.cloudflareLeonardoProvider = options.cloudflareLeonardoProvider;
+    this.characterArtworkPipeline = options.characterArtworkPipeline;
+    this.characterArtworkAdapters = options.characterArtworkAdapters;
+    this.dbQuery = options.dbQuery;
   }
 
   private getActiveEnvironmentProvider(): { provider: string; eligible: boolean } {
@@ -272,13 +287,17 @@ export class CartoonAssetPipeline {
         // Cloudinary is the durable library cache: restore verified artwork before
         // calling any upstream generation endpoint.
         if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
-          const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
-            kind: 'environment_background',
-            prompt,
-            environmentType,
-            timeOfDay,
-            weather,
-          });
+          const restored = await restoreCartoonArtworkFromLibrary(
+            this.cloudinary,
+            {
+              kind: 'environment_background',
+              prompt,
+              environmentType,
+              timeOfDay,
+              weather,
+            },
+            { dbQuery: this.dbQuery },
+          );
           if (restored) {
             const validation = validateCartoonAssetBuffer(restored.data, 'png');
             if (validation.ok && validation.width && validation.height) {
@@ -345,19 +364,23 @@ export class CartoonAssetPipeline {
           generatedCount++;
           if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured && ext === 'png') {
             try {
-              const libraryResult = await saveCartoonArtworkToLibrary(this.cloudinary, {
-                kind: 'environment_background',
-                data: cfResult.imageBuffer,
-                checksumSha256: cfResult.sha256,
-                width: cfResult.width,
-                height: cfResult.height,
-                prompt,
-                environmentType,
-                timeOfDay,
-                weather,
-                tags: ['frameforge', 'cloudflare-workers-ai', cfResult.modelId, '2d-cartoon', environmentType, timeOfDay, weather],
-                metadata: { sceneId: scene.id, ...metaRecord },
-              });
+              const libraryResult = await saveCartoonArtworkToLibrary(
+                this.cloudinary,
+                {
+                  kind: 'environment_background',
+                  data: cfResult.imageBuffer,
+                  checksumSha256: cfResult.sha256,
+                  width: cfResult.width,
+                  height: cfResult.height,
+                  prompt,
+                  environmentType,
+                  timeOfDay,
+                  weather,
+                  tags: ['frameforge', 'cloudflare-workers-ai', cfResult.modelId, '2d-cartoon', environmentType, timeOfDay, weather],
+                  metadata: { sceneId: scene.id, ...metaRecord },
+                },
+                { dbQuery: this.dbQuery },
+              );
               if (libraryResult.ok) {
                 if (libraryResult.uploaded) cloudinaryUploadedCount++;
                 if (libraryResult.reused) cloudinaryReusedCount++;
@@ -444,7 +467,9 @@ export class CartoonAssetPipeline {
       }
       if ((!fullBodyReady || !fullBodyReferenceUrl) && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
         try {
-          const restored = await restoreFullCharacterReference(this.cloudinary, hash);
+          const restored = await restoreFullCharacterReference(this.cloudinary, hash, {
+            dbQuery: this.dbQuery,
+          });
           if (restored) {
             const check = validateCartoonAssetBuffer(restored.data, 'png');
             if (check.ok && check.width && check.height) {
@@ -462,11 +487,59 @@ export class CartoonAssetPipeline {
           }
         } catch { cloudinaryFailedCount++; }
       }
+      if (
+        isStrictRasterMode() &&
+        !hasVerifiedCharacterArtworkPack(characterDir, character) &&
+        (this.characterArtworkPipeline || this.characterArtworkAdapters)
+      ) {
+        const genPipeline =
+          this.characterArtworkPipeline ??
+          new CharacterArtworkGenerationPipeline({ adapters: this.characterArtworkAdapters });
+        const requestedExprsForChar = Array.from(
+          new Set(
+            (episode.scenes ?? []).flatMap((scene) =>
+              scene.characters
+                .filter((placement) => placement.characterId === character.id)
+                .map((placement) => placement.expression),
+            ),
+          ),
+        );
+        const genResult = await genPipeline.runCharacterWorkflow(character, {
+          cacheRootDir: this.cacheRootDir,
+          storage: this.cloudinary,
+          syncCloudinary: this.syncCloudinary,
+          adapters: this.characterArtworkAdapters,
+          requiredViews: collectViewsForCharacter(character.id, character.preferredView),
+          requiredExpressions: requestedExprsForChar.length ? requestedExprsForChar : undefined,
+          dbQuery: this.dbQuery,
+        });
+        generatedCount += genResult.providerRequestsSent;
+        cacheHits += genResult.reusedFromCacheCount;
+        cloudinaryUploadedCount += genResult.cloudinaryUploadedCount;
+        cloudinaryReusedCount += genResult.cloudinaryReusedCount;
+        if (genResult.quotaExhausted) {
+          throw new Error(
+            `Character artwork generation paused on quota exhaustion for ${character.id} (checkpoint saved at ${genResult.checkpointPath}): ${genResult.errorMessage ?? 'quota exhausted'}`,
+          );
+        }
+        if (genResult.ok && fs.existsSync(fullBodyPath)) {
+          const genBytes = fs.readFileSync(fullBodyPath);
+          const check = validateCartoonAssetBuffer(genBytes, 'png');
+          if (check.ok && check.width && check.height) {
+            fullBodyReady = true;
+            fullBodyUrl = genResult.rigAssetPack?.fullBodyImageUrl ?? fullBodyUrl;
+            fullBodyReferenceUrl = genResult.rigAssetPack?.fullBodyImageUrl ?? fullBodyReferenceUrl;
+            fullBodyChecksum = crypto.createHash('sha256').update(genBytes).digest('hex');
+          }
+        }
+      }
       if (isStrictRasterMode()) {
         const fullBodyBytes = fullBodyReady && fs.existsSync(fullBodyPath) ? fs.readFileSync(fullBodyPath) : null;
-        const verifiedManualLocal = hasVerifiedLocalManualCharacterPack(characterDir, character);
+        const verifiedLocalProvenance =
+          hasVerifiedLocalManualCharacterPack(characterDir, character) ||
+          hasVerifiedCharacterArtworkPack(characterDir, character);
         const hasRemoteRef = Boolean(fullBodyReferenceUrl && /^https:\/\//i.test(fullBodyReferenceUrl));
-        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) || (!hasRemoteRef && !verifiedManualLocal)) {
+        if (!fullBodyBytes || !hasTransparentPngPixels(fullBodyBytes) || (!hasRemoteRef && !verifiedLocalProvenance)) {
           throw new Error(`Strict AI raster mode requires a verified transparent full-body PNG with local provenance (manualCharacterPackImporter) or HTTPS reference for ${character.id}.`);
         }
       }
@@ -487,10 +560,15 @@ export class CartoonAssetPipeline {
         }
         if (!partBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
           try {
-            const restoredPart = await restoreCartoonArtworkFromLibrary(this.cloudinary, {
-              kind: 'character_part',
-              prompt: partPrompt,
-            });
+            const restoredPart = await restoreCartoonArtworkFromLibrary(
+              this.cloudinary,
+              {
+                kind: 'character_part',
+                prompt: partPrompt,
+                characterIdentityKey: hash,
+              },
+              { dbQuery: this.dbQuery },
+            );
             if (restoredPart && hasTransparentPngPixels(restoredPart.data)) {
               const restoredCheck = validateCartoonAssetBuffer(restoredPart.data, 'png');
               if (restoredCheck.ok && restoredCheck.width && restoredCheck.height) {
@@ -528,6 +606,30 @@ export class CartoonAssetPipeline {
           const partPath = path.join(viewPartDir, `${part}.png`);
           if (isValidCachedPart(partPath)) {
             viewAssets[part] = partPath;
+          } else if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+            try {
+              const restoredViewPart = await restoreCartoonArtworkFromLibrary(
+                this.cloudinary,
+                {
+                  kind: 'character_part',
+                  prompt: buildCharacterPartPrompt(character, part, view),
+                  characterIdentityKey: hash,
+                },
+                { dbQuery: this.dbQuery },
+              );
+              if (restoredViewPart && hasTransparentPngPixels(restoredViewPart.data)) {
+                const check = validateCartoonAssetBuffer(restoredViewPart.data, 'png');
+                if (check.ok && check.width && check.height) {
+                  fs.mkdirSync(viewPartDir, { recursive: true });
+                  const restoreTemp = `${partPath}.${process.pid}.restore.tmp`;
+                  fs.writeFileSync(restoreTemp, restoredViewPart.data);
+                  fs.renameSync(restoreTemp, partPath);
+                  viewAssets[part] = partPath;
+                  cacheHits++;
+                  cloudinaryReusedCount++;
+                }
+              }
+            } catch { cloudinaryFailedCount++; }
           }
         }
         viewPartUrls[view] = viewAssets;
@@ -560,7 +662,15 @@ export class CartoonAssetPipeline {
         }
         if (!bytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
           try {
-            const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, { kind: 'character_expression', prompt });
+            const restored = await restoreCartoonArtworkFromLibrary(
+              this.cloudinary,
+              {
+                kind: 'character_expression',
+                prompt,
+                characterIdentityKey: hash,
+              },
+              { dbQuery: this.dbQuery },
+            );
             if (restored && hasTransparentPngPixels(restored.data)) {
               const check = validateCartoonAssetBuffer(restored.data, 'png');
               if (check.ok && check.width && check.height) {
@@ -908,7 +1018,11 @@ export class CartoonAssetPipeline {
           }
           if (!propBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
             try {
-              const restored = await restoreCartoonArtworkFromLibrary(this.cloudinary, { kind: 'story_prop', prompt });
+              const restored = await restoreCartoonArtworkFromLibrary(
+                this.cloudinary,
+                { kind: 'story_prop', prompt },
+                { dbQuery: this.dbQuery },
+              );
               if (restored && hasTransparentPngPixels(restored.data)) {
                 const check = validateCartoonAssetBuffer(restored.data, 'png');
                 if (check.ok && check.width && check.height) {
