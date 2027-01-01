@@ -91,7 +91,7 @@ export class SenseNovaArtworkProvider implements HostedRasterArtworkProvider<
   }
 
   getCapabilities() {
-    return { referenceImageConditioning: true as const };
+    return { referenceImageConditioning: true as const, transparentBackground: false as const };
   }
 
   getConfiguration() {
@@ -104,6 +104,7 @@ export class SenseNovaArtworkProvider implements HostedRasterArtworkProvider<
       providerId: 'sensenova' as const,
       modelId: MODEL_ID,
       referenceImageConditioning: true as const,
+      transparentBackground: false as const,
       paidFallbackEnabled: false as const,
       quotaPolicy: 'public-beta-free-tier; terms-and-quota-may-change' as const,
     };
@@ -118,6 +119,12 @@ export class SenseNovaArtworkProvider implements HostedRasterArtworkProvider<
     }
     if (!input.requestId?.trim() || !input.prompt?.trim() || input.prompt.length > 12_000) {
       throw new SenseNovaArtworkProviderError('A requestId and prompt of 1–12000 characters are required.', 'invalid_request');
+    }
+    if (input.requiresTransparentBackground) {
+      throw new SenseNovaArtworkProviderError(
+        'SenseNova output transparency is not verified; refusing an asset request that requires genuine alpha pixels.',
+        'invalid_request',
+      );
     }
     if (input.referenceImageUrl) {
       let reference: URL;
