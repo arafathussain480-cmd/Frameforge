@@ -174,6 +174,29 @@ async function main() {
     assert.ok(imported.importedCount > 60);
     assert.ok(hasVerifiedLocalManualCharacterPack(imported.characterDir, SAMPLE_CHARACTER));
 
+    // Provenance must bind every imported transparent PNG, not just the master
+    // reference. Replacing any part after import invalidates the pack.
+    const importedFullBodyPath = path.join(imported.characterDir, 'full-body-reference.png');
+    const originalFullBodyBytes = fs.readFileSync(importedFullBodyPath);
+    fs.writeFileSync(importedFullBodyPath, OPAQUE_PNG);
+    assert.equal(
+      hasVerifiedLocalManualCharacterPack(imported.characterDir, SAMPLE_CHARACTER),
+      false,
+      'modified full-body reference must invalidate provenance',
+    );
+    fs.writeFileSync(importedFullBodyPath, originalFullBodyBytes);
+
+    const importedHeadPath = path.join(imported.characterDir, 'parts/head.png');
+    const originalHeadBytes = fs.readFileSync(importedHeadPath);
+    fs.writeFileSync(importedHeadPath, OPAQUE_PNG);
+    assert.equal(
+      hasVerifiedLocalManualCharacterPack(imported.characterDir, SAMPLE_CHARACTER),
+      false,
+      'modified body part must invalidate provenance even when the master reference is unchanged',
+    );
+    fs.writeFileSync(importedHeadPath, originalHeadBytes);
+    assert.equal(hasVerifiedLocalManualCharacterPack(imported.characterDir, SAMPLE_CHARACTER), true);
+
     let cfCalls = 0;
     const budget = new WorkersAiNeuronBudget({
       filePath: path.join(tmpDir, 'neurons.json'),
