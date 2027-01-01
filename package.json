@@ -17,7 +17,8 @@
     "voice:quality-test": "node --import tsx scripts/voice/voice-quality-test.ts",
     "artwork:four-model-test": "node --import tsx scripts/four-model-artwork-test.ts",
     "artwork:sensenova-u1-fast-live-test": "node --import tsx scripts/sensenova-u1-fast-live-test.ts",
-    "test:sensenova-u1-fast": "node --import tsx --test tests/sensenova-u1-fast-provider.test.ts"
+    "test:sensenova-u1-fast": "node --import tsx --test tests/sensenova-u1-fast-provider.test.ts",
+    "test:sensenova-u16-lite": "node --import tsx --test tests/sensenova-u16-lite-artwork-provider.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
