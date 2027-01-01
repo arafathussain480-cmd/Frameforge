@@ -1,6 +1,9 @@
 name: Manual Character Pack Integrity
 
 on:
+  push:
+    branches:
+      - "fix/manual-character-pack-provenance"
   pull_request:
     paths:
       - "server/engines/cartoon2d/artwork/manualCharacterPackImporter.ts"
