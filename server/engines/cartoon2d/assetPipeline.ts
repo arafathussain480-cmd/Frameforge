@@ -203,7 +203,7 @@ export class CartoonAssetPipeline {
         'Bangladeshi visual authenticity when the scene is rural or local, rich natural textures, atmospheric perspective, carefully composed wide establishing background, no characters, no lettering, no watermark, strictly 2D animation, not 3D, not photorealistic',
       ].join('. ').slice(0, 11_500);
       const identity = crypto.createHash('sha256').update(prompt).digest('hex');
-      const targetDir = path.join(this.cacheRootDir, 'environments', 'sdxl');
+      const targetDir = path.join(this.cacheRootDir, 'environments', this.senseNovaArtworkProvider?.getConfiguration().configured ? 'sensenova-u16-lite' : 'sdxl');
       const targetPath = path.join(targetDir, `${identity}.png`);
       if (fs.existsSync(targetPath)) {
         try {
@@ -317,7 +317,7 @@ export class CartoonAssetPipeline {
         return targetPath;
   
       } catch (error) {
-        if (error instanceof SenseNovaU16LiteArtworkProviderError && (error.code === 'quota_exhausted' || error.code === 'billing_blocked')) throw error;
+        if (error instanceof SenseNovaU16LiteArtworkProviderError) throw error;
         // Do not switch providers after a SenseNova quota/billing stop; other optional provider failures remain non-fatal.
         return null;
       }
@@ -923,12 +923,13 @@ export class CartoonAssetPipeline {
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
+      const requireRasterEnvironmentArtwork = process.env.REQUIRE_SDXL_ARTWORK === 'true' || Boolean(this.senseNovaArtworkProvider?.getConfiguration().configured);
       const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
+      if (requireRasterEnvironmentArtwork && !sdxlEnvironmentPath) {
         throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
       }
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-        // Strict production mode: SDXL supplies the complete background image.
+      if (requireRasterEnvironmentArtwork) {
+        // Strict production mode: the explicitly configured hosted raster provider supplies the complete background image.
         // Do not materialize, restore, or rasterize the legacy procedural SVG planes.
         const sdxlLayers: Record<string, string> = {
           sky: '',
@@ -944,7 +945,7 @@ export class CartoonAssetPipeline {
         scene.environmentSpec = {
           ...(scene.environmentSpec ?? {}),
           environmentType: envType,
-          packId: `sdxl-${envType}-${sdxlPackHash}`,
+          packId: `${this.senseNovaArtworkProvider?.getConfiguration().configured ? 'sensenova-u16-lite' : 'sdxl'}-${envType}-${sdxlPackHash}`,
           packHash: sdxlPackHash,
           layerAssetUrls: sdxlLayers,
         };
