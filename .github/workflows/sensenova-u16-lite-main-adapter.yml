@@ -1,0 +1,32 @@
+name: SenseNova U1.6 Lite main adapter tests
+on:
+  push:
+    branches: [feat/sensenova-u16-lite-main-adapter]
+    paths:
+      - 'server/engines/cartoon2d/artwork/hostedRasterArtworkProvider.ts'
+      - 'server/engines/cartoon2d/artwork/senseNovaU16LiteArtworkProvider.ts'
+      - 'tests/sensenova-u16-lite-artwork-provider.test.ts'
+      - 'package.json'
+      - '.github/workflows/sensenova-u16-lite-main-adapter.yml'
+  pull_request:
+    paths:
+      - 'server/engines/cartoon2d/artwork/hostedRasterArtworkProvider.ts'
+      - 'server/engines/cartoon2d/artwork/senseNovaU16LiteArtworkProvider.ts'
+      - 'tests/sensenova-u16-lite-artwork-provider.test.ts'
+      - 'package.json'
+      - '.github/workflows/sensenova-u16-lite-main-adapter.yml'
+permissions:
+  contents: read
+jobs:
+  provider-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:sensenova-u16-lite
+      - run: npm run lint
