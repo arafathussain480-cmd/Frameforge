@@ -119,7 +119,7 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       enableOptionalFlux: false,
       cloudflareLeonardoProvider: defaultCloudflareLeonardoProvider,
     });
-    const readiness = assetPipeline.evaluateReadiness();
+    const readiness = assetPipeline.evaluateReadiness(manifest);
     if (strictRaster && !readiness.strictModeEnabled) {
       throw new Error('Strict raster preflight mismatch: REQUIRE_AI_RASTER_ARTWORK must remain enabled.');
     }
