@@ -1,0 +1,61 @@
+name: Repair Sogni npm lockfile
+
+on:
+  push:
+    branches:
+      - fix/sogni-npm-lockfile
+    paths:
+      - ".github/workflows/repair-sogni-lockfile.yml"
+      - "package.json"
+      - "package-lock.json"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sogni-lockfile-repair-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  regenerate-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repair branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Regenerate lockfile from package.json
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
+
+      - name: Verify clean npm ci
+        run: npm ci --no-audit --no-fund --registry=https://registry.npmjs.org
+
+      - name: TypeScript check
+        run: npm run lint
+
+      - name: Production build
+        run: npm run build
+
+      - name: Sogni provider regression tests
+        run: node --import tsx --test tests/sogni-krea-artwork-provider.test.ts tests/multi-provider-artwork-registry.test.ts
+
+      - name: Commit regenerated lockfile
+        run: |
+          if git diff --quiet -- package-lock.json; then
+            echo "package-lock.json already matches package.json"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package-lock.json
+          git commit -m "fix(deps): synchronize Sogni npm lockfile"
+          git push origin "HEAD:${{ github.ref_name }}"
