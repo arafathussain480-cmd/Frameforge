@@ -256,6 +256,7 @@ async function run() {
       assert.equal(blockedSnap.freeSparkAvailable, 250);
       assert.equal(blockedSnap.premiumSparkBalance, 1250, 'premiumCredit must be tracked separately and never spent');
       assert.match(blockedSnap.blockingReason ?? '', /verified payment method|payment verification/i);
+      assert.equal(blockedSnap.statusCategory, 'blocked_free_eligibility');
 
       // With exempt flag, native/exempt account succeeds while premiumCredit remains excluded
       const exemptProvider = new SogniKreaArtworkProvider({
@@ -267,6 +268,7 @@ async function run() {
       assert.equal(exemptSnap.eligibleForFreeGeneration, true);
       assert.equal(exemptSnap.freeSparkAvailable, 250);
       assert.equal(exemptSnap.blockingReason, null);
+      assert.equal(exemptSnap.statusCategory, 'verified_eligible');
 
       // Explicit API requiresPaymentVerification=true stays blocked even when exempt env is set
       const hardBlockedProvider = new SogniKreaArtworkProvider({
@@ -277,6 +279,7 @@ async function run() {
       const hardBlockedSnap = await hardBlockedProvider.checkAccountEligibility();
       assert.equal(hardBlockedSnap.eligibleForFreeGeneration, false);
       assert.equal(hardBlockedSnap.requiresPaymentVerification, true);
+      assert.equal(hardBlockedSnap.statusCategory, 'blocked_free_eligibility');
     });
 
     await test('Text-to-image and single startingImage img2img run in free Spark mode, compute sha256, and redact secrets', async () => {

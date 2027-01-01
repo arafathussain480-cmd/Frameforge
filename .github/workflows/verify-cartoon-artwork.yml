@@ -6,6 +6,9 @@ on:
     paths:
       - "server/engines/cartoon2d/**"
       - "server/db/migrations/007_cartoon_artwork_library.sql"
+      - "server/db/migrations/010_artwork_provider_registry.sql"
+      - "tests/sogni-krea-artwork-provider.test.ts"
+      - "tests/multi-provider-artwork-registry.test.ts"
       - "tests/cloudinary-artwork-library.test.ts"
       - "tests/character-artwork-library.test.ts"
       - "tests/rig-v2-realistic-artwork.test.ts"
@@ -61,6 +64,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends librsvg2-bin ffmpeg
       - name: TypeScript check
         run: npm run lint
+      - name: Sogni Krea 2 Turbo provider and $0 Spark budget regression
+        run: node --import tsx tests/sogni-krea-artwork-provider.test.ts
+      - name: Multi-provider artwork registry and task routing regression
+        run: node --import tsx tests/multi-provider-artwork-registry.test.ts
       - name: Cloudinary reusable artwork library regression
         run: node --import tsx tests/cloudinary-artwork-library.test.ts
       - name: Transparent character cutout validation

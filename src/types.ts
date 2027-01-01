@@ -1425,6 +1425,7 @@ export interface SogniAccountEligibilitySnapshot {
   sogniTokenBalance: number;
   eligibleForFreeGeneration: boolean;
   blockingReason: string | null;
+  statusCategory?: 'verified_eligible' | 'blocked_free_eligibility' | 'missing_credentials' | 'policy_blocked';
 }
 
 export interface SogniSparkMonthlyStatus {

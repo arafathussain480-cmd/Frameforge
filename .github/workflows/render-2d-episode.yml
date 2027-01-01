@@ -193,6 +193,11 @@ jobs:
           CLOUDFLARE_AI_API_TOKEN: ${{ secrets.CLOUDFLARE_AI_API_TOKEN }}
           CLOUDFLARE_AI_ENABLE: ${{ secrets.CLOUDFLARE_AI_ENABLE }}
           CLOUDFLARE_AI_ZERO_COST_CONFIRMED: ${{ secrets.CLOUDFLARE_AI_ZERO_COST_CONFIRMED }}
+          SOGNI_API_KEY: ${{ secrets.SOGNI_API_KEY }}
+          SOGNI_ENABLE: ${{ secrets.SOGNI_ENABLE }}
+          SOGNI_ZERO_COST_CONFIRMED: ${{ secrets.SOGNI_ZERO_COST_CONFIRMED }}
+          SOGNI_MONTHLY_FREE_SPARK_LIMIT: ${{ secrets.SOGNI_MONTHLY_FREE_SPARK_LIMIT || '400' }}
+          SOGNI_PAYMENT_METHOD_EXEMPT: ${{ secrets.SOGNI_PAYMENT_METHOD_EXEMPT }}
           REQUIRE_AI_RASTER_ARTWORK: ${{ inputs.require_ai_raster_artwork }}
           RIG_COMPILER_VERSION: ${{ inputs.rig_version }}
           REQUIRE_TTS: ${{ inputs.require_tts }}

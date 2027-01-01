@@ -567,6 +567,7 @@ export class SogniKreaArtworkProvider {
         eligibleForFreeGeneration: false,
         blockingReason:
           'Blocked: Sogni paid Spark, Unlimited subscription, auto top-up, or maxSpendUsd > 0 flags are forbidden under strict $0 policy.',
+        statusCategory: 'policy_blocked',
       };
       await this.sparkBudget.syncAccountSnapshot(snap);
       return snap;
@@ -586,6 +587,7 @@ export class SogniKreaArtworkProvider {
         sogniTokenBalance: 0,
         eligibleForFreeGeneration: false,
         blockingReason: 'Missing SOGNI_API_KEY.',
+        statusCategory: 'missing_credentials',
       };
       await this.sparkBudget.syncAccountSnapshot(snap);
       return snap;
@@ -619,6 +621,7 @@ export class SogniKreaArtworkProvider {
         sogniTokenBalance: 0,
         eligibleForFreeGeneration: false,
         blockingReason: `Sogni account eligibility probe failed: ${msg}`,
+        statusCategory: 'blocked_free_eligibility',
       };
       await this.sparkBudget.syncAccountSnapshot(snap);
       return snap;
@@ -638,6 +641,7 @@ export class SogniKreaArtworkProvider {
         sogniTokenBalance: 0,
         eligibleForFreeGeneration: false,
         blockingReason: `Sogni API key rejected (HTTP ${meRes.status === 401 || meRes.status === 403 ? meRes.status : balRes.status}).`,
+        statusCategory: 'blocked_free_eligibility',
       };
       await this.sparkBudget.syncAccountSnapshot(snap);
       return snap;
@@ -657,6 +661,7 @@ export class SogniKreaArtworkProvider {
         sogniTokenBalance: 0,
         eligibleForFreeGeneration: false,
         blockingReason: `Sogni account endpoint returned HTTP ${!meRes.ok ? meRes.status : balRes.status}.`,
+        statusCategory: 'blocked_free_eligibility',
       };
       await this.sparkBudget.syncAccountSnapshot(snap);
       return snap;
@@ -712,6 +717,7 @@ export class SogniKreaArtworkProvider {
           : 'Free Monthly Boost Spark balance is 0; generation paused until monthly UTC reset.';
     }
 
+    const eligibleForFreeGeneration = blockingReason === null;
     const snap: SogniAccountEligibilitySnapshot = {
       checkedAt: now,
       username,
@@ -723,8 +729,9 @@ export class SogniKreaArtworkProvider {
       settledSparkBalance: settledSpark,
       totalNetSparkBalance: totalNetSpark,
       sogniTokenBalance: sogniToken,
-      eligibleForFreeGeneration: blockingReason === null,
+      eligibleForFreeGeneration,
       blockingReason,
+      statusCategory: eligibleForFreeGeneration ? 'verified_eligible' : 'blocked_free_eligibility',
     };
     await this.sparkBudget.syncAccountSnapshot(snap);
     return snap;
