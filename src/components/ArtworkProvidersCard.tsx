@@ -75,12 +75,20 @@ export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: Art
     defaultSteps: string;
   } | null>(null);
   const [showHistory, setShowHistory] = useState(false);
+  const [productionPlan, setProductionPlan] = useState<import('../types').MonthlyProductionPacingStatus | null>(null);
+  const [characterPacks, setCharacterPacks] = useState<import('../types').CharacterPackRecord[]>([]);
 
   const load = async () => {
     setLoading(true);
     try {
-      const data = await api.getArtworkProviders();
+      const [data, planData, packsData] = await Promise.all([
+        api.getArtworkProviders(),
+        api.getProductionPlan().catch(() => null),
+        api.getCharacterPacks().catch(() => ({ packs: [] })),
+      ]);
       setSnapshot(data);
+      if (planData) setProductionPlan(planData);
+      if (packsData?.packs) setCharacterPacks(packsData.packs);
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -389,6 +397,24 @@ export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: Art
                       Settled: {sogniBudget.monthlySettledSpark.toFixed(1)} · In-flight: {sogniBudget.inFlightCount}
                     </span>
                   </div>
+                  {sogniBudget.reservePolicy && (
+                    <div className="p-2 rounded bg-[#131922] border border-[#1E2530] text-[11px] space-y-1">
+                      <div className="flex items-center justify-between text-[#E2E8F0] font-medium">
+                        <span>70% Conservative Reserve Policy</span>
+                        <span className="text-[#38BDF8]">
+                          {sogniBudget.reservePolicy.reservedSpark.toFixed(1)} Spark Reserved
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10px] text-[#94A3B8]">
+                        <span>Spendable: <strong className="text-[#A7F3D0]">{sogniBudget.reservePolicy.spendableSpark.toFixed(1)}</strong> Spark</span>
+                        <span>Daily Allowance: <strong className="text-[#FDE047]">{sogniBudget.reservePolicy.sustainableDailyAllowance.toFixed(2)}</strong> Spark/day</span>
+                        <span>Cycle Left: {sogniBudget.reservePolicy.remainingDaysInCycle} days</span>
+                      </div>
+                      <p className="text-[10px] text-[#64748B]">
+                        70% of monthly free spark is reserved for reference-conditioned turnaround views; daily pacing prevents premature quota exhaustion.
+                      </p>
+                    </div>
+                  )}
                   {sogniBudget.accountSnapshot ? (
                     <div className="pt-2 border-t border-[#1E2530] text-[11px] space-y-1">
                       <div className="flex flex-wrap gap-x-3 text-[#94A3B8] tabular-nums">
@@ -798,6 +824,102 @@ export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: Art
                   </div>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Reusable Production Artwork Factory & Monthly Video Capacity */}
+          <div className="pt-3 border-t border-[#202630] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-semibold text-[#F8FAFC]">
+                  Reusable Artwork Factory &amp; Monthly Production Pacing
+                </h4>
+                <p className="text-[11px] text-[#94A3B8]">
+                  Target: 10 minutes/day of 2D cartoon video over 30 days (300 min monthly capacity under strict $0 budget).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusText
+                  label={productionPlan ? `${productionPlan.libraryReuseRatePercentage}% Library Reuse` : 'Asset-First Reuse'}
+                  tone="success"
+                />
+                <StatusText
+                  label="Rig Engine: synfig-rig-v1"
+                  tone="muted"
+                />
+              </div>
+            </div>
+
+            {productionPlan && (
+              <div className="p-3.5 rounded-lg bg-[#0D1014] border border-[#202630] space-y-2 text-xs">
+                <div className="flex items-baseline justify-between text-[#CBD5E1] tabular-nums">
+                  <span>
+                    Produced: <strong className="text-[#38BDF8]">{productionPlan.currentCompletedMinutes.toFixed(1)}</strong> / {productionPlan.targetMonthlyMinutes} minutes ({productionPlan.pacingPercentage}% of day {productionPlan.daysPassedInMonth} target)
+                  </span>
+                  <span className="text-[11px] text-[#94A3B8]">
+                    {productionPlan.daysRemainingInMonth} days remaining in cycle
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#1E293B] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#38BDF8]"
+                    style={{ width: `${Math.min(100, Math.max(0, productionPlan.pacingPercentage))}%` }}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+                  <span>Library Assets: <strong className="text-[#E2E8F0]">{productionPlan.libraryAssetCount}</strong> indexed in Neon/Cloudinary</span>
+                  <span>Avg Daily Rate: <strong className="text-[#E2E8F0]">{productionPlan.averageDailyMinutesProduced.toFixed(1)}</strong> min/day</span>
+                  <span>Projected Output: <strong className="text-[#E2E8F0]">{productionPlan.sustainableProjectedMinutes.toFixed(1)}</strong> min</span>
+                </div>
+                <p className="text-[11px] text-[#CBD5E1] pt-1 border-t border-[#1E2530]">
+                  💡 <em>{productionPlan.realisticCapacityNote}</em>
+                </p>
+              </div>
+            )}
+
+            {/* Character Pack Factory Staged Status */}
+            <div className="p-3 rounded-lg bg-[#0D1014] border border-[#202630] space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#F8FAFC]">Multi-Source Character Pack Factory ({characterPacks.length} packs)</span>
+                <span className="text-[11px] text-[#94A3B8]">Sources: AI Generated · Artist Manual · Licensed Free</span>
+              </div>
+              {characterPacks.length > 0 ? (
+                <div className="space-y-2">
+                  {characterPacks.map((pack) => (
+                    <div key={pack.packId} className="p-2.5 rounded bg-[#131922] border border-[#1E2530] space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-[#E2E8F0]">{pack.characterName}</span>
+                          <span className="text-[10px] font-mono text-[#64748B]">({pack.characterId})</span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#1E293B] text-[#94A3B8] uppercase">
+                            {pack.source}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <StatusText
+                            label={pack.completeness.isAnimationReady ? 'ANIMATION READY' : `${pack.completeness.overallPercentage}% COMPLETE`}
+                            tone={pack.completeness.isAnimationReady ? 'success' : 'warning'}
+                          />
+                          <span className="text-[10px] font-medium text-[#38BDF8] uppercase">
+                            Stage: {pack.stage.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[10px] text-[#94A3B8]">
+                        <span>Master Ref: <strong className={pack.completeness.hasMasterReference ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'}>{pack.completeness.hasMasterReference ? 'YES' : 'NO'}</strong></span>
+                        <span>Views: <strong className="text-[#CBD5E1]">{pack.completeness.viewsCount}/4</strong></span>
+                        <span>Rig Parts: <strong className="text-[#CBD5E1]">{pack.completeness.rigPartsCount}/26</strong></span>
+                        <span>Expressions: <strong className="text-[#CBD5E1]">{pack.completeness.expressionsCount}/9</strong></span>
+                        <span>Visemes: <strong className="text-[#CBD5E1]">{pack.completeness.visemesCount}/8</strong></span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-[#64748B]">
+                  No character packs registered yet. Packs can be created via AI generation, artist pack import, or licensed CC0/free sources.
+                </p>
+              )}
             </div>
           </div>
 

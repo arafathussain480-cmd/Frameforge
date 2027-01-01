@@ -695,10 +695,11 @@ export class SogniKreaArtworkProvider {
     const apiRequiresPayment =
       meData.requiresPaymentVerification === true || meData.paymentMethodVerified === false;
 
+    // Fail closed: SOGNI_PAYMENT_METHOD_EXEMPT can NEVER bypass genuine payment verification requirements from the API.
     const paymentVerifiedOrExempt = Boolean(
       (apiPaymentVerified || paymentMethodExempt) && !apiRequiresPayment,
     );
-    const requiresPaymentVerification = !paymentVerifiedOrExempt;
+    const requiresPaymentVerification = apiRequiresPayment || !paymentVerifiedOrExempt;
 
     let blockingReason: string | null = null;
     if (!enabled) {

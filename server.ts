@@ -90,8 +90,24 @@ import {
   type ArtworkTaskType,
   type RegisteredArtworkProviderId,
 } from './server/engines/cartoon2d/artwork/providerRegistry.ts';
+import {
+  listLibraryAssets,
+  reviewLibraryAsset,
+  saveCartoonArtworkToLibrary,
+} from './server/engines/cartoon2d/artwork/cartoonArtworkLibrary.ts';
+import {
+  defaultCharacterPackFactory,
+} from './server/engines/cartoon2d/artwork/characterPackFactory.ts';
+import {
+  auditEpisodeAssets,
+} from './server/engines/cartoon2d/artwork/assetFirstEpisodePipeline.ts';
+import {
+  defaultMonthlyProductionManager,
+} from './server/engines/cartoon2d/production/monthlyProductionManager.ts';
+import type { ArtworkLibraryCategory } from './server/engines/cartoon2d/artwork/artworkFactoryTypes.ts';
+import { getStorageAdapter } from './server/storage/index.ts';
 import { ALL_PROP_KINDS, getPropAssetPath } from './server/engines/cartoon2d/environments/propLibrary.ts';
-import type { CharacterDesign, DialogueLine, SceneSpec } from './server/engines/cartoon2d/types.ts';
+import type { CharacterDesign, DialogueLine, EpisodeManifest, SceneSpec } from './server/engines/cartoon2d/types.ts';
 import { listCinematicCapabilities } from './server/engines/cinematic/providers.ts';
 import { planCinematicProject } from './server/engines/cinematic/orchestrator.ts';
 import {
@@ -5009,6 +5025,195 @@ export function createApp(options: CreateAppOptions = {}) {
       });
       const snapshot = await activeArtworkRegistry.getSanitizedSnapshot();
       res.json({ eligibility, snapshot });
+    }),
+  );
+
+  app.get(
+    '/api/artwork/library',
+    requireAuth,
+    asyncHandler(async (req: Request, res: Response) => {
+      const category = safeString(req.query.category, 64) as ArtworkLibraryCategory | undefined;
+      const characterIdentityKey = safeString(req.query.characterIdentityKey, 128) || undefined;
+      const approvalStatus = safeString(req.query.approvalStatus, 32) || undefined;
+      const limit = Number(req.query.limit) || 50;
+      const offset = Number(req.query.offset) || 0;
+
+      const result = await listLibraryAssets({
+        category,
+        characterIdentityKey,
+        approvalStatus,
+        limit,
+        offset,
+      });
+      res.json(result);
+    }),
+  );
+
+  app.post(
+    '/api/artwork/library/import',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = req.body ?? {};
+      const kind = safeString(body.kind, 64) || 'character_reference';
+      const category = safeString(body.category, 64) as ArtworkLibraryCategory | undefined;
+      const prompt = safeString(body.prompt, 12000) || 'Imported library asset';
+      const characterIdentityKey = safeString(body.characterIdentityKey, 128) || undefined;
+      const environmentType = safeString(body.environmentType, 64) || undefined;
+      const base64Data = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
+      if (!base64Data) {
+        res.status(400).json({ error: 'dataBase64 is required.' });
+        return;
+      }
+
+      const buffer = Buffer.from(base64Data.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+      if (buffer.length < 32 || buffer.length > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'Asset size must be between 32 bytes and 10 MB.' });
+        return;
+      }
+
+      const sha = crypto.createHash('sha256').update(buffer).digest('hex');
+      const width = Number(body.width) || 1024;
+      const height = Number(body.height) || 1024;
+
+      const storage = getStorageAdapter('cloudinary');
+      const result = await saveCartoonArtworkToLibrary(storage, {
+        kind: kind as any,
+        category,
+        data: buffer,
+        checksumSha256: sha,
+        width,
+        height,
+        prompt,
+        characterIdentityKey,
+        environmentType,
+        tags: Array.isArray(body.tags) ? body.tags.map((t: unknown) => safeString(t, 32)) : [],
+        provenance: {
+          source: (body.provenance?.source as any) ?? 'artist_created',
+          license: safeString(body.provenance?.license, 200) || 'Permissive',
+          commercialUseAllowed: true,
+          costUsd: 0,
+        },
+      });
+
+      await safeAudit(req, 'artwork.library.import', {
+        targetType: 'artwork_library_asset',
+        targetId: result.publicId ?? sha,
+        metadata: { kind, category, reused: result.reused },
+      });
+
+      res.json(result);
+    }),
+  );
+
+  app.patch(
+    '/api/artwork/library/:id/review',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const assetId = safeString(req.params.id, 128);
+      const status = safeString(req.body?.approvalStatus, 32);
+      if (status !== 'approved' && status !== 'rejected' && status !== 'pending') {
+        res.status(400).json({ error: 'Invalid approval status: must be approved, rejected, or pending.' });
+        return;
+      }
+      const outcome = await reviewLibraryAsset(assetId, status);
+      await safeAudit(req, 'artwork.library.review', {
+        targetType: 'artwork_library_asset',
+        targetId: assetId,
+        metadata: { approvalStatus: status },
+      });
+      res.json(outcome);
+    }),
+  );
+
+  app.get(
+    '/api/artwork/production-plan',
+    requireAuth,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const plan = await defaultMonthlyProductionManager.getProductionStatus();
+      res.json(plan);
+    }),
+  );
+
+  app.post(
+    '/api/artwork/episodes/:id/audit-assets',
+    requireAuth,
+    asyncHandler(async (req: Request, res: Response) => {
+      const episodeId = safeString(req.params.id, 128);
+      const manifest: EpisodeManifest =
+        req.body?.manifest && typeof req.body.manifest === 'object'
+          ? req.body.manifest
+          : {
+              schemaVersion: 1,
+              id: episodeId,
+              title: `Episode ${episodeId}`,
+              synopsis: 'Episode asset audit',
+              genre: 'cartoon',
+              audience: 'all',
+              fps: 24,
+              width: 1920,
+              height: 1080,
+              targetDurationSeconds: 120,
+              totalPlannedDurationSeconds: 120,
+              characters: Array.isArray(req.body?.characters) ? req.body.characters : [],
+              scenes: Array.isArray(req.body?.scenes) ? req.body.scenes : [],
+              storyArc: { hook: '', setup: '', conflict: '', climax: '', resolution: '' },
+              engine: 'synfig',
+              secondaryEngineEvaluated: { name: 'OpenToonz', adopted: false, rationale: 'Synfig chosen' },
+            };
+
+      const storage = getStorageAdapter('cloudinary');
+      const audit = await auditEpisodeAssets(manifest, storage);
+      res.json(audit);
+    }),
+  );
+
+  app.get(
+    '/api/artwork/character-packs',
+    requireAuth,
+    asyncHandler(async (_req: Request, res: Response) => {
+      const packs = await defaultCharacterPackFactory.listPacks();
+      res.json({ packs });
+    }),
+  );
+
+  app.get(
+    '/api/artwork/character-packs/:id',
+    requireAuth,
+    asyncHandler(async (req: Request, res: Response) => {
+      const packId = safeString(req.params.id, 128);
+      const pack = await defaultCharacterPackFactory.getPack(packId);
+      if (!pack) {
+        res.status(404).json({ error: 'Character pack not found.' });
+        return;
+      }
+      res.json({ pack });
+    }),
+  );
+
+  app.patch(
+    '/api/artwork/character-packs/:id/review',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const packId = safeString(req.params.id, 128);
+      const status = safeString(req.body?.approvalStatus, 32);
+      if (status !== 'approved' && status !== 'rejected' && status !== 'pending') {
+        res.status(400).json({ error: 'Invalid approval status: must be approved, rejected, or pending.' });
+        return;
+      }
+      const pack = await defaultCharacterPackFactory.reviewPack(packId, status);
+      if (!pack) {
+        res.status(404).json({ error: 'Character pack not found.' });
+        return;
+      }
+      await safeAudit(req, 'artwork.character_pack.review', {
+        targetType: 'character_pack',
+        targetId: packId,
+        metadata: { approvalStatus: status },
+      });
+      res.json({ pack });
     }),
   );
 

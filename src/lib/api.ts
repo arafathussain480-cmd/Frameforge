@@ -921,6 +921,46 @@ export const api = {
     }>('/api/artwork/providers/sogni-krea-2-turbo/check-account', {
       method: 'POST',
     }),
+  getLibraryAssets: (filter: { category?: string; characterIdentityKey?: string; approvalStatus?: string; limit?: number; offset?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (filter.category) params.set('category', filter.category);
+    if (filter.characterIdentityKey) params.set('characterIdentityKey', filter.characterIdentityKey);
+    if (filter.approvalStatus) params.set('approvalStatus', filter.approvalStatus);
+    if (filter.limit) params.set('limit', String(filter.limit));
+    if (filter.offset) params.set('offset', String(filter.offset));
+    const qs = params.toString();
+    return requestJson<{ assets: import('../types').ReusableAssetRecord[]; total: number }>(
+      `/api/artwork/library${qs ? `?${qs}` : ''}`,
+    );
+  },
+  reviewLibraryAsset: (id: string, approvalStatus: 'approved' | 'rejected' | 'pending') =>
+    requestJson<{ ok: boolean; message: string }>(`/api/artwork/library/${encodeURIComponent(id)}/review`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalStatus }),
+    }),
+  getProductionPlan: () =>
+    requestJson<import('../types').MonthlyProductionPacingStatus>('/api/artwork/production-plan'),
+  auditEpisodeAssets: (episodeId: string, manifest?: unknown) =>
+    requestJson<import('../types').EpisodeAssetAuditResult>(
+      `/api/artwork/episodes/${encodeURIComponent(episodeId)}/audit-assets`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ manifest }),
+      },
+    ),
+  getCharacterPacks: () =>
+    requestJson<{ packs: import('../types').CharacterPackRecord[] }>('/api/artwork/character-packs'),
+  reviewCharacterPack: (id: string, approvalStatus: 'approved' | 'rejected' | 'pending') =>
+    requestJson<{ pack: import('../types').CharacterPackRecord }>(
+      `/api/artwork/character-packs/${encodeURIComponent(id)}/review`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approvalStatus }),
+      },
+    ),
 };
 
 export function formatBytes(bytes: number | null | undefined): string {

@@ -17,6 +17,7 @@ function isPostgresEnabled(): boolean {
 export const SOGNI_HARD_MONTHLY_FREE_SPARK_LIMIT = 400;
 export const SOGNI_SPARK_USD_REFERENCE_VALUE = 0.005;
 export const SOGNI_KREA_BASE_SPARK_COST = 1.22;
+export const DEFAULT_SOGNI_RESERVE_RATIO = 0.70;
 
 export type SogniSparkUsageSource = 'provider_settled' | 'provider_estimated' | 'local_estimated';
 export type SogniSparkReservationStatus = 'reserved' | 'succeeded' | 'failed' | 'quota_blocked';
@@ -65,6 +66,15 @@ interface SparkBudgetFileState {
   accountSnapshot: SogniAccountEligibilitySnapshot | null;
 }
 
+export interface SogniSparkReservePolicy {
+  reserveRatio: number;
+  reservedSpark: number;
+  spendableSpark: number;
+  remainingDaysInCycle: number;
+  sustainableDailyAllowance: number;
+  dailyPacingEnforced: boolean;
+}
+
 export interface SogniSparkMonthlyStatus {
   monthUtc: string;
   dayUtc: string;
@@ -87,6 +97,7 @@ export interface SogniSparkMonthlyStatus {
   quotaBlockedCountMonth: number;
   recordCountMonth: number;
   accountSnapshot: SogniAccountEligibilitySnapshot | null;
+  reservePolicy: SogniSparkReservePolicy;
 }
 
 export interface ReserveSparkInput {
@@ -95,22 +106,45 @@ export interface ReserveSparkInput {
   modelId: string;
   task?: string;
   estimatedSpark: number;
+  enforceReservePacing?: boolean;
 }
+
+export type ReserveSparkRejectionReason =
+  | 'ok'
+  | 'paid_spark_forbidden'
+  | 'payment_verification_required'
+  | 'invalid_estimate'
+  | 'monthly_spark_limit_reached'
+  | 'daily_spark_limit_reached'
+  | 'account_free_spark_exhausted'
+  | 'duplicate_in_progress'
+  | 'reserve_pacing_limit_reached';
 
 export interface ReserveSparkResult {
   allowed: boolean;
-  reason:
-    | 'ok'
-    | 'paid_spark_forbidden'
-    | 'payment_verification_required'
-    | 'invalid_estimate'
-    | 'monthly_spark_limit_reached'
-    | 'daily_spark_limit_reached'
-    | 'account_free_spark_exhausted'
-    | 'duplicate_in_progress';
+  reason: ReserveSparkRejectionReason;
   message: string;
   record: SogniSparkUsageRecord | null;
   status: SogniSparkMonthlyStatus;
+}
+
+export function daysLeftInUtcMonth(isoOrDate: string | Date = new Date()): number {
+  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth();
+  const totalDays = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const curDay = d.getUTCDate();
+  return Math.max(1, totalDays - curDay + 1);
+}
+
+export function parseSogniReserveRatio(rawEnv: NodeJS.ProcessEnv): number {
+  const raw = (rawEnv.SOGNI_SPARK_RESERVE_RATIO ?? '').trim();
+  if (!raw) return DEFAULT_SOGNI_RESERVE_RATIO;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 0.95) {
+    return Math.round(parsed * 1000) / 1000;
+  }
+  return DEFAULT_SOGNI_RESERVE_RATIO;
 }
 
 function utcDayKey(iso = new Date().toISOString()): string {
@@ -328,6 +362,23 @@ export class SogniSparkBudget {
       (remainingDailySpark !== null && remainingDailySpark <= 0) ||
       Boolean(snap && !snap.eligibleForFreeGeneration);
 
+    const reserveRatio = parseSogniReserveRatio(this.env);
+    const remainingDaysInCycle = daysLeftInUtcMonth(this.nowFn());
+    const reservedSpark = Math.round(remainingMonthlySpark * reserveRatio * 1000) / 1000;
+    const spendableSpark = Math.max(0, Math.round((remainingMonthlySpark - reservedSpark) * 1000) / 1000);
+    const sustainableDailyAllowance = Math.round((spendableSpark / remainingDaysInCycle) * 1000) / 1000;
+    const dailyPacingEnforced =
+      (this.env.SOGNI_ENFORCE_RESERVE_PACING ?? '').trim().toLowerCase() === 'true';
+
+    const reservePolicy: SogniSparkReservePolicy = {
+      reserveRatio,
+      reservedSpark,
+      spendableSpark,
+      remainingDaysInCycle,
+      sustainableDailyAllowance,
+      dailyPacingEnforced,
+    };
+
     return {
       monthUtc,
       dayUtc,
@@ -350,6 +401,7 @@ export class SogniSparkBudget {
       quotaBlockedCountMonth,
       recordCountMonth: monthRecords.length,
       accountSnapshot: snap,
+      reservePolicy,
     };
   }
 
@@ -479,6 +531,44 @@ export class SogniSparkBudget {
           record: blockedRec,
           status: this.computeStatus(state, monthUtc, dayUtc),
         };
+      }
+
+      const enforcePacing =
+        input.enforceReservePacing ??
+        ((this.env.SOGNI_ENFORCE_RESERVE_PACING ?? '').trim().toLowerCase() === 'true');
+
+      if (enforcePacing) {
+        if (estimatedSpark > currentStatus.reservePolicy.spendableSpark) {
+          const msg = `Sogni conservative reserve policy active: request needs ${estimatedSpark} Spark but only ${currentStatus.reservePolicy.spendableSpark} spendable Spark available (${currentStatus.reservePolicy.reservedSpark} Spark reserved for critical reference conditioning).`;
+          const blockedRec = this.createRecord(input, dayUtc, monthUtc, nowIso, 'quota_blocked', estimatedSpark, msg);
+          state.records.push(blockedRec);
+          if (state.records.length > 5000) state.records = state.records.slice(-5000);
+          this.saveState(state);
+          await this.syncRecordToPg(blockedRec);
+          return {
+            allowed: false,
+            reason: 'reserve_pacing_limit_reached',
+            message: msg,
+            record: blockedRec,
+            status: this.computeStatus(state, monthUtc, dayUtc),
+          };
+        }
+
+        if (currentStatus.dailyAccountedSpark + estimatedSpark > currentStatus.reservePolicy.sustainableDailyAllowance) {
+          const msg = `Sogni sustainable daily pacing cap reached (${currentStatus.dailyAccountedSpark} + ${estimatedSpark} > ${currentStatus.reservePolicy.sustainableDailyAllowance} Spark/day pacing limit; ${currentStatus.reservePolicy.remainingDaysInCycle} days remaining in cycle).`;
+          const blockedRec = this.createRecord(input, dayUtc, monthUtc, nowIso, 'quota_blocked', estimatedSpark, msg);
+          state.records.push(blockedRec);
+          if (state.records.length > 5000) state.records = state.records.slice(-5000);
+          this.saveState(state);
+          await this.syncRecordToPg(blockedRec);
+          return {
+            allowed: false,
+            reason: 'reserve_pacing_limit_reached',
+            message: msg,
+            record: blockedRec,
+            status: this.computeStatus(state, monthUtc, dayUtc),
+          };
+        }
       }
 
       const reserved = this.createRecord(input, dayUtc, monthUtc, nowIso, 'reserved', estimatedSpark, null);
