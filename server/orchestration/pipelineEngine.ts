@@ -22,7 +22,7 @@ import { runEpisodeQualityControl } from '../engines/cartoon2d/episodeQualityCon
 import { bindEpisodeCharactersToLibrary } from '../engines/cartoon2d/characterLibraryBridge.ts';
 import { CartoonAssetPipeline } from '../engines/cartoon2d/assetPipeline.ts';
 import { SdxlArtworkProvider } from '../engines/cartoon2d/artwork/sdxlArtworkProvider.ts';
-import { SenseNovaU16LiteArtworkProvider } from '../engines/cartoon2d/artwork/senseNovaU16LiteArtworkProvider.ts';
+import { SenseNovaU16LiteArtworkProvider, SenseNovaU16LiteArtworkProviderError } from '../engines/cartoon2d/artwork/senseNovaU16LiteArtworkProvider.ts';
 import {
   buildSubtitleBundle,
   resolveSubtitleLanguageForMode,
@@ -2144,6 +2144,7 @@ export class PipelineEngine {
             const environmentPackCount = resolved.assets.filter((asset) => asset.type === 'environment').length;
             assetPackSummary = ` · v2 packs: ${characterPackCount} chars, ${environmentPackCount} envs, ${resolved.cacheHits} cache hit(s)`;
           } catch (err) {
+            if (err instanceof SenseNovaU16LiteArtworkProviderError) throw err;
             void err;
           }
         }
