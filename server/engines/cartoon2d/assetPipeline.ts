@@ -11,6 +11,8 @@ import { materializeAnimalAssetPack } from './animals/animalRigBuilder.ts';
 import { computeAnimalIdentityHash } from './animals/animalDetector.ts';
 import type { AnimalRigAssetPack, CharacterExpression, CharacterViewAngle, EpisodeManifest, MouthViseme } from './types.ts';
 import type { SdxlArtworkProvider } from './artwork/sdxlArtworkProvider.ts';
+import type { HostedRasterArtworkProvider, HostedRasterArtworkRequest, HostedRasterArtworkResult } from './artwork/hostedRasterArtworkProvider.ts';
+import { SenseNovaU16LiteArtworkProvider, SenseNovaU16LiteArtworkProviderError } from './artwork/senseNovaU16LiteArtworkProvider.ts';
 import { restoreCartoonArtworkFromLibrary, saveCartoonArtworkToLibrary } from './artwork/cartoonArtworkLibrary.ts';
 import { attachGeneratedPartsToRigViews, buildCharacterExpressionPrompt, buildCharacterPartPrompt, buildCharacterViewReferencePrompt, buildCharacterVisemePrompt, buildFullCharacterReferencePrompt, restoreFullCharacterReference, saveFullCharacterReference } from './artwork/characterArtworkLibrary.ts';
 import { hasTransparentPngPixels } from './artwork/pngTransparency.ts';
@@ -137,6 +139,7 @@ export class CartoonAssetPipeline {
   private enableOptionalFlux: boolean;
   private requireRasterized: boolean;
   private sdxlArtworkProvider?: SdxlArtworkProvider;
+  private senseNovaArtworkProvider?: HostedRasterArtworkProvider<HostedRasterArtworkRequest, HostedRasterArtworkResult>;
 
   constructor(options: {
     cacheRootDir: string;
@@ -146,6 +149,7 @@ export class CartoonAssetPipeline {
     enableOptionalFlux?: boolean;
     requireRasterized?: boolean;
     sdxlArtworkProvider?: SdxlArtworkProvider;
+    senseNovaArtworkProvider?: HostedRasterArtworkProvider<HostedRasterArtworkRequest, HostedRasterArtworkResult>;
   }) {
     this.cacheRootDir = options.cacheRootDir;
     this.cloudinary = options.cloudinary;
@@ -154,6 +158,7 @@ export class CartoonAssetPipeline {
     this.enableOptionalFlux = options.enableOptionalFlux ?? false;
     this.requireRasterized = options.requireRasterized ?? false;
     this.sdxlArtworkProvider = options.sdxlArtworkProvider;
+    this.senseNovaArtworkProvider = options.senseNovaArtworkProvider;
   }
 
   public getServiceStatus() {
@@ -164,6 +169,7 @@ export class CartoonAssetPipeline {
       fluxConfigured: Boolean(flux.configured),
       paidFallbackEnabled: false,
       sdxlArtworkConfigured: Boolean(this.sdxlArtworkProvider?.getConfiguration().configured),
+      senseNovaEnvironmentArtworkConfigured: Boolean(this.senseNovaArtworkProvider?.getConfiguration().configured),
     };
   }
 
@@ -197,7 +203,7 @@ export class CartoonAssetPipeline {
         'Bangladeshi visual authenticity when the scene is rural or local, rich natural textures, atmospheric perspective, carefully composed wide establishing background, no characters, no lettering, no watermark, strictly 2D animation, not 3D, not photorealistic',
       ].join('. ').slice(0, 11_500);
       const identity = crypto.createHash('sha256').update(prompt).digest('hex');
-      const targetDir = path.join(this.cacheRootDir, 'environments', 'sdxl');
+      const targetDir = path.join(this.cacheRootDir, 'environments', this.senseNovaArtworkProvider?.getConfiguration().configured ? 'sensenova-u16-lite' : 'sdxl');
       const targetPath = path.join(targetDir, `${identity}.png`);
       if (fs.existsSync(targetPath)) {
         try {
@@ -227,6 +233,38 @@ export class CartoonAssetPipeline {
               return targetPath;
             }
           }
+        }
+        if (this.senseNovaArtworkProvider?.getConfiguration().configured) {
+          const hosted = await this.senseNovaArtworkProvider.generate({
+            requestId: `env-${identity.slice(0, 32)}`,
+            kind: 'environment_background',
+            prompt,
+            negativePrompt: '3D render, live action, photorealistic, text, logo, watermark, characters, blurry, low detail',
+            width: 1024,
+            height: 1024,
+          });
+          if (hosted.contentType !== 'image/png') throw new Error('SenseNova environment output must be PNG.');
+          const validation = validateCartoonAssetBuffer(hosted.data, 'png');
+          if (!validation.ok || !validation.width || !validation.height) throw new Error('SenseNova returned an invalid PNG environment asset.');
+          const hostedDir = path.join(this.cacheRootDir, 'environments', 'sensenova-u16-lite');
+          const hostedPath = path.join(hostedDir, `${identity}.png`);
+          fs.mkdirSync(hostedDir, { recursive: true });
+          const tempPath = `${hostedPath}.${process.pid}.tmp`;
+          fs.writeFileSync(tempPath, hosted.data);
+          fs.renameSync(tempPath, hostedPath);
+          if (this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+            try {
+              const saved = await saveCartoonArtworkToLibrary(this.cloudinary, {
+                kind: 'environment_background', data: hosted.data, checksumSha256: hosted.sha256,
+                width: validation.width, height: validation.height, prompt, environmentType, timeOfDay, weather,
+                tags: ['frameforge', 'sensenova-u1.6-lite', '2d-cartoon', environmentType, timeOfDay, weather],
+                metadata: { sceneId: scene.id, requestId: hosted.requestId, model: hosted.modelId },
+              });
+              if (saved.ok) { if (saved.uploaded) cloudinaryUploadedCount++; if (saved.reused) cloudinaryReusedCount++; }
+              else cloudinaryFailedCount++;
+            } catch { cloudinaryFailedCount++; }
+          }
+          return hostedPath;
         }
         if (!this.sdxlArtworkProvider?.getConfiguration().configured) return null;
         const result = await this.sdxlArtworkProvider.generate({
@@ -278,8 +316,9 @@ export class CartoonAssetPipeline {
         }
         return targetPath;
   
-      } catch {
-        // Keep the existing procedural environment when the temporary GPU worker is offline.
+      } catch (error) {
+        if (error instanceof SenseNovaU16LiteArtworkProviderError) throw error;
+        // Do not switch providers after a SenseNova quota/billing stop; other optional provider failures remain non-fatal.
         return null;
       }
     };
@@ -558,7 +597,7 @@ export class CartoonAssetPipeline {
                 type: 'character_view_reference',
                 id: character.id,
                 view,
-                source: 'sdxl-comfyui',
+                source: this.senseNovaArtworkProvider?.getConfiguration().configured ? 'sensenova-u1.6-lite' : 'sdxl-comfyui',
                 checksumSha256: crypto.createHash('sha256').update(bytes).digest('hex'),
                 imagePath: refPath,
                 seed: viewReference.seed,
@@ -884,12 +923,13 @@ export class CartoonAssetPipeline {
         lightingTintHex: scene.environmentSpec?.lightingTintHex,
       });
       const marker = path.join(this.cacheRootDir, 'environments', envType, hash, 'pack.json');
+      const requireRasterEnvironmentArtwork = process.env.REQUIRE_SDXL_ARTWORK === 'true' || Boolean(this.senseNovaArtworkProvider?.getConfiguration().configured);
       const sdxlEnvironmentPath = await materializeSdxlEnvironment(scene, envType, timeOfDay, weather);
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true' && !sdxlEnvironmentPath) {
+      if (requireRasterEnvironmentArtwork && !sdxlEnvironmentPath) {
         throw new Error(`Required SDXL environment artwork is unavailable for scene ${scene.id} (${envType}). Refusing procedural environment fallback.`);
       }
-      if (process.env.REQUIRE_SDXL_ARTWORK === 'true') {
-        // Strict production mode: SDXL supplies the complete background image.
+      if (requireRasterEnvironmentArtwork) {
+        // Strict production mode: the explicitly configured hosted raster provider supplies the complete background image.
         // Do not materialize, restore, or rasterize the legacy procedural SVG planes.
         const sdxlLayers: Record<string, string> = {
           sky: '',
@@ -905,7 +945,7 @@ export class CartoonAssetPipeline {
         scene.environmentSpec = {
           ...(scene.environmentSpec ?? {}),
           environmentType: envType,
-          packId: `sdxl-${envType}-${sdxlPackHash}`,
+          packId: `${this.senseNovaArtworkProvider?.getConfiguration().configured ? 'sensenova-u16-lite' : 'sdxl'}-${envType}-${sdxlPackHash}`,
           packHash: sdxlPackHash,
           layerAssetUrls: sdxlLayers,
         };
