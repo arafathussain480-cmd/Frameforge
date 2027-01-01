@@ -184,7 +184,8 @@ test('SenseNova is disabled by default and requires explicit zero-cost confirmat
   assert.equal(config.configured, false);
   assert.equal(config.enabled, false);
   assert.equal(config.zeroCostConfirmed, false);
-  assert.deepEqual(provider.getCapabilities(), { referenceImageConditioning: true });
+  assert.deepEqual(provider.getCapabilities(), { referenceImageConditioning: true, transparentBackground: false });
+  assert.equal(config.transparentBackground, false);
 });
 
 test('SenseNova refuses generation unless both explicit policy flags are enabled', async () => {
@@ -193,6 +194,35 @@ test('SenseNova refuses generation unless both explicit policy flags are enabled
     provider.generate({ requestId: 'sensenova-policy', kind: 'character_reference', prompt: 'test' }),
     (error: unknown) => error instanceof SenseNovaArtworkProviderError && error.code === 'not_configured',
   );
+});
+
+test('SenseNova refuses alpha-required requests before making a provider call', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return new Response('{}', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const provider = new SenseNovaArtworkProvider({
+      apiKey: 'test-key',
+      enabled: true,
+      zeroCostConfirmed: true,
+    });
+    await assert.rejects(
+      provider.generate({
+        requestId: 'sensenova-alpha-required',
+        kind: 'character_part',
+        prompt: 'isolated transparent character part',
+        referenceImageUrl: 'https://assets.example.test/master.png',
+        requiresTransparentBackground: true,
+      }),
+      (error: unknown) => error instanceof SenseNovaArtworkProviderError && error.code === 'invalid_request',
+    );
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('SenseNova reference edit uses the edits endpoint and validates returned PNG bytes', async () => {
