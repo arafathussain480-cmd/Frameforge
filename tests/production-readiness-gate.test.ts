@@ -70,6 +70,9 @@ async function main() {
       neuronBudgetStatus: budgetStatus,
     });
     assert.equal(report.readyForStrictRasterRender, false);
+    assert.equal(report.defaultRigVersion, 'synfig-rig-v1');
+    assert.equal(report.requiredCounts.bodyPartsPerCharacter, 26);
+    assert.equal(report.requiredCounts.expressionsPerCharacter, 9);
     assert.equal(report.requiredCounts.visemesPerCharacter, 8);
     assert.equal(report.providers.cloudflareLeonardo.eligibleForOpaqueEnvironments, true);
     assert.equal(report.providers.cloudflareLeonardo.supportsTransparency, false);
@@ -133,7 +136,22 @@ async function main() {
     assert.equal(fetchCalls, 0, 'zero Cloudflare HTTP calls when animals block strict render');
     assert.equal((await budget.getDailyStatus()).totalAccountedNeurons, 0);
 
-    console.log('PASS: Production readiness evaluator and strict pre-flight guards block missing characters, 8 visemes, props, and SVG animals with 0 Neurons spent.');
+    // 4. REQUIRE_AI_RASTER_ARTWORK=true alone (without REQUIRE_SDXL_ARTWORK) must also fail closed
+    delete process.env.REQUIRE_SDXL_ARTWORK;
+    const prevAiStrict = process.env.REQUIRE_AI_RASTER_ARTWORK;
+    process.env.REQUIRE_AI_RASTER_ARTWORK = 'true';
+    try {
+      await assert.rejects(
+        () => pipeline.prepareEpisodeAssets(propBlockedEpisode),
+        /stopped before spending Neurons on environment backgrounds/i,
+      );
+      assert.equal(fetchCalls, 0, 'REQUIRE_AI_RASTER_ARTWORK=true alone must stop before fetch');
+    } finally {
+      if (prevAiStrict === undefined) delete process.env.REQUIRE_AI_RASTER_ARTWORK;
+      else process.env.REQUIRE_AI_RASTER_ARTWORK = prevAiStrict;
+    }
+
+    console.log('PASS: Production readiness evaluator, synfig-rig-v1 default, 9 expressions, 26 rig parts, 8 visemes, and unified strict pre-flight guards pass with 0 Neurons spent.');
   } finally {
     if (prevStrict === undefined) delete process.env.REQUIRE_SDXL_ARTWORK;
     else process.env.REQUIRE_SDXL_ARTWORK = prevStrict;

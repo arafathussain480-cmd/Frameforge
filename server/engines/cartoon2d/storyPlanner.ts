@@ -25,6 +25,7 @@ import type {
   CharacterExpression,
   EpisodeManifest,
   MusicCue,
+  RigCompilerVersion,
   SceneSpec,
   SceneTransitionType,
   VoiceId,
@@ -126,6 +127,8 @@ export interface PlanEpisodeInput {
   width?: number;
   height?: number;
   fps?: number;
+  /** Production default is synfig-rig-v1; set to synfig-rig-v2 (or FRAMEFORGE_ENABLE_RIG_V2=true) to opt in. */
+  rigCompilerVersion?: RigCompilerVersion;
 }
 
 const EPISODE_PLAN_SCHEMA = {
@@ -280,6 +283,12 @@ function normalizeManifest(
   const fps = input.fps ?? 24;
   const width = input.width ?? 1280;
   const height = input.height ?? 720;
+  const defaultRigVersion: RigCompilerVersion =
+    input.rigCompilerVersion === 'synfig-rig-v2' ||
+    (input.rigCompilerVersion !== 'synfig-rig-v1' &&
+      process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true')
+      ? 'synfig-rig-v2'
+      : 'synfig-rig-v1';
 
   const rawChars = Array.isArray(raw.characters) ? raw.characters : [];
   const characters: CharacterDesign[] = rawChars.slice(0, 8).map((c, idx) => {
@@ -304,8 +313,8 @@ function normalizeManifest(
         pantsHex: sanitizeHex(pal.pantsHex, '#334155'),
         accentHex: sanitizeHex(pal.accentHex, '#F59E0B'),
       },
-      // New AI-planned cartoons use the detailed illustrated v2 rig; existing saved v1 manifests remain unchanged.
-      rigVersion: 'synfig-rig-v2',
+      // Production default is synfig-rig-v1; synfig-rig-v2 stays opt-in until visual QA passes.
+      rigVersion: defaultRigVersion,
       ...(typeof obj.characterProfileId === 'string' && obj.characterProfileId.trim()
         ? { characterProfileId: obj.characterProfileId.trim().slice(0, 64) }
         : {}),
@@ -426,7 +435,7 @@ function normalizeManifest(
         dialogue: dialogue.map((line) => ({ text: line.text, emotion: line.emotion })),
       }),
       actionSummary: String(obj.actionSummary ?? '').slice(0, 320),
-      rigCompilerVersion: 'synfig-rig-v2',
+      rigCompilerVersion: defaultRigVersion,
       ...(obj.environmentSpec && typeof obj.environmentSpec === 'object'
         ? { environmentSpec: obj.environmentSpec as SceneSpec['environmentSpec'] }
         : {}),

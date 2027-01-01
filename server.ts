@@ -69,6 +69,17 @@ import { getRequestedStorageProvider, listStorageProviders } from './server/stor
 import { planCartoonEpisodeWithAi } from './server/engines/cartoon2d/storyPlanner.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
 import { generateLipSyncCues } from './server/engines/cartoon2d/lipSync.ts';
+import { mapLibraryProfileToCartoonDesign } from './server/engines/cartoon2d/characterLibraryBridge.ts';
+import {
+  inspectManualCharacterPackStatus,
+  resolveVerifiedManualCharacterAssetPath,
+  saveSingleManualCharacterAsset,
+  validateAndImportManualPropAsset,
+  type ManualArtworkOriginType,
+} from './server/engines/cartoon2d/artwork/manualCharacterPackImporter.ts';
+import { defaultCloudflareLeonardoProvider } from './server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
+import { defaultWorkersAiNeuronBudget } from './server/engines/images/workersAiNeuronBudget.ts';
+import { ALL_PROP_KINDS, getPropAssetPath } from './server/engines/cartoon2d/environments/propLibrary.ts';
 import type { CharacterDesign, DialogueLine, SceneSpec } from './server/engines/cartoon2d/types.ts';
 import { listCinematicCapabilities } from './server/engines/cinematic/providers.ts';
 import { planCinematicProject } from './server/engines/cinematic/orchestrator.ts';
@@ -601,9 +612,18 @@ export function createApp(options: CreateAppOptions = {}) {
   const defaultJsonParser = express.json({ limit: '512kb' });
   const referenceUploadJsonParser = express.json({ limit: '8mb' });
   const logoUploadJsonParser = express.json({ limit: '4mb' });
+  const cartoonPackUploadJsonParser = express.json({ limit: '14mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === 'POST' && /^\/api\/characters\/[^/]+\/references\/?$/.test(req.path)) {
       referenceUploadJsonParser(req, res, next);
+      return;
+    }
+    if (
+      req.method === 'POST' &&
+      (/^\/api\/characters\/[^/]+\/cartoon-pack\/asset\/?$/.test(req.path) ||
+        /^\/api\/cartoon2d\/props\/import\/?$/.test(req.path))
+    ) {
+      cartoonPackUploadJsonParser(req, res, next);
       return;
     }
     if (req.method === 'POST' && /^\/api\/settings\/media\/logo\/?$/.test(req.path)) {
@@ -4767,6 +4787,260 @@ export function createApp(options: CreateAppOptions = {}) {
         metadata: { characterId: charId },
       });
       res.json({ ok: true });
+    }),
+  );
+
+  // ------------------------------------------------------------------
+  // 2D Cartoon $0 Readiness, Manual Character Rig Pack & Prop Import
+  // ------------------------------------------------------------------
+  const CARTOON_ASSET_CACHE_ROOT = path.join(ARTIFACTS_DIR, 'cartoon2d_assets');
+  const hasExecutableOnPath = (binary: string): boolean => {
+    const rawPath = process.env.PATH ?? '';
+    for (const dir of rawPath.split(path.delimiter)) {
+      if (!dir) continue;
+      const candidate = path.join(dir, binary);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return true;
+      } catch {
+        // continue
+      }
+    }
+    return false;
+  };
+
+  app.get('/api/cartoon2d/readiness', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const cfConfig = defaultCloudflareLeonardoProvider.getConfiguration();
+    const neuronBudget = await defaultWorkersAiNeuronBudget.getDailyStatus();
+    const strictModeEnabled =
+      process.env.REQUIRE_SDXL_ARTWORK === 'true' || process.env.REQUIRE_AI_RASTER_ARTWORK === 'true';
+    const defaultRigVersion =
+      process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true' ? 'synfig-rig-v2' : 'synfig-rig-v1';
+
+    res.json({
+      strictModeEnabled,
+      defaultRigVersion,
+      providers: {
+        cloudflareLeonardo: {
+          enabled: cfConfig.enabled,
+          configured: cfConfig.configured,
+          zeroCostConfirmed: cfConfig.zeroCostConfirmed,
+          paidPlanBlocked: cfConfig.paidPlanBlocked,
+          eligibleForOpaqueEnvironments: cfConfig.eligibleForLiveGeneration,
+          supportsTransparency: false,
+          supportsReferenceConditioning: false,
+          missingEnvVars: cfConfig.missingEnvVars,
+        },
+        fluxCartoonEnabled: false,
+        geminiImageEligible: false,
+        sdxlWorkerConfigured: Boolean(process.env.SDXL_WORKER_URL),
+        sdxlWorkerRequired: false,
+      },
+      neuronBudget,
+      tools: {
+        ffmpeg: hasExecutableOnPath('ffmpeg'),
+        ffprobe: hasExecutableOnPath('ffprobe'),
+        synfig: hasExecutableOnPath('synfig'),
+        rsvgConvert: hasExecutableOnPath('rsvg-convert'),
+      },
+      supportedPropKinds: [...ALL_PROP_KINDS],
+    });
+  }));
+
+  app.get('/api/characters/:id/cartoon-pack', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const charId = safeString(req.params.id, 120);
+    const profile = await activeCharacterStore.getProfileById(charId);
+    if (!profile) {
+      res.status(404).json({ error: 'Character profile not found.' });
+      return;
+    }
+    const user = req.authSession!.user;
+    if (user.role !== 'admin' && profile.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const design = mapLibraryProfileToCartoonDesign(profile, { rigVersion: 'synfig-rig-v2' });
+    const report = inspectManualCharacterPackStatus(CARTOON_ASSET_CACHE_ROOT, design);
+    res.json({
+      pack: {
+        ...report,
+        characterDir: undefined, // Never leak absolute server paths to client.
+      },
+    });
+  }));
+
+  app.post(
+    '/api/characters/:id/cartoon-pack/asset',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const charId = safeString(req.params.id, 120);
+      const profile = await activeCharacterStore.getProfileById(charId);
+      if (!profile) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && profile.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const slot = safeString(body.slot, 120).trim();
+      const rawImage = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+      const originTypeRaw = safeString(body.originType, 40).trim();
+      const originType: ManualArtworkOriginType =
+        originTypeRaw === 'consumer_web_ai_export' || originTypeRaw === 'offline_cpu_cutout'
+          ? originTypeRaw
+          : 'manual_artist_png';
+      const originTool = safeString(body.originTool, 160).trim();
+      const licenseNote = safeString(body.licenseNote, 400).trim();
+      const licenseConfirmed = body.licenseConfirmed === true;
+      const costUsd = body.costUsd === undefined ? 0 : Number(body.costUsd);
+      if (!Number.isFinite(costUsd) || costUsd !== 0) {
+        res.status(400).json({ error: 'costUsd must be 0 under the strict $0 policy.' });
+        return;
+      }
+
+      if (!slot || !rawImage) {
+        res.status(400).json({ error: 'slot and imageBase64 are required.' });
+        return;
+      }
+      const cleaned = rawImage.replace(/^data:image\/png;base64,/i, '').trim();
+      if (!cleaned || !/^[A-Za-z0-9+/=\s]+$/.test(cleaned)) {
+        res.status(400).json({ error: 'Invalid base64 PNG payload.' });
+        return;
+      }
+      const pngBuffer = Buffer.from(cleaned, 'base64');
+
+      const design = mapLibraryProfileToCartoonDesign(profile, { rigVersion: 'synfig-rig-v2' });
+      try {
+        const saved = saveSingleManualCharacterAsset({
+          cacheRootDir: CARTOON_ASSET_CACHE_ROOT,
+          character: design,
+          slot,
+          pngBuffer,
+          originType,
+          originTool,
+          licenseNote,
+          licenseConfirmed,
+          costUsd,
+        });
+        await safeAudit(req, 'character.cartoon_pack.upload', {
+          targetType: 'character_profile',
+          targetId: profile.id,
+          metadata: { slot, sha256: saved.sha256, originType, width: saved.width, height: saved.height },
+        });
+        const report = inspectManualCharacterPackStatus(CARTOON_ASSET_CACHE_ROOT, design);
+        res.status(201).json({
+          uploaded: saved,
+          pack: { ...report, characterDir: undefined },
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Asset validation failed.' });
+      }
+    }),
+  );
+
+  app.get('/api/characters/:id/cartoon-pack/preview', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const charId = safeString(req.params.id, 120);
+    const slot = safeString(req.query.slot, 120).trim();
+    if (!slot) {
+      res.status(400).json({ error: 'slot query parameter is required.' });
+      return;
+    }
+    const profile = await activeCharacterStore.getProfileById(charId);
+    if (!profile) {
+      res.status(404).json({ error: 'Character profile not found.' });
+      return;
+    }
+    const user = req.authSession!.user;
+    if (user.role !== 'admin' && profile.ownerUserId !== user.id) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const design = mapLibraryProfileToCartoonDesign(profile, { rigVersion: 'synfig-rig-v2' });
+    const filePath = resolveVerifiedManualCharacterAssetPath(CARTOON_ASSET_CACHE_ROOT, design, slot);
+    if (!filePath) {
+      res.status(404).json({ error: 'Asset not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.sendFile(filePath);
+  }));
+
+  app.post(
+    '/api/cartoon2d/props/import',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const kind = safeString(body.kind, 60).trim().toLowerCase();
+      const tintHex = safeString(body.tintHex, 20).trim() || undefined;
+      const rawImage = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+      const originTypeRaw = safeString(body.originType, 40).trim();
+      const originType: ManualArtworkOriginType =
+        originTypeRaw === 'consumer_web_ai_export' || originTypeRaw === 'offline_cpu_cutout'
+          ? originTypeRaw
+          : 'manual_artist_png';
+      const originTool = safeString(body.originTool, 160).trim();
+      const licenseNote = safeString(body.licenseNote, 400).trim();
+      const licenseConfirmed = body.licenseConfirmed === true;
+      const costUsd = body.costUsd === undefined ? 0 : Number(body.costUsd);
+      if (!Number.isFinite(costUsd) || costUsd !== 0) {
+        res.status(400).json({ error: 'costUsd must be 0 under the strict $0 policy.' });
+        return;
+      }
+
+      if (!kind || !rawImage) {
+        res.status(400).json({ error: 'kind and imageBase64 are required.' });
+        return;
+      }
+      let targetPath: string;
+      try {
+        targetPath = getPropAssetPath({
+          kind,
+          tintHex,
+          cacheRootDir: CARTOON_ASSET_CACHE_ROOT,
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unsupported prop kind.' });
+        return;
+      }
+      const cleaned = rawImage.replace(/^data:image\/png;base64,/i, '').trim();
+      if (!cleaned || !/^[A-Za-z0-9+/=\s]+$/.test(cleaned)) {
+        res.status(400).json({ error: 'Invalid base64 PNG payload.' });
+        return;
+      }
+      const pngBuffer = Buffer.from(cleaned, 'base64');
+      try {
+        const record = validateAndImportManualPropAsset({
+          targetSvgOrPngPath: targetPath,
+          propKind: kind,
+          pngBuffer,
+          originType,
+          originTool,
+          licenseNote,
+          licenseConfirmed,
+          costUsd,
+          cacheRootDir: CARTOON_ASSET_CACHE_ROOT,
+        });
+        await safeAudit(req, 'cartoon2d.prop.import', {
+          targetType: 'cartoon_prop',
+          targetId: kind,
+          metadata: { sha256: record.sha256, originType, width: record.width, height: record.height },
+        });
+        res.status(201).json({
+          prop: {
+            ...record,
+            targetPngPath: undefined,
+          },
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Prop validation failed.' });
+      }
     }),
   );
 

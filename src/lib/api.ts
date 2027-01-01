@@ -33,6 +33,49 @@ import type {
   YouTubeConnectionStatus,
 } from '../types';
 
+export interface CartoonCharacterPackStatus {
+  characterId: string;
+  characterName: string;
+  characterIdentityKey: string;
+  readyForStrictRasterRender: boolean;
+  verifiedLocalFullBody: boolean;
+  summary: {
+    fullBodyReady: boolean;
+    partsReady: number;
+    partsTotal: number;
+    expressionsReady: number;
+    expressionsTotal: number;
+    visemesReady: number;
+    visemesTotal: number;
+    viewsReady: Record<string, { ready: number; total: number }>;
+  };
+  missingParts: string[];
+  missingExpressions: string[];
+  missingVisemes: string[];
+  missingViewParts: Record<string, string[]>;
+  provenance: {
+    originType: string;
+    originTool: string;
+    licenseNote: string;
+    licenseConfirmed: boolean;
+    costUsd: number;
+    importedAt: string;
+    assetChecksumsSha256: Record<string, string>;
+  } | null;
+  slots: Array<{
+    slot: string;
+    destRelativePath: string;
+    category: 'reference' | 'part' | 'view_part' | 'expression' | 'viseme';
+    present: boolean;
+    validTransparentPng: boolean;
+    width?: number;
+    height?: number;
+    sizeBytes?: number;
+    sha256?: string;
+  }>;
+  specTemplate: Record<string, unknown>;
+}
+
 export interface PipelineCapabilities {
   geminiConfigured: boolean;
   ttsConfigured: boolean;
@@ -547,6 +590,95 @@ export const api = {
       `/api/characters/${encodeURIComponent(characterId)}/references/${encodeURIComponent(refId)}`,
       { method: 'DELETE' },
     ),
+
+  // 2D Cartoon $0 Readiness, Manual Character Rig Pack & Prop Import
+  getCartoonReadiness: () =>
+    requestJson<{
+      strictModeEnabled: boolean;
+      defaultRigVersion: 'synfig-rig-v1' | 'synfig-rig-v2';
+      providers: {
+        cloudflareLeonardo: {
+          enabled: boolean;
+          configured: boolean;
+          zeroCostConfirmed: boolean;
+          paidPlanBlocked: boolean;
+          eligibleForOpaqueEnvironments: boolean;
+          supportsTransparency: false;
+          supportsReferenceConditioning: false;
+          missingEnvVars: string[];
+        };
+        fluxCartoonEnabled: false;
+        geminiImageEligible: false;
+        sdxlWorkerConfigured: boolean;
+        sdxlWorkerRequired: false;
+      };
+      neuronBudget: {
+        dayUtc: string;
+        hardFreeLimitNeurons: number;
+        effectiveDailyLimitNeurons: number;
+        reportedNeuronsUsed: number;
+        estimatedUnreportedNeurons: number;
+        totalAccountedNeurons: number;
+        remainingNeurons: number;
+        paidPlanBlocked: boolean;
+        usageIsFullyConfirmed: boolean;
+      };
+      tools: {
+        ffmpeg: boolean;
+        ffprobe: boolean;
+        synfig: boolean;
+        rsvgConvert: boolean;
+      };
+      supportedPropKinds: string[];
+    }>('/api/cartoon2d/readiness'),
+  getCharacterCartoonPack: (characterId: string) =>
+    requestJson<{ pack: CartoonCharacterPackStatus }>(
+      `/api/characters/${encodeURIComponent(characterId)}/cartoon-pack`,
+    ),
+  uploadCharacterCartoonPackAsset: (
+    characterId: string,
+    payload: {
+      slot: string;
+      imageBase64: string;
+      originType: 'manual_artist_png' | 'consumer_web_ai_export' | 'offline_cpu_cutout';
+      originTool: string;
+      licenseNote: string;
+      licenseConfirmed: boolean;
+      costUsd: 0;
+    },
+  ) =>
+    requestJson<{
+      uploaded: { slot: string; destRelativePath: string; width: number; height: number; sha256: string };
+      pack: CartoonCharacterPackStatus;
+    }>(`/api/characters/${encodeURIComponent(characterId)}/cartoon-pack/asset`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getCharacterCartoonPackPreviewUrl: (characterId: string, slot: string) =>
+    `/api/characters/${encodeURIComponent(characterId)}/cartoon-pack/preview?slot=${encodeURIComponent(slot)}`,
+  importCartoonProp: (payload: {
+    kind: string;
+    tintHex?: string;
+    imageBase64: string;
+    originType: 'manual_artist_png' | 'consumer_web_ai_export' | 'offline_cpu_cutout';
+    originTool: string;
+    licenseNote: string;
+    licenseConfirmed: boolean;
+    costUsd: 0;
+  }) =>
+    requestJson<{
+      prop: {
+        propKind: string;
+        width: number;
+        height: number;
+        sha256: string;
+        originType: string;
+        importedAt: string;
+      };
+    }>('/api/cartoon2d/props/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Thumbnail Studio
   listThumbnails: (productionRunId?: string) =>

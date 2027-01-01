@@ -19,12 +19,26 @@ export interface ReadinessBlocker {
   affectedIds: string[];
 }
 
+export const ALL_CHARACTER_EXPRESSIONS = [
+  'neutral',
+  'happy',
+  'sad',
+  'angry',
+  'surprised',
+  'afraid',
+  'confused',
+  'excited',
+  'thinking',
+] as const;
+
 export interface CartoonProductionReadinessReport {
   readyForStrictRasterRender: boolean;
   strictModeEnabled: boolean;
+  defaultRigVersion: 'synfig-rig-v1' | 'synfig-rig-v2';
   requiredCounts: {
     characters: number;
     bodyPartsPerCharacter: number;
+    expressionsPerCharacter: number;
     visemesPerCharacter: number;
     scenes: number;
     props: number;
@@ -198,9 +212,12 @@ export function evaluateCartoonProductionReadiness(
   return {
     readyForStrictRasterRender: blockers.length === 0,
     strictModeEnabled,
+    defaultRigVersion:
+      process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true' ? 'synfig-rig-v2' : 'synfig-rig-v1',
     requiredCounts: {
       characters: characters.length,
       bodyPartsPerCharacter: CHARACTER_BODY_PARTS.length,
+      expressionsPerCharacter: ALL_CHARACTER_EXPRESSIONS.length,
       visemesPerCharacter: ALL_MOUTH_VISEMES.length,
       scenes: scenes.length,
       props: props.length,

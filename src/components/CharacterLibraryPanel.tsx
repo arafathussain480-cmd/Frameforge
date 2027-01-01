@@ -1,7 +1,8 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
-import { CheckCircle2, ImagePlus, Lock, Sparkles, Trash2, Users } from 'lucide-react';
+import { CheckCircle2, ImagePlus, Lock, Sparkles, Trash2, Upload, Users } from 'lucide-react';
 import { api, type AuthUser } from '../lib/api';
 import type { CharacterProfile, FluxProviderConfigStatus, ImageUsageSummary } from '../types';
+import { CartoonRigPackDrawer } from './CartoonRigPackDrawer';
 import { StatusText } from './StatusText';
 
 interface CharacterLibraryPanelProps {
@@ -38,13 +39,26 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
   const [accessories, setAccessories] = useState('');
   const [creating, setCreating] = useState(false);
 
+  const [readiness, setReadiness] = useState<Awaited<ReturnType<typeof api.getCartoonReadiness>> | null>(null);
+  const [propKind, setPropKind] = useState('chair');
+  const [propTintHex, setPropTintHex] = useState('');
+  const [propOriginTool, setPropOriginTool] = useState('');
+  const [propLicenseNote, setPropLicenseNote] = useState('Verified rights confirmed for FrameForge $0 production.');
+  const [propLicenseConfirmed, setPropLicenseConfirmed] = useState(false);
+  const [propUploading, setPropUploading] = useState(false);
+
   const load = async () => {
     setLoading(true);
     try {
-      const [charRes, imgRes] = await Promise.all([api.listCharacters(), api.getImageStatus()]);
+      const [charRes, imgRes, readinessRes] = await Promise.all([
+        api.listCharacters(),
+        api.getImageStatus(),
+        api.getCartoonReadiness().catch(() => null),
+      ]);
       setCharacters(charRes.characters);
       setFluxConfig(imgRes.config);
       setQuota(imgRes.quota);
+      setReadiness(readinessRes);
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -52,6 +66,55 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
       });
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handlePropUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.type !== 'image/png') {
+      setFeedback({ tone: 'error', message: 'Props must be transparent PNG images.' });
+      return;
+    }
+    if (!propLicenseConfirmed) {
+      setFeedback({ tone: 'error', message: 'Confirm prop usage rights before importing.' });
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setFeedback({ tone: 'error', message: 'Prop PNG must be 10 MB or smaller.' });
+      return;
+    }
+    setPropUploading(true);
+    setFeedback(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Failed to read prop PNG file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await api.importCartoonProp({
+        kind: propKind,
+        tintHex: propTintHex.trim() || undefined,
+        imageBase64: dataUrl,
+        originType: 'manual_artist_png',
+        originTool: propOriginTool.trim() || 'manual-upload',
+        licenseNote: propLicenseNote.trim(),
+        licenseConfirmed: true,
+        costUsd: 0,
+      });
+      setFeedback({
+        tone: 'success',
+        message: `Imported verified transparent prop "${res.prop.propKind}" (${res.prop.width}×${res.prop.height}, sha256 ${res.prop.sha256.slice(0, 12)}...).`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Prop import failed.',
+      });
+    } finally {
+      setPropUploading(false);
     }
   };
 
@@ -237,6 +300,46 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
           }`}
         >
           {feedback.message}
+        </div>
+      )}
+
+      {readiness && (
+        <div className="p-4 bg-[#12161B] border border-[#202630] rounded-lg grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div>
+            <div className="text-[#64748B]">Workers AI Free Budget (Shared)</div>
+            <div className="mt-0.5 font-semibold text-[#F8FAFC]">
+              {readiness.neuronBudget.remainingNeurons.toLocaleString()} / {readiness.neuronBudget.effectiveDailyLimitNeurons.toLocaleString()} Neurons remaining
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5">
+              Reported: {readiness.neuronBudget.reportedNeuronsUsed} · Est.: {readiness.neuronBudget.estimatedUnreportedNeurons}
+            </div>
+          </div>
+          <div>
+            <div className="text-[#64748B]">2D Cartoon Providers ($0 Policy)</div>
+            <div className="mt-0.5 font-medium text-[#E2E8F0]">
+              CF Leonardo (opaque bg): {readiness.providers.cloudflareLeonardo.eligibleForOpaqueEnvironments ? 'Ready' : 'Not configured'}
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5">
+              Rig default: {readiness.defaultRigVersion} · FLUX/Gemini: blocked
+            </div>
+          </div>
+          <div>
+            <div className="text-[#64748B]">Linux Render Binaries</div>
+            <div className="mt-0.5 flex flex-wrap gap-2 text-[11px]">
+              <span className={readiness.tools.ffmpeg ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'}>
+                ffmpeg: {readiness.tools.ffmpeg ? 'yes' : 'missing'}
+              </span>
+              <span className={readiness.tools.ffprobe ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'}>
+                ffprobe: {readiness.tools.ffprobe ? 'yes' : 'missing'}
+              </span>
+              <span className={readiness.tools.synfig ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'}>
+                synfig: {readiness.tools.synfig ? 'yes' : 'missing'}
+              </span>
+              <span className={readiness.tools.rsvgConvert ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'}>
+                rsvg-convert: {readiness.tools.rsvgConvert ? 'yes' : 'missing'}
+              </span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -515,9 +618,87 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
                   })}
                 </div>
               )}
+
+              {char.styleMode === '2d_cartoon' && (
+                <CartoonRigPackDrawer
+                  characterId={char.id}
+                  characterName={char.name}
+                  canEdit={canEdit}
+                />
+              )}
             </section>
           ))}
         </div>
+      )}
+
+      {canEdit && readiness && readiness.supportedPropKinds.length > 0 && (
+        <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-3 text-xs">
+          <div className="border-b border-[#202630] pb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#F8FAFC]">Import Transparent 2D Prop (Strict $0)</h3>
+            <span className="text-[11px] text-[#64748B]">Validates PNG alpha &amp; SHA-256 provenance</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Prop kind</span>
+              <select
+                value={propKind}
+                onChange={(e) => setPropKind(e.target.value)}
+                className="w-full px-2.5 py-2 rounded bg-[#0B0F1A] border border-[#253145] text-[#F8FAFC]"
+              >
+                {readiness.supportedPropKinds.map((kind) => (
+                  <option key={kind} value={kind}>{kind}</option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Tint hex (optional)</span>
+              <input
+                value={propTintHex}
+                onChange={(e) => setPropTintHex(e.target.value)}
+                placeholder="#A66F48"
+                className="w-full px-2.5 py-2 rounded bg-[#0B0F1A] border border-[#253145] text-[#F8FAFC]"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Origin tool / artist</span>
+              <input
+                value={propOriginTool}
+                onChange={(e) => setPropOriginTool(e.target.value)}
+                placeholder="e.g., Krita, artist name"
+                className="w-full px-2.5 py-2 rounded bg-[#0B0F1A] border border-[#253145] text-[#F8FAFC]"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">License note</span>
+              <input
+                value={propLicenseNote}
+                onChange={(e) => setPropLicenseNote(e.target.value)}
+                className="w-full px-2.5 py-2 rounded bg-[#0B0F1A] border border-[#253145] text-[#F8FAFC]"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={propLicenseConfirmed}
+                onChange={(e) => setPropLicenseConfirmed(e.target.checked)}
+              />
+              I confirm usage rights and $0 cost for this transparent PNG prop.
+            </label>
+            <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1E3A8A] hover:bg-[#2547A8] text-white font-medium cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              {propUploading ? 'Validating...' : 'Upload Prop PNG'}
+              <input
+                type="file"
+                accept="image/png"
+                className="hidden"
+                disabled={propUploading}
+                onChange={(e) => void handlePropUpload(e)}
+              />
+            </label>
+          </div>
+        </section>
       )}
     </div>
   );
