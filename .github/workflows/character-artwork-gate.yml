@@ -1,0 +1,77 @@
+name: Character Artwork Gate (No-Cost / No-Network)
+
+on:
+  pull_request:
+    paths:
+      - "server/engines/cartoon2d/artwork/**"
+      - "server/engines/cartoon2d/assetPipeline.ts"
+      - "scripts/generate-kitten-choto-pack.ts"
+      - "tests/character-artwork-*.test.ts"
+      - ".github/workflows/character-artwork-gate.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: character-artwork-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  artwork-gate:
+    name: Verify artwork tests and zero-request fail-closed preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run character artwork regression tests
+        run: node --import tsx --test tests/character-artwork-pipeline.test.ts tests/character-artwork-library.test.ts
+
+      - name: Run provider capability preflight without credentials
+        env:
+          CARTOON_CACHE_DIR: ${{ runner.temp }}/frameforge-artwork-preflight
+        shell: bash
+        run: |
+          set +e
+          node --import tsx scripts/generate-kitten-choto-pack.ts > "${{ runner.temp }}/kitten-preflight.json" 2> "${{ runner.temp }}/kitten-preflight.stderr"
+          status=$?
+          set -e
+          echo "Preflight process exit: $status"
+          if [ "$status" -ne 2 ]; then
+            cat "${{ runner.temp }}/kitten-preflight.json" || true
+            cat "${{ runner.temp }}/kitten-preflight.stderr" || true
+            echo "::error::Expected the current unsupported-provider state to fail closed with exit code 2."
+            exit 1
+          fi
+          node --input-type=module - "${{ runner.temp }}/kitten-preflight.json" <<'NODE'
+          import fs from 'node:fs';
+          const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (report.ok !== false || report.blocked !== true || report.providerRequestsSent !== 0) {
+            console.error(report);
+            throw new Error('Artwork preflight did not fail closed with zero provider requests.');
+          }
+          if (!report.missingCapabilityReport) {
+            console.error(report);
+            throw new Error('Missing capability report was not produced.');
+          }
+          console.log('PASS: no character pack was fabricated and no provider request was sent.');
+          console.log('BLOCKED: a provider with verified transparent PNG + reference-conditioning capabilities is still required.');
+          NODE
+          {
+            echo "### Character artwork preflight"
+            echo "- Unit/regression tests: passed if this job reached this step."
+            echo "- Provider requests sent: 0"
+            echo "- Character pack generation: blocked by verified provider capability gap."
+            echo "- Strict production artwork gate: unchanged; no SVG fallback or paid provider enabled."
+          } >> "$GITHUB_STEP_SUMMARY"
