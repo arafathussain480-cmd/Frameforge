@@ -166,7 +166,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
         [category]: {
           tone: 'success',
           text: verified
-            ? `Saved & verified ${label} (${dailyLimit.toLocaleString()}/day, ${monthlyLimit.toLocaleString()}/mo).`
+            ? `Saved & verified ${label} (${(dailyLimit ?? 0).toLocaleString()}/day, ${(monthlyLimit ?? 0).toLocaleString()}/mo).`
             : `Marked ${label} unverified (fail-closed).`,
         },
       }));
@@ -259,7 +259,7 @@ export function QuotaGovernanceCard({ isAdmin }: QuotaGovernanceCardProps) {
       setMessage({
         tone: 'success',
         text: verified
-          ? `Verified ${item.config.label} (${dailyLimit.toLocaleString()}/day, ${monthlyLimit.toLocaleString()}/mo ${item.config.unit}).`
+          ? `Verified ${item.config.label} (${(dailyLimit ?? 0).toLocaleString()}/day, ${(monthlyLimit ?? 0).toLocaleString()}/mo ${item.config.unit}).`
           : `Saved limits for ${item.config.label} (remains unverified / fail-closed).`,
       });
     } catch (err) {
