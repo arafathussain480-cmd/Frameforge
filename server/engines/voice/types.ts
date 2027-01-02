@@ -396,5 +396,29 @@ export interface VoiceSystemStatusSnapshot {
       note: string;
     };
   };
+  bnReady?: boolean;
+  readiness?: {
+    ready: boolean;
+    mithiHealthy: boolean;
+    speechifyHealthy: boolean;
+  };
+  fallbackDiagnostics?: Array<{
+    id: string;
+    timestamp: string;
+    source: 'pipeline' | 'voice_manager' | 'tts_route' | 'auto_resume';
+    episodeId: string | null;
+    voiceJobId: string | null;
+    segmentId: string | null;
+    characterId: string | null;
+    characterName: string | null;
+    language: string;
+    primaryProvider: string;
+    fallbackProvider: string;
+    reason: string;
+    mithiHealthy: boolean;
+    mithiLatencyMs: number | null;
+    speechifySucceeded: boolean;
+    speechifyError: string | null;
+  }>;
   recentJobs: VoiceJobRecord[];
 }

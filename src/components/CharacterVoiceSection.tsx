@@ -138,12 +138,8 @@ export function CharacterVoiceSection({
           // Playback may require user click in some browsers; controls remain visible
         });
       }, 30);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Speechify synthesis failed. Browser fallback is disabled.',
-      );
+    } catch {
+      setErrorMsg('Voice generation failed. Please retry.');
     } finally {
       setTesting(false);
     }
@@ -361,7 +357,7 @@ export function CharacterVoiceSection({
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#142038] hover:bg-[#1D2E4F] border border-[#2A3F66] disabled:opacity-45 text-[#E2E8F0] font-medium cursor-pointer"
         >
           <Volume2 className="w-3.5 h-3.5 text-[#60A5FA]" />
-          {testing ? 'Generating...' : 'Test Voice'}
+          {testing ? 'Generating voice...' : 'Test Voice'}
         </button>
         <span className="text-[11px] text-[#64748B]">
           Test phrase: &ldquo;{TEST_VOICE_PHRASE}&rdquo;

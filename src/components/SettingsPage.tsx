@@ -418,11 +418,19 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
           <div className="flex items-center gap-2">
             <StatusText
               label={
+                voiceStatus?.readiness?.ready ||
+                voiceStatus?.bnReady ||
                 voiceStatus?.providers.some((p) => p.available)
-                  ? 'Free Provider Ready'
+                  ? 'Voice Ready'
                   : 'Worker Setup Required'
               }
-              tone={voiceStatus?.providers.some((p) => p.available) ? 'success' : 'warning'}
+              tone={
+                voiceStatus?.readiness?.ready ||
+                voiceStatus?.bnReady ||
+                voiceStatus?.providers.some((p) => p.available)
+                  ? 'success'
+                  : 'warning'
+              }
             />
             <button
               type="button"
@@ -691,7 +699,37 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
             {/* Recent Voice Jobs & Checkpoints */}
             {voiceStatus.recentJobs.length > 0 && (
               <div className="space-y-2 pt-2">
-                <div className="text-xs font-medium text-[#E2E8F0]">Recent Voice Jobs &amp; Checkpoints</div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-[#E2E8F0]">Recent Voice Jobs &amp; Checkpoints</div>
+                  {currentUser && currentUser.role !== 'viewer' && voiceStatus.telemetry.totalPausedJobs > 0 && (
+                    <button
+                      type="button"
+                      disabled={resumingVoiceJobId === '__all__'}
+                      onClick={async () => {
+                        setResumingVoiceJobId('__all__');
+                        try {
+                          const res = await api.resumePausedVoiceJobs();
+                          const next = await api.getVoiceStatus();
+                          setVoiceStatus(next);
+                          setFeedback({
+                            tone: 'success',
+                            message: `Resumed ${res.voiceJobs.resumed} voice job(s) and ${res.pipelineRuns.resumedRunIds.length} production run(s).`,
+                          });
+                        } catch (err) {
+                          setFeedback({
+                            tone: 'error',
+                            message: err instanceof Error ? err.message : 'Failed to resume paused jobs.',
+                          });
+                        } finally {
+                          setResumingVoiceJobId(null);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-[11px] cursor-pointer"
+                    >
+                      {resumingVoiceJobId === '__all__' ? 'Resuming Paused...' : 'Resume Paused Jobs'}
+                    </button>
+                  )}
+                </div>
                 <div className="divide-y divide-[#1E293B] border border-[#1E293B] rounded-lg bg-[#0B0F1A] text-xs">
                   {voiceStatus.recentJobs.slice(0, 5).map((job) => (
                     <div key={job.voiceJobId} className="p-3 flex flex-wrap items-center justify-between gap-2">
@@ -738,6 +776,48 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* Admin-only Silent Voice Fallback Diagnostics */}
+            {currentUser?.role === 'admin' && (
+              <div className="space-y-2 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-[#E2E8F0]">
+                    Admin Diagnostics: Silent Voice Fallback Events (Mithi → Speechify)
+                  </div>
+                  {voiceStatus.readiness && (
+                    <span className="text-[11px] font-mono text-[#94A3B8]">
+                      Mithi: {voiceStatus.readiness.mithiHealthy ? 'healthy' : 'unhealthy'} · Speechify:{' '}
+                      {voiceStatus.readiness.speechifyHealthy ? 'healthy' : 'unavailable'}
+                    </span>
+                  )}
+                </div>
+                {voiceStatus.fallbackDiagnostics && voiceStatus.fallbackDiagnostics.length > 0 ? (
+                  <div className="divide-y divide-[#1E293B] border border-[#1E293B] rounded-lg bg-[#0B0F1A] text-[11px] max-h-60 overflow-y-auto">
+                    {voiceStatus.fallbackDiagnostics.slice(0, 20).map((entry) => (
+                      <div key={entry.id} className="p-2.5 space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                          <span className="text-[#E2E8F0]">
+                            {entry.primaryProvider} → {entry.fallbackProvider} ({entry.language})
+                          </span>
+                          <span className={entry.speechifySucceeded ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'}>
+                            {entry.speechifySucceeded ? 'fallback ok' : 'both failed'} ·{' '}
+                            {new Date(entry.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <div className="text-[#94A3B8]">{entry.reason}</div>
+                        {entry.speechifyError && (
+                          <div className="text-[#FCA5A5]">Speechify: {entry.speechifyError}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B] text-[11px] text-[#64748B]">
+                    No silent fallback events recorded yet.
+                  </div>
+                )}
               </div>
             )}
           </>

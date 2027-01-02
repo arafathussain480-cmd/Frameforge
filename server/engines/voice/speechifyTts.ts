@@ -1,7 +1,13 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { getPool } from '../../db/client.ts';
+import { inspectWavBuffer } from '../cartoon2d/audioEngine.ts';
+
+const execFileAsync = promisify(execFile);
 
 export const SPEECHIFY_API_BASE = 'https://api.speechify.ai/v1';
 export const SPEECHIFY_MODEL_ID = 'simba-3.5';
@@ -480,10 +486,31 @@ export function inferCharacterGender(character: {
   if (femaleScore > maleScore) return 'female';
   if (maleScore > femaleScore) return 'male';
 
-  // Tie-breaker: existing Gemini voiceId convention in FrameForge
-  const legacy = (character.voiceId ?? '').trim();
-  if (legacy === 'Puck' || legacy === 'Charon' || legacy === 'Fenrir') return 'male';
-  if (legacy === 'Kore' || legacy === 'Zephyr') return 'female';
+  // Tie-breaker: existing Gemini & Mithi voiceId conventions in FrameForge
+  const legacy = (character.voiceId ?? '').trim().toLowerCase();
+  if (
+    legacy === 'puck' ||
+    legacy === 'charon' ||
+    legacy === 'fenrir' ||
+    legacy === 'satvik' ||
+    legacy === 'anirban' ||
+    legacy === 'nakul' ||
+    legacy === 'vasant' ||
+    legacy === 'siddhant'
+  ) {
+    return 'male';
+  }
+  if (
+    legacy === 'kore' ||
+    legacy === 'zephyr' ||
+    legacy === 'charvi' ||
+    legacy === 'ahana' ||
+    legacy === 'vaidehi' ||
+    legacy === 'malini' ||
+    legacy === 'jahnavi'
+  ) {
+    return 'female';
+  }
   return 'female';
 }
 
@@ -1106,4 +1133,134 @@ export async function synthesizeWithSpeechify(
     cacheKey,
     usage,
   };
+}
+
+/**
+ * Lightweight readiness check for Speechify Bangla TTS (does not consume synthesis quota).
+ */
+export async function checkSpeechifyHealth(
+  options: Pick<SpeechifyServiceOptions, 'apiKey' | 'usageFilePath' | 'usePostgresOverride' | 'nowFn'> = {},
+): Promise<{ configured: boolean; healthy: boolean; blocked: boolean; reason: string | null }> {
+  const configured = isSpeechifyConfigured(options.apiKey);
+  if (!configured) {
+    return {
+      configured: false,
+      healthy: false,
+      blocked: false,
+      reason: 'SPEECHIFY_API_KEY is not configured.',
+    };
+  }
+  try {
+    const usage = await getSpeechifyUsageStatus(options);
+    if (usage.blocked) {
+      return {
+        configured: true,
+        healthy: false,
+        blocked: true,
+        reason: 'Monthly Speechify character limit reached.',
+      };
+    }
+    return { configured: true, healthy: true, blocked: false, reason: null };
+  } catch (err) {
+    return {
+      configured: true,
+      healthy: false,
+      blocked: false,
+      reason: redactSpeechifySecret(err instanceof Error ? err.message : 'Unable to check Speechify usage.', options.apiKey),
+    };
+  }
+}
+
+/**
+ * Converts Speechify MP3 audio into a normalized 24 kHz mono PCM16 WAV buffer
+ * so downstream lip-sync, timing, and FFmpeg assembly work identically to Mithi WAVs.
+ */
+export async function convertMp3BufferToWav(mp3Buffer: Buffer): Promise<{
+  wavBuffer: Buffer;
+  sampleRate: number;
+  channels: number;
+  durationSeconds: number;
+}> {
+  if (mp3Buffer.length === 0) {
+    throw new SpeechifyError('Cannot convert empty MP3 buffer to WAV.', {
+      statusCode: 502,
+      code: 'speechify_empty_audio',
+      retryable: true,
+    });
+  }
+
+  // If a test or upstream already returned a valid WAV buffer, reuse it directly.
+  if (
+    mp3Buffer.length >= 44 &&
+    mp3Buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    mp3Buffer.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    const metrics = inspectWavBuffer(mp3Buffer);
+    if (metrics.durationSeconds > 0.05) {
+      return {
+        wavBuffer: mp3Buffer,
+        sampleRate: metrics.sampleRate || 24000,
+        channels: metrics.channels || 1,
+        durationSeconds: metrics.durationSeconds,
+      };
+    }
+  }
+
+  const token = `${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+  const tmpMp3 = path.join(os.tmpdir(), `ff_sp_${token}.mp3`);
+  const tmpWav = path.join(os.tmpdir(), `ff_sp_${token}.wav`);
+
+  try {
+    fs.writeFileSync(tmpMp3, mp3Buffer);
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        tmpMp3,
+        '-ar',
+        '24000',
+        '-ac',
+        '1',
+        '-c:a',
+        'pcm_s16le',
+        tmpWav,
+      ],
+      { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 },
+    );
+    const wavBuffer = fs.readFileSync(tmpWav);
+    const metrics = inspectWavBuffer(wavBuffer);
+    if (metrics.durationSeconds <= 0.02) {
+      throw new SpeechifyError('Converted WAV audio is invalid or empty.', {
+        statusCode: 502,
+        code: 'speechify_invalid_audio_response',
+        retryable: true,
+      });
+    }
+    return {
+      wavBuffer,
+      sampleRate: metrics.sampleRate || 24000,
+      channels: metrics.channels || 1,
+      durationSeconds: metrics.durationSeconds,
+    };
+  } catch (err) {
+    if (err instanceof SpeechifyError) throw err;
+    throw new SpeechifyError(
+      `Failed to convert Speechify MP3 to WAV: ${err instanceof Error ? err.message : 'FFmpeg error'}`,
+      { statusCode: 502, code: 'speechify_conversion_failed', retryable: true },
+    );
+  } finally {
+    for (const f of [tmpMp3, tmpWav]) {
+      if (fs.existsSync(f)) {
+        try {
+          fs.unlinkSync(f);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  }
 }

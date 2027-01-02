@@ -463,17 +463,28 @@ export function ProductionDetailsView({
         </div>
       )}
 
-      {(run.blockerReason || (run.status === 'failed' && run.errorMessage)) && (
-        <div className="px-5 py-3.5 bg-[#1B1318] border-b border-[#4A2229] flex items-start gap-3">
-          <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="text-xs space-y-1">
-            <div className="font-semibold text-[#FCA5A5]">
-              {run.status === 'blocked' ? 'Production Blocked — Action Required' : 'Stage Failure'}
+      {(() => {
+        const rawAlert = run.blockerReason ?? (run.status === 'failed' ? run.errorMessage : null);
+        if (!rawAlert) return null;
+        const isVoiceMithiBlocker = /mithi|no eligible mithi voice model|voice automation paused/i.test(rawAlert);
+        if (isVoiceMithiBlocker && run.status !== 'failed') return null;
+        const displayMessage = isVoiceMithiBlocker
+          ? 'Voice generation failed. Please retry.'
+          : rawAlert;
+        return (
+          <div className="px-5 py-3.5 bg-[#1B1318] border-b border-[#4A2229] flex items-start gap-3">
+            <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="text-xs space-y-1">
+              <div className="font-semibold text-[#FCA5A5]">
+                {run.status === 'blocked' && !isVoiceMithiBlocker
+                  ? 'Production Blocked — Action Required'
+                  : 'Stage Failure'}
+              </div>
+              <div className="text-[#E2E8F0]">{displayMessage}</div>
             </div>
-            <div className="text-[#E2E8F0]">{run.blockerReason ?? run.errorMessage}</div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {stuckSteps.length > 0 && (
         <div className="px-5 py-3 bg-[#1C160C] border-b border-[#5B4218] flex items-start gap-3">

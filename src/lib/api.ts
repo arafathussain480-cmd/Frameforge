@@ -865,6 +865,23 @@ export const api = {
       `/api/voice/jobs/${encodeURIComponent(voiceJobId)}/resume`,
       { method: 'POST' },
     ),
+  resumePausedVoiceJobs: () =>
+    requestJson<{
+      voiceJobs: { resumed: number; completed: number; failed: number; jobIds: string[] };
+      pipelineRuns: { resumedRunIds: string[] };
+    }>('/api/voice/jobs/resume-paused', { method: 'POST' }),
+  getAdminVoiceDiagnostics: () =>
+    requestJson<{
+      checkedAt: string;
+      readiness: {
+        ready: boolean;
+        mithiHealthy: boolean;
+        speechifyHealthy: boolean;
+        mithiReason: string | null;
+        speechifyReason: string | null;
+      };
+      diagnostics: import('../types').VoiceFallbackDiagnosticEntry[];
+    }>('/api/admin/voice-diagnostics'),
   getLatestVoiceQualityTest: () =>
     requestJson<{
       report: {

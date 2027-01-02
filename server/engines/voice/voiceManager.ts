@@ -22,12 +22,32 @@ import {
   segmentDialogueText,
   type SupportedVoiceLanguage,
 } from '../voiceLanguage.ts';
+import {
+  defaultCharacterStore,
+  type CharacterReferenceStore,
+} from '../cinematic/characterStore.ts';
 import { SmartCpuGpuManager, type probeLocalMithiCpuEnvironment } from './gpuManager.ts';
 import {
   MithiTinyProvider,
   MithiV2FlashProvider,
   VoiceProviderRegistry,
 } from './providers.ts';
+import {
+  checkSpeechifyHealth,
+  convertMp3BufferToWav,
+  fetchSpeechifyBanglaVoices,
+  inferCharacterGender,
+  isSpeechifyConfigured,
+  selectBanglaVoiceForGender,
+  synthesizeWithSpeechify,
+  type SpeechifyBanglaVoice,
+  type SpeechifyServiceOptions,
+} from './speechifyTts.ts';
+import {
+  MITHI_HEALTH_CHECK_TIMEOUT_MS,
+  USER_SAFE_VOICE_ERROR,
+  recordVoiceFallbackDiagnostic,
+} from './voiceFallbackDiagnostics.ts';
 import {
   VoiceProviderError,
   type VoiceAutomationSettings,
@@ -347,29 +367,39 @@ export async function buildTimedEpisodeVoiceWav(input: {
 export class VoiceAutomationManager {
   public readonly store: VoiceAutomationStore;
   public readonly profileStore: CharacterVoiceProfileStore;
+  public readonly characterStore: CharacterReferenceStore;
   public readonly gpuManager: SmartCpuGpuManager;
   public readonly registry: VoiceProviderRegistry;
   private readonly retryBaseMs: number;
+  private readonly mithiHealthTimeoutMs: number;
+  private readonly speechifyOptions: SpeechifyServiceOptions;
   private readonly customTestSynth?: typeof synthesizeDialogueLine;
   private readonly inFlightByKey = new Map<string, Promise<VoiceJobRecord>>();
 
   constructor(options: {
     store?: VoiceAutomationStore;
     profileStore?: CharacterVoiceProfileStore;
+    characterStore?: CharacterReferenceStore;
     gpuManager?: SmartCpuGpuManager;
     registry?: VoiceProviderRegistry;
     fetchImpl?: typeof fetch;
     localProbe?: typeof probeLocalMithiCpuEnvironment;
     testSynthesizer?: typeof synthesizeDialogueLine;
     retryBaseMs?: number;
+    mithiHealthTimeoutMs?: number;
+    speechifyOptions?: SpeechifyServiceOptions;
   } = {}) {
     this.store = options.store ?? defaultVoiceStore;
     this.profileStore = options.profileStore ?? defaultCharacterVoiceProfileStore;
+    this.characterStore = options.characterStore ?? defaultCharacterStore;
+    this.mithiHealthTimeoutMs = Math.max(200, options.mithiHealthTimeoutMs ?? MITHI_HEALTH_CHECK_TIMEOUT_MS);
+    this.speechifyOptions = options.speechifyOptions ?? {};
     this.gpuManager =
       options.gpuManager ??
       new SmartCpuGpuManager({
         fetchImpl: options.fetchImpl,
         localProbe: options.localProbe,
+        healthTimeoutMs: this.mithiHealthTimeoutMs,
       });
     this.retryBaseMs = options.retryBaseMs ?? 300;
     this.customTestSynth = options.testSynthesizer;
@@ -393,6 +423,77 @@ export class VoiceAutomationManager {
 
   public async probeWorkers(): Promise<VoiceWorkerHealth[]> {
     return this.gpuManager.probeAllWorkers();
+  }
+
+  public async probeMithiWithinTimeout(): Promise<{
+    workers: VoiceWorkerHealth[];
+    timedOut: boolean;
+    elapsedMs: number;
+    bnHealthy: boolean;
+    reason: string | null;
+  }> {
+    const started = Date.now();
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const workers = await Promise.race([
+        this.gpuManager.probeAllWorkers(),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(
+            () => reject(new Error(`Mithi health check timed out after ${this.mithiHealthTimeoutMs}ms`)),
+            this.mithiHealthTimeoutMs,
+          );
+        }),
+      ]);
+      const elapsedMs = Date.now() - started;
+      const bnHealthy = workers.some(
+        (w) =>
+          w.healthy &&
+          w.available &&
+          !this.gpuManager.getWorkerCooldown(w.workerId) &&
+          (w.supportedProviders.includes('mithi-v2-flash') || w.supportedProviders.includes('mithi-tiny')) &&
+          (!w.supportedLanguagesByProvider ||
+            Object.values(w.supportedLanguagesByProvider).some((langs) => langs.includes('bn-BD'))),
+      );
+      const reason = bnHealthy
+        ? null
+        : workers
+            .map((w) => `${w.workerId}: ${w.error ?? 'unhealthy'}`)
+            .join('; ') || 'No healthy Mithi worker available for bn-BD.';
+      return { workers, timedOut: false, elapsedMs, bnHealthy, reason };
+    } catch (err) {
+      const elapsedMs = Date.now() - started;
+      return {
+        workers: [],
+        timedOut: true,
+        elapsedMs,
+        bnHealthy: false,
+        reason: err instanceof Error ? err.message : 'Mithi health check failed.',
+      };
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  }
+
+  public async checkReadiness(speechifyOverride?: SpeechifyServiceOptions): Promise<{
+    ready: boolean;
+    mithiHealthy: boolean;
+    speechifyHealthy: boolean;
+    mithiReason: string | null;
+    speechifyReason: string | null;
+    workers: VoiceWorkerHealth[];
+  }> {
+    const [mithiProbe, speechifyHealth] = await Promise.all([
+      this.probeMithiWithinTimeout(),
+      checkSpeechifyHealth(speechifyOverride ?? this.speechifyOptions),
+    ]);
+    return {
+      ready: mithiProbe.bnHealthy || speechifyHealth.healthy,
+      mithiHealthy: mithiProbe.bnHealthy,
+      speechifyHealthy: speechifyHealth.healthy,
+      mithiReason: mithiProbe.reason,
+      speechifyReason: speechifyHealth.reason,
+      workers: mithiProbe.workers,
+    };
   }
 
   public async getCapabilities(workers?: VoiceWorkerHealth[]): Promise<VoiceProviderCapability[]> {
@@ -421,9 +522,10 @@ export class VoiceAutomationManager {
     return caps;
   }
 
-  public async getStatus(): Promise<VoiceSystemStatusSnapshot> {
+  public async getStatus(speechifyOverride?: SpeechifyServiceOptions): Promise<VoiceSystemStatusSnapshot> {
     const settings = await this.store.getSettings();
-    const workers = await this.gpuManager.probeAllWorkers();
+    const readiness = await this.checkReadiness(speechifyOverride);
+    const workers = readiness.workers;
     const providers = await this.getCapabilities(workers);
     const totalUsage = await this.store.getUsageSummary();
     const recentJobs = await this.store.listJobs(20);
@@ -432,6 +534,12 @@ export class VoiceAutomationManager {
       settings,
       providers,
       workers,
+      bnReady: readiness.ready,
+      readiness: {
+        ready: readiness.ready,
+        mithiHealthy: readiness.mithiHealthy,
+        speechifyHealthy: readiness.speechifyHealthy,
+      },
       quota: {
         dayUtc: totalUsage.dayUtc,
         monthUtc: totalUsage.monthUtc,
@@ -456,7 +564,7 @@ export class VoiceAutomationManager {
           enabled: false,
           supportsSpeechGeneration: true,
           supportsNativeEmotionControl: true,
-          statusReason: 'Permanently disabled by FrameForge Mithi-only voice policy (dailyLimit=0, monthlyLimit=0).',
+          statusReason: 'Permanently disabled by FrameForge voice policy (dailyLimit=0, monthlyLimit=0).',
         },
         openRouterTts: {
           configured: Boolean((process.env.OPENROUTER_API_KEY ?? '').trim()),
@@ -586,6 +694,8 @@ export class VoiceAutomationManager {
     maxSegmentAttempts?: number;
     onSegmentComplete?: (job: VoiceJobRecord) => Promise<void> | void;
     synthesizerOverride?: typeof synthesizeDialogueLine;
+    speechifyOptionsOverride?: SpeechifyServiceOptions;
+    ownerUserId?: string;
   }): Promise<VoiceJobRecord> {
     const idempotencyKey =
       input.idempotencyKey?.trim() || `voice:${input.episodeId}:${input.language}:v1`;
@@ -617,6 +727,8 @@ export class VoiceAutomationManager {
       maxSegmentAttempts?: number;
       onSegmentComplete?: (job: VoiceJobRecord) => Promise<void> | void;
       synthesizerOverride?: typeof synthesizeDialogueLine;
+      speechifyOptionsOverride?: SpeechifyServiceOptions;
+      ownerUserId?: string;
     },
     idempotencyKey: string,
   ): Promise<VoiceJobRecord> {
@@ -634,10 +746,8 @@ export class VoiceAutomationManager {
     }
 
     const settings = await this.store.getSettings();
-    const workers = await this.gpuManager.probeAllWorkers();
-
-    const defaultPrimaryId: VoiceProviderId =
-      input.language === 'bn-BD' ? 'mithi-v2-flash' : 'mithi-tiny';
+    const isBn = input.language === 'bn-BD';
+    const defaultPrimaryId: VoiceProviderId = isBn ? 'mithi-v2-flash' : 'mithi-tiny';
     const requestedProvider = input.preferredProvider ?? settings.preferredProvider;
 
     const activeSynthOverride = input.synthesizerOverride ?? this.customTestSynth;
@@ -647,6 +757,30 @@ export class VoiceAutomationManager {
       activeSynthOverride && baseOverrideTarget
         ? createInjectedMithiTestProvider(baseOverrideTarget, activeSynthOverride)
         : undefined;
+
+    const activeSpeechifyOpts = input.speechifyOptionsOverride ?? this.speechifyOptions;
+    const mithiProbe = injectedMithiStub
+      ? {
+          workers: await this.gpuManager.probeAllWorkers(),
+          timedOut: false,
+          elapsedMs: 0,
+          bnHealthy: true,
+          reason: null,
+        }
+      : await this.probeMithiWithinTimeout();
+    const workers = mithiProbe.workers;
+
+    const canUseSpeechifyFallback = isBn && !injectedMithiStub && isSpeechifyConfigured(activeSpeechifyOpts.apiKey);
+    let preferSpeechifyForJob =
+      isBn && !injectedMithiStub && (requestedProvider === 'speechify' || !mithiProbe.bnHealthy);
+    let lastMithiFailureReason: string | null = mithiProbe.reason;
+
+    let cachedSpeechifyVoices: SpeechifyBanglaVoice[] | null = null;
+    const assignedSpeechifyBySpeaker = new Map<
+      string,
+      { voiceId: string; speed: number; pitch: number; characterId: string | null }
+    >();
+    const usedSpeechifyVoiceIds = new Set<string>();
 
     const profiledLines = await this.resolveLinesWithProfiles(input.lines, input.mode);
     const segmentInputs = this.buildSegmentsFromLines({
@@ -826,8 +960,8 @@ export class VoiceAutomationManager {
       let segmentSynthesized = false;
       let segmentFailureReason: string | null = null;
 
-      // Attempt eligible Mithi providers/workers in language-strict primary -> fallback order.
-      while (!segmentSynthesized) {
+      // Attempt eligible Mithi providers/workers first (when healthy for bn-BD); otherwise silently fall back to Speechify.
+      while (!segmentSynthesized && !preferSpeechifyForJob) {
         const capabilities = await this.getCapabilities(workers);
         const effectiveWorkers = [...workers];
 
@@ -1067,7 +1201,238 @@ export class VoiceAutomationManager {
         }
       }
 
+      if (!segmentSynthesized && isBn && !injectedMithiStub) {
+        preferSpeechifyForJob = true;
+        const mithiFailDetail =
+          lastMithiFailureReason ??
+          segmentFailureReason ??
+          'Mithi worker unhealthy, timed out, or prerequisites incomplete.';
+
+        if (canUseSpeechifyFallback) {
+          const startedSp = Date.now();
+          try {
+            const allChars = await this.characterStore.listProfiles(input.ownerUserId ?? '', true);
+            for (const ch of allChars) {
+              if (ch.speechifyVoiceId) usedSpeechifyVoiceIds.add(ch.speechifyVoiceId);
+            }
+
+            const speakerKey = segInput.speakerId.trim().toLowerCase();
+            const lowerName = segInput.characterName.trim().toLowerCase();
+            const matchedProfile =
+              (segInput.characterProfileId
+                ? allChars.find((c) => c.id === segInput.characterProfileId)
+                : undefined) ??
+              allChars.find(
+                (c) =>
+                  c.id.toLowerCase() === speakerKey ||
+                  c.name.trim().toLowerCase() === lowerName ||
+                  c.name.trim().toLowerCase() === speakerKey,
+              );
+
+            let speakerCfg = assignedSpeechifyBySpeaker.get(speakerKey);
+            if (!speakerCfg) {
+              if (matchedProfile?.speechifyVoiceId) {
+                speakerCfg = {
+                  voiceId: matchedProfile.speechifyVoiceId,
+                  speed: matchedProfile.speechifySpeed ?? 0.95,
+                  pitch: matchedProfile.speechifyPitch ?? 0,
+                  characterId: matchedProfile.id,
+                };
+                usedSpeechifyVoiceIds.add(speakerCfg.voiceId);
+              } else {
+                if (!cachedSpeechifyVoices) {
+                  cachedSpeechifyVoices = await fetchSpeechifyBanglaVoices(activeSpeechifyOpts);
+                }
+                if (cachedSpeechifyVoices.length === 0) {
+                  throw new Error('Speechify returned no Bangla (bn*) voices.');
+                }
+                const inferredGender = inferCharacterGender({
+                  gender: matchedProfile?.gender,
+                  name: matchedProfile?.name ?? segInput.characterName,
+                  voiceId: matchedProfile?.voiceId ?? segInput.requestedVoiceId,
+                  immutableTraits: matchedProfile?.immutableTraits,
+                });
+                const picked = selectBanglaVoiceForGender(
+                  cachedSpeechifyVoices,
+                  inferredGender,
+                  Array.from(usedSpeechifyVoiceIds),
+                );
+                if (!picked) {
+                  throw new Error('No matching Speechify Bangla voice available.');
+                }
+                usedSpeechifyVoiceIds.add(picked.id);
+                speakerCfg = {
+                  voiceId: picked.id,
+                  speed: matchedProfile?.speechifySpeed ?? 0.95,
+                  pitch: matchedProfile?.speechifyPitch ?? 0,
+                  characterId: matchedProfile?.id ?? null,
+                };
+                if (matchedProfile) {
+                  await this.characterStore.updateVoiceSettings(matchedProfile.id, {
+                    gender: matchedProfile.gender ?? (inferredGender === 'male' ? 'boy' : 'girl'),
+                    speechifyVoiceId: picked.id,
+                    speechifySpeed: speakerCfg.speed,
+                    speechifyPitch: speakerCfg.pitch,
+                  });
+                }
+              }
+              assignedSpeechifyBySpeaker.set(speakerKey, speakerCfg);
+            }
+
+            const synth = await synthesizeWithSpeechify(
+              {
+                text: segInput.text,
+                voiceId: speakerCfg.voiceId,
+                speed: speakerCfg.speed,
+                pitch: speakerCfg.pitch,
+              },
+              activeSpeechifyOpts,
+            );
+            const wav = await convertMp3BufferToWav(synth.audioBuffer);
+
+            writeAtomic(cachedWavPath, wav.wavBuffer);
+            writeAtomic(
+              cachedMetaPath,
+              JSON.stringify({
+                cacheKey: cp.cacheKey,
+                providerUsed: 'speechify',
+                modelUsed: 'speechify-simba-3.5',
+                voiceId: synth.voiceId,
+                workerId: 'speechify-api',
+                executionDevice: 'cpu',
+                durationSeconds: wav.durationSeconds,
+                createdAt: new Date().toISOString(),
+              }),
+            );
+
+            const completedAt = new Date().toISOString();
+            const elapsedMs = Math.max(1, Date.now() - startedSp);
+            cp.status = 'completed';
+            cp.wavPath = cachedWavPath;
+            cp.durationSeconds = wav.durationSeconds;
+            cp.elapsedGenerationMs = synth.cached ? 0 : elapsedMs;
+            cp.providerUsed = 'speechify';
+            cp.modelUsed = 'speechify-simba-3.5';
+            cp.voiceId = synth.voiceId;
+            cp.workerId = 'speechify-api';
+            cp.executionDevice = 'cpu';
+            cp.cached = synth.cached;
+            cp.error = null;
+            cp.updatedAt = completedAt;
+
+            await this.store.recordUsageEvent({
+              id: `vuse_${crypto.randomBytes(6).toString('hex')}`,
+              voiceJobId: job.voiceJobId,
+              episodeId: job.episodeId,
+              segmentId: cp.segmentId,
+              providerId: 'speechify',
+              workerId: 'speechify-api',
+              executionDevice: 'cpu',
+              language: cp.language,
+              audioDurationSeconds: wav.durationSeconds,
+              generationMs: elapsedMs,
+              cached: synth.cached,
+              status: 'succeeded',
+              errorMessage: null,
+              createdAt: completedAt,
+            });
+
+            if (requestedProvider !== 'speechify') {
+              recordVoiceFallbackDiagnostic({
+                source: 'voice_manager',
+                episodeId: job.episodeId,
+                voiceJobId: job.voiceJobId,
+                segmentId: cp.segmentId,
+                characterId: speakerCfg.characterId,
+                characterName: segInput.characterName,
+                language: cp.language,
+                primaryProvider: defaultPrimaryId,
+                fallbackProvider: 'speechify',
+                reason: mithiFailDetail,
+                mithiHealthy: mithiProbe.bnHealthy,
+                mithiLatencyMs: mithiProbe.elapsedMs,
+                speechifySucceeded: true,
+                speechifyError: null,
+              });
+            }
+
+            this.recomputeJobTotals(job);
+            job = await this.store.saveJob(job);
+            cp = job.segments[i];
+            if (input.onSegmentComplete) await input.onSegmentComplete(job);
+            segmentSynthesized = true;
+          } catch (spErr) {
+            const spMsg = spErr instanceof Error ? spErr.message : String(spErr);
+            recordVoiceFallbackDiagnostic({
+              source: 'voice_manager',
+              episodeId: job.episodeId,
+              voiceJobId: job.voiceJobId,
+              segmentId: cp.segmentId,
+              characterId: segInput.characterProfileId ?? null,
+              characterName: segInput.characterName,
+              language: cp.language,
+              primaryProvider: defaultPrimaryId,
+              fallbackProvider: 'speechify',
+              reason: mithiFailDetail,
+              mithiHealthy: mithiProbe.bnHealthy,
+              mithiLatencyMs: mithiProbe.elapsedMs,
+              speechifySucceeded: false,
+              speechifyError: spMsg,
+            });
+            segmentFailureReason = USER_SAFE_VOICE_ERROR;
+          }
+        } else {
+          recordVoiceFallbackDiagnostic({
+            source: 'voice_manager',
+            episodeId: job.episodeId,
+            voiceJobId: job.voiceJobId,
+            segmentId: cp.segmentId,
+            characterId: segInput.characterProfileId ?? null,
+            characterName: segInput.characterName,
+            language: cp.language,
+            primaryProvider: defaultPrimaryId,
+            fallbackProvider: 'speechify',
+            reason: mithiFailDetail,
+            mithiHealthy: mithiProbe.bnHealthy,
+            mithiLatencyMs: mithiProbe.elapsedMs,
+            speechifySucceeded: false,
+            speechifyError: 'SPEECHIFY_API_KEY is not configured.',
+          });
+          segmentFailureReason = USER_SAFE_VOICE_ERROR;
+        }
+      }
+
       if (!segmentSynthesized) {
+        if (isBn && !injectedMithiStub) {
+          // Both Mithi and Speechify failed: fail cleanly with user-safe message (do NOT pause or show blocked).
+          cp.status = 'failed';
+          cp.error = USER_SAFE_VOICE_ERROR;
+          cp.updatedAt = new Date().toISOString();
+          job.status = 'failed';
+          job.stage = 'failed';
+          job.pauseReason = null;
+          job.errorMessage = USER_SAFE_VOICE_ERROR;
+          job.updatedAt = new Date().toISOString();
+          this.recomputeJobTotals(job);
+          await this.store.recordUsageEvent({
+            id: `vuse_${crypto.randomBytes(6).toString('hex')}`,
+            voiceJobId: job.voiceJobId,
+            episodeId: job.episodeId,
+            segmentId: cp.segmentId,
+            providerId: 'speechify',
+            workerId: 'none',
+            executionDevice: 'cpu',
+            language: cp.language,
+            audioDurationSeconds: 0,
+            generationMs: 0,
+            cached: false,
+            status: 'failed',
+            errorMessage: USER_SAFE_VOICE_ERROR,
+            createdAt: job.updatedAt,
+          });
+          return this.store.saveJob(job);
+        }
+
         cp.status = 'paused';
         cp.error = segmentFailureReason ?? 'Voice synthesis paused due to unavailable Mithi resources.';
         cp.updatedAt = new Date().toISOString();
@@ -1162,7 +1527,11 @@ export class VoiceAutomationManager {
 
   public async resumeVoiceJob(
     voiceJobId: string,
-    options: { cacheDir: string; synthesizerOverride?: typeof synthesizeDialogueLine },
+    options: {
+      cacheDir: string;
+      synthesizerOverride?: typeof synthesizeDialogueLine;
+      speechifyOptionsOverride?: SpeechifyServiceOptions;
+    },
   ): Promise<VoiceJobRecord | null> {
     const existing = await this.store.getJobById(voiceJobId);
     if (!existing) return null;
@@ -1200,7 +1569,57 @@ export class VoiceAutomationManager {
       idempotencyKey: existing.idempotencyKey,
       preferredProvider: existing.preferredProvider,
       synthesizerOverride: options.synthesizerOverride,
+      speechifyOptionsOverride: options.speechifyOptionsOverride,
     });
+  }
+
+  /**
+   * Automatically resumes all paused bn-BD voice jobs using the silent Mithi -> Speechify fallback chain.
+   */
+  public async resumePausedBnJobs(options: {
+    cacheDirResolver: (episodeId: string) => string;
+    speechifyOptionsOverride?: SpeechifyServiceOptions;
+  }): Promise<{ resumed: number; completed: number; failed: number; jobIds: string[] }> {
+    const health = await checkSpeechifyHealth(options.speechifyOptionsOverride ?? this.speechifyOptions);
+    if (!health.healthy) {
+      return { resumed: 0, completed: 0, failed: 0, jobIds: [] };
+    }
+    const jobs = await this.store.listJobs(50);
+    const pausedBn = jobs.filter((j) => j.status === 'paused' && j.language === 'bn-BD');
+    let completed = 0;
+    let failed = 0;
+    const jobIds: string[] = [];
+
+    for (const job of pausedBn) {
+      jobIds.push(job.voiceJobId);
+      const updated = await this.resumeVoiceJob(job.voiceJobId, {
+        cacheDir: options.cacheDirResolver(job.episodeId),
+        speechifyOptionsOverride: options.speechifyOptionsOverride,
+      });
+      if (updated?.status === 'completed') {
+        completed += 1;
+      } else {
+        failed += 1;
+      }
+      recordVoiceFallbackDiagnostic({
+        source: 'auto_resume',
+        episodeId: job.episodeId,
+        voiceJobId: job.voiceJobId,
+        segmentId: null,
+        characterId: null,
+        characterName: null,
+        language: job.language,
+        primaryProvider: 'mithi-v2-flash',
+        fallbackProvider: 'speechify',
+        reason: 'Auto-resumed paused bn-BD voice job via Speechify fallback.',
+        mithiHealthy: false,
+        mithiLatencyMs: null,
+        speechifySucceeded: updated?.status === 'completed',
+        speechifyError: updated?.status === 'completed' ? null : USER_SAFE_VOICE_ERROR,
+      });
+    }
+
+    return { resumed: pausedBn.length, completed, failed, jobIds };
   }
 
   private recomputeJobTotals(job: VoiceJobRecord): void {

@@ -4,6 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { SupportedVoiceLanguage } from '../voiceLanguage.ts';
+import { MITHI_HEALTH_CHECK_TIMEOUT_MS } from './voiceFallbackDiagnostics.ts';
 import type {
   GpuManagerDecision,
   VoiceAutomationSettings,
@@ -200,7 +201,7 @@ export async function probeLocalMithiCpuEnvironment(): Promise<{
 
   try {
     const { stdout } = await execFileAsync(getPythonBinaryPath(), args, {
-      timeout: 8_000,
+      timeout: MITHI_HEALTH_CHECK_TIMEOUT_MS,
       maxBuffer: 512 * 1024,
     });
     return buildFromParsed(JSON.parse(stdout) as Record<string, unknown>);
@@ -231,13 +232,16 @@ export class SmartCpuGpuManager {
   private readonly workerCooldowns = new Map<string, { untilMs: number; reason: string }>();
   private readonly customFetch?: typeof fetch;
   private readonly customLocalProbe?: typeof probeLocalMithiCpuEnvironment;
+  private readonly healthTimeoutMs: number;
 
   constructor(options: {
     fetchImpl?: typeof fetch;
     localProbe?: typeof probeLocalMithiCpuEnvironment;
+    healthTimeoutMs?: number;
   } = {}) {
     this.customFetch = options.fetchImpl;
     this.customLocalProbe = options.localProbe;
+    this.healthTimeoutMs = Math.max(200, options.healthTimeoutMs ?? MITHI_HEALTH_CHECK_TIMEOUT_MS);
   }
 
   public getConfiguredRemoteWorkers(): ConfiguredWorkerEndpoint[] {
@@ -341,7 +345,10 @@ export class SmartCpuGpuManager {
     const fetchFn = this.customFetch ?? fetch;
     const healthUrl = `${validated.url.toString().replace(/\/+$/, '')}/health`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 90_000);
+    const timeout = setTimeout(
+      () => controller.abort(new Error(`Mithi health check timed out after ${this.healthTimeoutMs}ms`)),
+      this.healthTimeoutMs,
+    );
     try {
       const res = await fetchFn(healthUrl, {
         method: 'GET',

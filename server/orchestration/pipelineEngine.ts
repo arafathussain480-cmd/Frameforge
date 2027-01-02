@@ -46,11 +46,18 @@ import {
 } from '../engines/cinematic/characterStore.ts';
 import {
   SpeechifyError,
+  checkSpeechifyHealth,
+  convertMp3BufferToWav,
   fetchSpeechifyBanglaVoices,
   inferCharacterGender,
   selectBanglaVoiceForGender,
   synthesizeWithSpeechify,
+  type SpeechifyServiceOptions,
 } from '../engines/voice/speechifyTts.ts';
+import {
+  USER_SAFE_VOICE_ERROR,
+  recordVoiceFallbackDiagnostic,
+} from '../engines/voice/voiceFallbackDiagnostics.ts';
 import {
   assembleCinematicEpisode,
   buildShotMovementPlan,
@@ -145,6 +152,7 @@ export interface PipelineRuntimeDeps {
   }) => Promise<CinematicProjectManifest>;
   synthesizeTts: typeof synthesizeDialogueLine;
   voiceManager?: VoiceAutomationManager;
+  speechifyOptions?: SpeechifyServiceOptions;
   render2dEpisode: (run: ProductionRun, deps: {
     shouldAbort: () => boolean;
     onProgress: (msg: string, extRunId?: string | null, extRunUrl?: string | null) => Promise<void>;
@@ -1303,6 +1311,89 @@ export class PipelineEngine {
       lockFilePath: options.lockFilePath,
       logger: options.logger,
     });
+  }
+
+  /**
+   * Automatically resumes paused/blocked bn-BD production runs stuck at voice_generation
+   * when Speechify fallback (or Mithi) is healthy.
+   */
+  public async resumePausedVoiceRunsAutomatically(options: {
+    speechifyOptionsOverride?: SpeechifyServiceOptions;
+  } = {}): Promise<{ resumedRunIds: string[] }> {
+    const vm = this.deps.voiceManager ?? defaultVoiceManager;
+    const spOpts = options.speechifyOptionsOverride ?? this.deps.speechifyOptions;
+    const spHealth = await checkSpeechifyHealth(spOpts);
+    const mithiCheck = spHealth.healthy ? null : await vm.probeMithiWithinTimeout();
+    if (!spHealth.healthy && !mithiCheck?.bnHealthy) {
+      return { resumedRunIds: [] };
+    }
+
+    const allRuns = await this.deps.store.list();
+    const resumedRunIds: string[] = [];
+
+    for (const run of allRuns) {
+      if (run.status !== 'paused' && run.status !== 'blocked') continue;
+      const isAwaitingApproval =
+        run.assets.ownerApproval?.status === 'pending_review' && run.status === 'paused';
+      if (isAwaitingApproval) continue;
+
+      const lang = normalizeVoiceLanguage(
+        run.ttsLanguage ?? run.assets.manifest2d?.language,
+        run.mode,
+      );
+      if (lang !== 'bn-BD') continue;
+
+      const voiceStage = run.stages.find((s) => s.id === 'voice_generation');
+      if (!voiceStage) continue;
+      const stuckOnVoice =
+        voiceStage.status === 'paused' ||
+        voiceStage.status === 'blocked' ||
+        (voiceStage.status === 'failed' && /mithi|voice|speechify/i.test(run.blockerReason ?? run.errorMessage ?? ''));
+      if (!stuckOnVoice) continue;
+
+      await this.deps.store.mutate(
+        run.id,
+        (latest) => {
+          latest.status = 'queued';
+          latest.blockerReason = null;
+          latest.errorMessage = null;
+          const st = latest.stages.find((s) => s.id === 'voice_generation');
+          if (st) {
+            st.status = 'queued';
+            st.errorDetails = null;
+            st.activityMessage = 'Generating voice...';
+            st.progressDetail = 'Generating voice...';
+          }
+          appendRunLog(
+            latest,
+            'voice_generation',
+            'info',
+            'Auto-resuming paused bn-BD voice stage via silent provider fallback.',
+          );
+        },
+        'stage_update',
+      );
+      recordVoiceFallbackDiagnostic({
+        source: 'auto_resume',
+        episodeId: run.id,
+        voiceJobId: run.assets.voiceJobId ?? null,
+        segmentId: null,
+        characterId: null,
+        characterName: null,
+        language: lang,
+        primaryProvider: 'mithi-v2-flash',
+        fallbackProvider: 'speechify',
+        reason: 'Auto-resumed paused bn-BD production run stuck on voice_generation.',
+        mithiHealthy: Boolean(mithiCheck?.bnHealthy),
+        mithiLatencyMs: mithiCheck?.elapsedMs ?? null,
+        speechifySucceeded: true,
+        speechifyError: null,
+      });
+      this.enqueueRun(run.id);
+      resumedRunIds.push(run.id);
+    }
+
+    return { resumedRunIds };
   }
 
   public async cancelRun(id: string): Promise<ProductionRun | null> {
@@ -2710,14 +2801,37 @@ export class PipelineEngine {
         }
 
         if (run.voiceProvider === 'speechify') {
+          stage.activityMessage = 'Generating voice...';
+          stage.progressDetail = 'Generating voice...';
+          await this.deps.store.save(run, 'stage_update');
+
           const charStore = this.deps.characterStore ?? defaultCharacterStore;
+          const spOpts = this.deps.speechifyOptions;
           const allChars = await charStore.listProfiles(run.ownerUserId, true);
-          const banglaVoices = await fetchSpeechifyBanglaVoices();
+          let banglaVoices: Awaited<ReturnType<typeof fetchSpeechifyBanglaVoices>> = [];
+          try {
+            banglaVoices = await fetchSpeechifyBanglaVoices(spOpts);
+          } catch (err) {
+            recordVoiceFallbackDiagnostic({
+              source: 'pipeline',
+              episodeId: run.id,
+              voiceJobId: null,
+              segmentId: null,
+              characterId: null,
+              characterName: null,
+              language: ttsLang,
+              primaryProvider: 'speechify',
+              fallbackProvider: 'speechify',
+              reason: 'Direct Speechify voice list failed.',
+              mithiHealthy: false,
+              mithiLatencyMs: null,
+              speechifySucceeded: false,
+              speechifyError: err instanceof Error ? err.message : String(err),
+            });
+            throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
+          }
           if (banglaVoices.length === 0) {
-            throw new StageExecutionError(
-              'Speechify returned no Bangla (bn*) voices for this API key.',
-              { transient: true },
-            );
+            throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
           }
 
           const usedVoiceIds = new Set<string>(
@@ -2725,6 +2839,9 @@ export class PipelineEngine {
           );
           const assignedBySpeaker = new Map<string, { voiceId: string; speed: number; pitch: number }>();
           const speechifyAssets: VoiceAssetSummary[] = [];
+          const wavDir = path.join(ARTIFACTS_DIR, 'voice_cache', 'speechify-wav', run.id);
+          fs.mkdirSync(wavDir, { recursive: true });
+          const wavPathByLineId = new Map<string, { wavPath: string; durationSeconds: number }>();
 
           for (let i = 0; i < lineRequests.length; i += 1) {
             const line = lineRequests[i];
@@ -2760,10 +2877,7 @@ export class PipelineEngine {
                   Array.from(usedVoiceIds),
                 );
                 if (!picked) {
-                  throw new StageExecutionError(
-                    `Could not assign a native Bangla voice for speaker "${line.characterName}".`,
-                    { blocked: true },
-                  );
+                  throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
                 }
                 usedVoiceIds.add(picked.id);
                 speakerCfg = {
@@ -2784,11 +2898,21 @@ export class PipelineEngine {
             }
 
             try {
-              const synth = await synthesizeWithSpeechify({
-                text: line.text,
-                voiceId: speakerCfg.voiceId,
-                speed: speakerCfg.speed,
-                pitch: speakerCfg.pitch,
+              const synth = await synthesizeWithSpeechify(
+                {
+                  text: line.text,
+                  voiceId: speakerCfg.voiceId,
+                  speed: speakerCfg.speed,
+                  pitch: speakerCfg.pitch,
+                },
+                spOpts,
+              );
+              const wav = await convertMp3BufferToWav(synth.audioBuffer);
+              const outWavPath = path.join(wavDir, `${line.lineId.replace(/[^a-zA-Z0-9_-]/g, '_')}.wav`);
+              fs.writeFileSync(outWavPath, wav.wavBuffer);
+              wavPathByLineId.set(line.lineId, {
+                wavPath: outWavPath,
+                durationSeconds: wav.durationSeconds,
               });
               speechifyAssets.push({
                 lineId: line.lineId,
@@ -2798,31 +2922,57 @@ export class PipelineEngine {
                 emotion: line.emotionHint ?? 'normal',
                 textPreview: line.text.slice(0, 80),
                 modelUsed: 'speechify-simba-3.5',
-                durationSeconds: Math.max(0.5, Number((synth.audioBuffer.length / 16000).toFixed(2))),
+                durationSeconds: Math.max(0.2, Number(wav.durationSeconds.toFixed(2))),
                 cached: synth.cached,
                 status: synth.cached ? 'cached' : 'synthesized',
               });
             } catch (err) {
               const msg = err instanceof SpeechifyError ? err.message : (err instanceof Error ? err.message : 'Speechify synthesis failed.');
-              throw new StageExecutionError(
-                `Speechify Bangla TTS failed for "${line.characterName}": ${msg}`,
-                { transient: err instanceof SpeechifyError ? err.retryable : true },
-              );
+              recordVoiceFallbackDiagnostic({
+                source: 'pipeline',
+                episodeId: run.id,
+                voiceJobId: null,
+                segmentId: line.lineId,
+                characterId: matchedProfile?.id ?? null,
+                characterName: line.characterName,
+                language: ttsLang,
+                primaryProvider: 'speechify',
+                fallbackProvider: 'speechify',
+                reason: 'Direct Speechify synthesis failed.',
+                mithiHealthy: false,
+                mithiLatencyMs: null,
+                speechifySucceeded: false,
+                speechifyError: msg,
+              });
+              throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
             }
           }
 
           await this.deps.store.mutate(
             runId,
             (latest) => {
+              latest.blockerReason = null;
+              latest.errorMessage = null;
               latest.assets.voiceAssets = speechifyAssets;
+              if (latest.assets.manifest2d) {
+                for (const sc of latest.assets.manifest2d.scenes) {
+                  for (const dl of sc.dialogue ?? []) {
+                    const m = wavPathByLineId.get(dl.id);
+                    if (m) {
+                      dl.audioFilePath = m.wavPath;
+                      dl.actualDurationSeconds = Number(m.durationSeconds.toFixed(3));
+                    }
+                  }
+                }
+              }
               const st = latest.stages.find((s) => s.id === 'voice_generation');
               if (st) {
                 st.progressPercent = 100;
-                st.progressDetail = `${speechifyAssets.length}/${lineRequests.length} Speechify Bangla lines ready`;
-                st.activityMessage = `Ready: ${speechifyAssets.length} Speechify Bangla voice line(s) generated across ${assignedBySpeaker.size} character voice(s)`;
+                st.progressDetail = `${speechifyAssets.length}/${lineRequests.length} voice lines ready`;
+                st.activityMessage = `Voice generated successfully (${speechifyAssets.length} line(s))`;
                 st.outputPreview = {
                   kind: 'audio',
-                  summary: `${speechifyAssets.length} Speechify Bangla MP3 line(s)`,
+                  summary: `${speechifyAssets.length} voice line(s) ready`,
                   items: speechifyAssets.slice(0, 4).map((a) => ({
                     label: `${a.speakerId} (${a.voiceId})`,
                     value: `${a.language} · ${a.cached ? 'cached' : 'synthesized'}`,
@@ -2858,6 +3008,10 @@ export class PipelineEngine {
                 })
               : this.deps.voiceManager ?? defaultVoiceManager;
 
+        stage.activityMessage = 'Generating voice...';
+        stage.progressDetail = 'Generating voice...';
+        await this.deps.store.save(run, 'stage_update');
+
         const voiceJob = await voiceMgr.synthesizeEpisodeScript({
           episodeId: run.id,
           mode: run.mode,
@@ -2869,6 +3023,8 @@ export class PipelineEngine {
             run.voiceProvider && run.voiceProvider !== 'gemini-tts' ? run.voiceProvider : 'auto',
           assembleEpisodeAudio: run.mode === 'realistic_cinematic',
           synthesizerOverride: hasInjectedSynth ? this.deps.synthesizeTts : undefined,
+          speechifyOptionsOverride: this.deps.speechifyOptions,
+          ownerUserId: run.ownerUserId,
           onSegmentComplete: async (jobSnapshot) => {
             await this.deps.store.mutate(
               runId,
@@ -2882,7 +3038,7 @@ export class PipelineEngine {
                   retryCount: jobSnapshot.retryCount,
                   actualAudioDurationSeconds: jobSnapshot.actualAudioDurationSeconds,
                   totalGenerationMs: jobSnapshot.totalGenerationMs,
-                  pauseReason: jobSnapshot.pauseReason,
+                  pauseReason: null,
                 };
                 const st = latest.stages.find((s) => s.id === 'voice_generation');
                 if (st) {
@@ -2890,7 +3046,8 @@ export class PipelineEngine {
                     jobSnapshot.totalSegments > 0
                       ? Math.round((jobSnapshot.completedSegments / jobSnapshot.totalSegments) * 100)
                       : 0;
-                  st.progressDetail = `${jobSnapshot.completedSegments}/${jobSnapshot.totalSegments} voice segments ready (${ttsLang})`;
+                  st.progressDetail = 'Generating voice...';
+                  st.activityMessage = 'Generating voice...';
                   st.lastActivityAt = new Date().toISOString();
                 }
               },
@@ -2917,6 +3074,7 @@ export class PipelineEngine {
         await this.deps.store.mutate(
           runId,
           (latest) => {
+            latest.blockerReason = null;
             latest.assets.voiceAssets = completedAssets;
             latest.assets.voiceJobId = voiceJob.voiceJobId;
             latest.assets.mixedVoiceWavPath = voiceJob.mixedEpisodeWavPath;
@@ -2928,7 +3086,7 @@ export class PipelineEngine {
               retryCount: voiceJob.retryCount,
               actualAudioDurationSeconds: voiceJob.actualAudioDurationSeconds,
               totalGenerationMs: voiceJob.totalGenerationMs,
-              pauseReason: voiceJob.pauseReason,
+              pauseReason: voiceJob.status === 'completed' ? null : (ttsLang === 'bn-BD' ? null : voiceJob.pauseReason),
             };
             const st = latest.stages.find((s) => s.id === 'voice_generation');
             if (st) {
@@ -2936,16 +3094,18 @@ export class PipelineEngine {
                 voiceJob.totalSegments > 0
                   ? Math.round((voiceJob.completedSegments / voiceJob.totalSegments) * 100)
                   : 100;
-              st.progressDetail = `${voiceJob.completedSegments}/${voiceJob.totalSegments} segments (${ttsLang})`;
+              st.progressDetail = `${voiceJob.completedSegments}/${voiceJob.totalSegments} voice lines ready`;
               st.activityMessage =
                 voiceJob.status === 'completed'
-                  ? `Ready: ${completedAssets.length} voice segment(s) (${voiceJob.actualAudioDurationSeconds.toFixed(1)}s audio)`
-                  : voiceJob.pauseReason ?? 'Voice generation paused cleanly with checkpoints preserved';
+                  ? `Voice generated successfully (${completedAssets.length} line(s))`
+                  : ttsLang === 'bn-BD'
+                    ? USER_SAFE_VOICE_ERROR
+                    : voiceJob.pauseReason ?? 'Voice generation paused cleanly with checkpoints preserved';
               st.outputPreview = {
                 kind: 'audio',
-                summary: `${voiceJob.completedSegments}/${voiceJob.totalSegments} WAV segments (${voiceJob.actualAudioDurationSeconds.toFixed(1)}s)`,
+                summary: `${voiceJob.completedSegments}/${voiceJob.totalSegments} voice segment(s) (${voiceJob.actualAudioDurationSeconds.toFixed(1)}s)`,
                 items: voiceJob.segments.slice(0, 4).map((a) => ({
-                  label: `${a.speakerId} (${a.providerUsed ?? 'voice'}/${a.executionDevice ?? 'cpu'})`,
+                  label: a.characterName || a.speakerId,
                   value: `${(a.durationSeconds ?? 0).toFixed(2)}s · ${a.cached ? 'cached' : a.status}`,
                 })),
               };
@@ -2955,6 +3115,9 @@ export class PipelineEngine {
         );
 
         if (voiceJob.status !== 'completed') {
+          if (ttsLang === 'bn-BD' && !hasInjectedSynth) {
+            throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
+          }
           throw new StageExecutionError(
             voiceJob.pauseReason ??
               `Voice automation paused (${voiceJob.completedSegments}/${voiceJob.totalSegments} segments saved).`,

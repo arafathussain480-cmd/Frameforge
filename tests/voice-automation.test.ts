@@ -478,9 +478,10 @@ async function main() {
         assert.equal(receivedRequests[1].model, 'mithi-tiny');
         assert.equal(receivedRequests[1].lang, 'en');
 
-        // Mid-job disconnect pauses safely preserving segment 1 (NO Gemini fallback).
+        // Mid-job disconnect for bn-BD when Speechify fallback is also unavailable:
+        // does NOT pause or expose Mithi errors; fails cleanly preserving segment 1 checkpoint.
         failAfterCount = 3; // Allow 1st segment of next job, fail on 2nd segment.
-        const pausedJob = await mgr.synthesizeEpisodeScript({
+        const failedJob = await mgr.synthesizeEpisodeScript({
           episodeId: 'ep_disconnect_pause',
           mode: '2d_cartoon',
           language: 'bn-BD',
@@ -491,17 +492,19 @@ async function main() {
             { lineId: 'l2', sceneId: 's2', speakerId: 'b', characterName: 'B', text: 'দ্বিতীয় বাক্যে সংযোগ বিচ্ছিন্ন হলে কাজ থামবে।' },
           ],
         });
-        assert.equal(pausedJob.status, 'paused');
-        assert.equal(pausedJob.completedSegments, 1);
-        assert.equal(pausedJob.segments[0].status, 'completed');
-        assert.equal(pausedJob.segments[0].providerUsed, 'mithi-v2-flash');
-        assert.equal(pausedJob.segments[1].status, 'paused');
-        assert.ok(pausedJob.segments[0].wavPath && fs.existsSync(pausedJob.segments[0].wavPath));
+        assert.equal(failedJob.status, 'failed');
+        assert.equal(failedJob.pauseReason, null);
+        assert.equal(failedJob.errorMessage, 'Voice generation failed. Please retry.');
+        assert.equal(failedJob.completedSegments, 1);
+        assert.equal(failedJob.segments[0].status, 'completed');
+        assert.equal(failedJob.segments[0].providerUsed, 'mithi-v2-flash');
+        assert.equal(failedJob.segments[1].status, 'failed');
+        assert.ok(failedJob.segments[0].wavPath && fs.existsSync(failedJob.segments[0].wavPath));
 
         // Recover worker -> resume skips segment 1 and completes segment 2 only.
         failAfterCount = 99;
         const reqsBeforeResume = receivedRequests.length;
-        const resumed = await mgr.resumeVoiceJob(pausedJob.voiceJobId, {
+        const resumed = await mgr.resumeVoiceJob(failedJob.voiceJobId, {
           cacheDir: path.join(tmpDir, 'cache-4-pause'),
         });
         assert.ok(resumed);

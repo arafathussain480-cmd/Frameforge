@@ -154,15 +154,12 @@ export function SceneSpeechifyPanel({ run }: SceneSpeechifyPanelProps) {
               cacheHitCount: 0,
             },
       );
-    } catch (err) {
+    } catch {
       setLineStates((prev) => ({
         ...prev,
         [item.key]: {
           status: 'error',
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Speechify synthesis failed. Browser voice fallback is disabled.',
+          error: 'Voice generation failed. Please retry.',
         },
       }));
     }
@@ -197,7 +194,7 @@ export function SceneSpeechifyPanel({ run }: SceneSpeechifyPanelProps) {
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white font-medium cursor-pointer"
         >
           <Play className="w-3.5 h-3.5" />
-          {generatingAll ? 'Generating...' : 'Generate All Lines'}
+          {generatingAll ? 'Generating voice...' : 'Generate All Lines'}
         </button>
       </div>
 
@@ -263,7 +260,7 @@ export function SceneSpeechifyPanel({ run }: SceneSpeechifyPanelProps) {
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#142038] hover:bg-[#1D2E4F] border border-[#2A3F66] disabled:opacity-45 text-[11px] text-[#E2E8F0] cursor-pointer"
                   >
                     <Volume2 className="w-3 h-3" />
-                    {st.status === 'loading' ? 'Generating...' : st.status === 'ready' ? 'Replay / Refresh' : 'Generate Voice'}
+                    {st.status === 'loading' ? 'Generating voice...' : st.status === 'ready' ? 'Replay / Refresh' : 'Generate Voice'}
                   </button>
                 </div>
               </div>

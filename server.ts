@@ -132,6 +132,11 @@ import {
   synthesizeWithSpeechify,
   type SpeechifyServiceOptions,
 } from './server/engines/voice/speechifyTts.ts';
+import {
+  USER_SAFE_VOICE_ERROR,
+  getVoiceFallbackDiagnostics,
+  recordVoiceFallbackDiagnostic,
+} from './server/engines/voice/voiceFallbackDiagnostics.ts';
 import { FluxWorkersAiProvider, defaultFluxProvider } from './server/engines/images/fluxProvider.ts';
 import {
   ImageQuotaLedger,
@@ -2764,9 +2769,27 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  app.get('/api/voice/status', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
-    const snapshot = await activeVoiceManager.getStatus();
+  app.get('/api/voice/status', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const snapshot = await activeVoiceManager.getStatus(activeSpeechifyOptions);
+    if (req.authSession?.user.role === 'admin') {
+      snapshot.fallbackDiagnostics = getVoiceFallbackDiagnostics(50);
+    }
     res.json(snapshot);
+  }));
+
+  app.get('/api/admin/voice-diagnostics', requireAuth, requireRole('admin'), asyncHandler(async (_req: Request, res: Response) => {
+    const readiness = await activeVoiceManager.checkReadiness(activeSpeechifyOptions);
+    res.json({
+      checkedAt: new Date().toISOString(),
+      readiness: {
+        ready: readiness.ready,
+        mithiHealthy: readiness.mithiHealthy,
+        speechifyHealthy: readiness.speechifyHealthy,
+        mithiReason: readiness.mithiReason,
+        speechifyReason: readiness.speechifyReason,
+      },
+      diagnostics: getVoiceFallbackDiagnostics(100),
+    });
   }));
 
   app.patch('/api/voice/settings', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
@@ -2877,6 +2900,28 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ job });
   }));
 
+  app.post('/api/voice/jobs/resume-paused', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
+    const voiceSummary = await activeVoiceManager.resumePausedBnJobs({
+      cacheDirResolver: (episodeId) => path.join(ARTIFACTS_DIR, 'voice_cache', episodeId),
+      speechifyOptionsOverride: activeSpeechifyOptions,
+    });
+    const pipelineSummary = await defaultPipelineEngine.resumePausedVoiceRunsAutomatically({
+      speechifyOptionsOverride: activeSpeechifyOptions,
+    });
+    await safeAudit(req, 'voice.jobs.resume_paused', {
+      targetType: 'voice_jobs',
+      metadata: {
+        resumedVoiceJobs: voiceSummary.resumed,
+        completedVoiceJobs: voiceSummary.completed,
+        resumedPipelineRuns: pipelineSummary.resumedRunIds.length,
+      },
+    });
+    res.json({
+      voiceJobs: voiceSummary,
+      pipelineRuns: pipelineSummary,
+    });
+  }));
+
   app.post('/api/voice/jobs/:id/resume', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {
     const existing = await activeVoiceManager.store.getJobById(req.params.id);
     if (!existing) {
@@ -2885,6 +2930,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     const resumed = await activeVoiceManager.resumeVoiceJob(existing.voiceJobId, {
       cacheDir: path.join(ARTIFACTS_DIR, 'voice_cache', existing.episodeId),
+      speechifyOptionsOverride: activeSpeechifyOptions,
     });
     await safeAudit(req, 'voice.job.resume', {
       targetType: 'voice_job',
@@ -3116,8 +3162,24 @@ export function createApp(options: CreateAppOptions = {}) {
         });
         return;
       }
+      recordVoiceFallbackDiagnostic({
+        source: 'tts_route',
+        episodeId: null,
+        voiceJobId: null,
+        segmentId: null,
+        characterId: character.id,
+        characterName: character.name,
+        language: 'bn-BD',
+        primaryProvider: 'speechify',
+        fallbackProvider: 'speechify',
+        reason: 'Direct character line synthesis failed.',
+        mithiHealthy: false,
+        mithiLatencyMs: null,
+        speechifySucceeded: false,
+        speechifyError: err instanceof Error ? err.message : String(err),
+      });
       res.status(502).json({
-        error: 'Speechify synthesis failed unexpectedly. Please retry.',
+        error: USER_SAFE_VOICE_ERROR,
         code: 'speechify_upstream_error',
         retryable: true,
       });
@@ -5202,10 +5264,16 @@ export function createApp(options: CreateAppOptions = {}) {
     const strictModeEnabled = process.env.REQUIRE_AI_RASTER_ARTWORK === 'true';
     const defaultRigVersion =
       process.env.FRAMEFORGE_ENABLE_RIG_V2 === 'true' ? 'synfig-rig-v2' : 'synfig-rig-v1';
+    const voiceReadiness = await activeVoiceManager.checkReadiness(activeSpeechifyOptions);
 
     res.json({
       strictModeEnabled,
       defaultRigVersion,
+      voiceReadiness: {
+        ready: voiceReadiness.ready,
+        mithiHealthy: voiceReadiness.mithiHealthy,
+        speechifyHealthy: voiceReadiness.speechifyHealthy,
+      },
       providers: {
         cloudflareLeonardo: {
           enabled: cfConfig.enabled,
@@ -5979,6 +6047,28 @@ async function createServer() {
         `[recovery] Startup reconciliation encountered an unexpected error (server remains healthy)${safe.code ? ` [code=${safe.code}]` : ''}: ${safe.message}`,
       );
     });
+    void defaultVoiceManager
+      .resumePausedBnJobs({
+        cacheDirResolver: (episodeId) => path.join(ARTIFACTS_DIR, 'voice_cache', episodeId),
+      })
+      .then((res) => {
+        if (res.resumed > 0) {
+          console.log(`[voice-auto-resume] Resumed ${res.resumed} paused bn-BD voice job(s) (${res.completed} completed, ${res.failed} failed).`);
+        }
+      })
+      .catch((err) => {
+        console.warn(`[voice-auto-resume] Voice job auto-resume skipped: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    void defaultPipelineEngine
+      .resumePausedVoiceRunsAutomatically()
+      .then((res) => {
+        if (res.resumedRunIds.length > 0) {
+          console.log(`[voice-auto-resume] Auto-resumed ${res.resumedRunIds.length} paused bn-BD production run(s).`);
+        }
+      })
+      .catch((err) => {
+        console.warn(`[voice-auto-resume] Production run auto-resume skipped: ${err instanceof Error ? err.message : String(err)}`);
+      });
   });
 
   const shutdown = () => {

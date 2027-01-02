@@ -1378,7 +1378,33 @@ export interface VoiceSystemStatusSnapshot {
     avgAudioDurationSecondsPerSegment: number | null;
     avgRealtimeFactor: number | null;
   };
+  bnReady?: boolean;
+  readiness?: {
+    ready: boolean;
+    mithiHealthy: boolean;
+    speechifyHealthy: boolean;
+  };
+  fallbackDiagnostics?: VoiceFallbackDiagnosticEntry[];
   recentJobs: VoiceJobRecord[];
+}
+
+export interface VoiceFallbackDiagnosticEntry {
+  id: string;
+  timestamp: string;
+  source: 'pipeline' | 'voice_manager' | 'tts_route' | 'auto_resume';
+  episodeId: string | null;
+  voiceJobId: string | null;
+  segmentId: string | null;
+  characterId: string | null;
+  characterName: string | null;
+  language: string;
+  primaryProvider: string;
+  fallbackProvider: string;
+  reason: string;
+  mithiHealthy: boolean;
+  mithiLatencyMs: number | null;
+  speechifySucceeded: boolean;
+  speechifyError: string | null;
 }
 
 export type SubtitleStyle = 'word_highlight' | 'full_line';
