@@ -882,6 +882,8 @@ export const api = {
       };
       diagnostics: import('../types').VoiceFallbackDiagnosticEntry[];
     }>('/api/admin/voice-diagnostics'),
+  runSpeechifyDebug: () =>
+    requestJson<import('../types').SpeechifyDebugReport>('/api/debug/speechify'),
   getLatestVoiceQualityTest: () =>
     requestJson<{
       report: {

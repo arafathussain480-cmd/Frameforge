@@ -1407,6 +1407,32 @@ export interface VoiceFallbackDiagnosticEntry {
   speechifyError: string | null;
 }
 
+export interface SpeechifyDebugSynthesisAttempt {
+  attempt: number;
+  endpoint: string;
+  voiceId: string;
+  language: string;
+  model: string | null;
+  statusCode: number | null;
+  ok: boolean;
+  contentType: string | null;
+  audioBytes: number;
+  errorBody: string | null;
+}
+
+export interface SpeechifyDebugReport {
+  checkedAt: string;
+  apiKeyConfigured: boolean;
+  apiKeyLength: number;
+  voicesEndpoint: string;
+  voicesStatusCode: number | null;
+  bnVoiceCount: number;
+  sampleBnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
+  voicesErrorBody: string | null;
+  testPhrase: string;
+  synthesisAttempts: SpeechifyDebugSynthesisAttempt[];
+}
+
 export type SubtitleStyle = 'word_highlight' | 'full_line';
 export type SubtitleTextSize = 'small' | 'medium' | 'large';
 export type LogoPosition = 'top_right' | 'top_left' | 'bottom_right' | 'bottom_left';

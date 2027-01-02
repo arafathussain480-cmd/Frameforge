@@ -122,13 +122,17 @@ export function isSpeechifyConfigured(overrideKey?: string): boolean {
   return getSpeechifyApiKey(overrideKey).length > 0;
 }
 
-function redactSpeechifySecret(message: string, keyOverride?: string): string {
+function redactSpeechifySecretFull(message: string, keyOverride?: string): string {
   let out = String(message ?? '');
   const key = getSpeechifyApiKey(keyOverride);
-  if (key && key.length >= 6) {
+  if (key && key.length >= 4) {
     out = out.split(key).join('[REDACTED]');
   }
-  return out.replace(/\bBearer\s+[A-Za-z0-9._-]{12,}/gi, 'Bearer [REDACTED]').slice(0, 320);
+  return out.replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer [REDACTED]');
+}
+
+function redactSpeechifySecret(message: string, keyOverride?: string): string {
+  return redactSpeechifySecretFull(message, keyOverride).slice(0, 320);
 }
 
 export function clampSpeechifySpeed(value: unknown): number {
@@ -798,9 +802,10 @@ export async function fetchSpeechifyVoicesForLanguage(
   }
 
   const fetchImpl = options.fetchFn ?? fetch;
+  const endpointUrl = `${SPEECHIFY_API_BASE}/voices`;
   let response: Response;
   try {
-    response = await fetchImpl(`${SPEECHIFY_API_BASE}/voices`, {
+    response = await fetchImpl(endpointUrl, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -809,16 +814,36 @@ export async function fetchSpeechifyVoicesForLanguage(
       signal: AbortSignal.timeout(15_000),
     });
   } catch (err) {
+    const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', options.apiKey);
+    console.error('[speechify-call]', {
+      endpoint: endpointUrl,
+      method: 'GET',
+      voice_id: null,
+      language: languagePrefix,
+      model: null,
+      statusCode: null,
+      responseBody: errMsg,
+    });
     throw new SpeechifyError(
-      `Could not reach Speechify voice service: ${redactSpeechifySecret(err instanceof Error ? err.message : 'Network error', options.apiKey)}`,
+      `Could not reach Speechify voice service: ${errMsg.slice(0, 320)}`,
       { statusCode: 502, code: 'speechify_network_error', retryable: true },
     );
   }
 
+  const rawBodyText = await response.text().catch(() => '');
+  console.info('[speechify-call]', {
+    endpoint: endpointUrl,
+    method: 'GET',
+    voice_id: null,
+    language: languagePrefix,
+    model: null,
+    statusCode: response.status,
+    responseBody: redactSpeechifySecretFull(rawBodyText || response.statusText, options.apiKey),
+  });
+
   if (!response.ok) {
-    const bodyText = await response.text().catch(() => '');
     throw new SpeechifyError(
-      `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(bodyText || response.statusText, options.apiKey)}`,
+      `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey)}`,
       {
         statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
         code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
@@ -829,7 +854,7 @@ export async function fetchSpeechifyVoicesForLanguage(
 
   let payload: unknown;
   try {
-    payload = await response.json();
+    payload = JSON.parse(rawBodyText);
   } catch {
     throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
       statusCode: 502,
@@ -905,25 +930,51 @@ async function callSpeechifySpeechChunk(params: {
   apiKey: string;
   fetchImpl: typeof fetch;
 }): Promise<Buffer> {
-  const response = await params.fetchImpl(`${SPEECHIFY_API_BASE}/audio/speech`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${params.apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json, audio/mpeg',
-    },
-    body: JSON.stringify({
-      input: params.chunk,
+  const endpointUrl = `${SPEECHIFY_API_BASE}/audio/speech`;
+  const model = SPEECHIFY_MODEL_ID;
+  let response: Response;
+  try {
+    response = await params.fetchImpl(endpointUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, audio/mpeg',
+      },
+      body: JSON.stringify({
+        input: params.chunk,
+        voice_id: params.voiceId,
+        audio_format: 'mp3',
+        language: params.language,
+        model,
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (err) {
+    const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', params.apiKey);
+    console.error('[speechify-call]', {
+      endpoint: endpointUrl,
+      method: 'POST',
       voice_id: params.voiceId,
-      audio_format: 'mp3',
       language: params.language,
-      model: SPEECHIFY_MODEL_ID,
-    }),
-    signal: AbortSignal.timeout(45_000),
-  });
+      model,
+      statusCode: null,
+      responseBody: errMsg,
+    });
+    throw err;
+  }
 
   if (!response.ok) {
     const bodyText = await response.text().catch(() => '');
+    console.error('[speechify-call]', {
+      endpoint: endpointUrl,
+      method: 'POST',
+      voice_id: params.voiceId,
+      language: params.language,
+      model,
+      statusCode: response.status,
+      responseBody: redactSpeechifySecretFull(bodyText || response.statusText, params.apiKey),
+    });
     throw new SpeechifyError(
       `Speechify speech synthesis failed (HTTP ${response.status}, language=${params.language}): ${redactSpeechifySecret(bodyText || response.statusText, params.apiKey)}`,
       {
@@ -938,6 +989,16 @@ async function callSpeechifySpeechChunk(params: {
   if (contentType.includes('audio/')) {
     const ab = await response.arrayBuffer();
     const buf = Buffer.from(ab);
+    console.info('[speechify-call]', {
+      endpoint: endpointUrl,
+      method: 'POST',
+      voice_id: params.voiceId,
+      language: params.language,
+      model,
+      statusCode: response.status,
+      contentType,
+      responseBody: `<binary audio ${buf.length} bytes>`,
+    });
     if (buf.length === 0) {
       throw new SpeechifyError('Speechify returned empty audio bytes.', {
         statusCode: 502,
@@ -948,7 +1009,31 @@ async function callSpeechifySpeechChunk(params: {
     return buf;
   }
 
-  const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  const rawText = await response.text().catch(() => '');
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    json = null;
+  }
+  const hasAudioData = typeof json?.audio_data === 'string' && json.audio_data.trim().length > 0;
+  const loggedBody = hasAudioData
+    ? JSON.stringify({
+        ...json,
+        audio_data: `<base64 ${String(json?.audio_data).trim().length} chars>`,
+      })
+    : redactSpeechifySecretFull(rawText, params.apiKey);
+  console.info('[speechify-call]', {
+    endpoint: endpointUrl,
+    method: 'POST',
+    voice_id: params.voiceId,
+    language: params.language,
+    model,
+    statusCode: response.status,
+    contentType,
+    responseBody: loggedBody,
+  });
+
   const audioData = typeof json?.audio_data === 'string' ? json.audio_data.trim() : '';
   if (!audioData) {
     throw new SpeechifyError('Speechify response did not include audio_data.', {
@@ -1263,4 +1348,313 @@ export async function convertMp3BufferToWav(mp3Buffer: Buffer): Promise<{
       }
     }
   }
+}
+
+// ------------------------------------------------------------------
+// Admin Debug Probe (GET /api/debug/speechify)
+// ------------------------------------------------------------------
+
+export interface SpeechifyDebugSynthesisAttempt {
+  attempt: number;
+  endpoint: string;
+  voiceId: string;
+  language: string;
+  model: string | null;
+  statusCode: number | null;
+  ok: boolean;
+  contentType: string | null;
+  audioBytes: number;
+  errorBody: string | null;
+}
+
+export interface SpeechifyDebugReport {
+  checkedAt: string;
+  apiKeyConfigured: boolean;
+  apiKeyLength: number;
+  voicesEndpoint: string;
+  voicesStatusCode: number | null;
+  bnVoiceCount: number;
+  sampleBnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
+  voicesErrorBody: string | null;
+  testPhrase: string;
+  synthesisAttempts: SpeechifyDebugSynthesisAttempt[];
+}
+
+export async function runSpeechifyDebugCheck(
+  options: Pick<SpeechifyServiceOptions, 'apiKey' | 'fetchFn'> = {},
+): Promise<SpeechifyDebugReport> {
+  const checkedAt = new Date().toISOString();
+  const apiKey = getSpeechifyApiKey(options.apiKey);
+  const apiKeyConfigured = apiKey.length > 0;
+  const apiKeyLength = apiKey.length;
+  const voicesEndpoint = `${SPEECHIFY_API_BASE}/voices`;
+  const speechEndpoint = `${SPEECHIFY_API_BASE}/audio/speech`;
+  const testPhrase = 'আসসালামু আলাইকুম';
+
+  const baseReport: SpeechifyDebugReport = {
+    checkedAt,
+    apiKeyConfigured,
+    apiKeyLength,
+    voicesEndpoint,
+    voicesStatusCode: null,
+    bnVoiceCount: 0,
+    sampleBnVoices: [],
+    voicesErrorBody: null,
+    testPhrase,
+    synthesisAttempts: [],
+  };
+
+  if (!apiKeyConfigured) {
+    baseReport.voicesErrorBody = 'SPEECHIFY_API_KEY is not configured.';
+    console.warn('[speechify-debug]', {
+      endpoint: voicesEndpoint,
+      apiKeyConfigured: false,
+      apiKeyLength: 0,
+      statusCode: null,
+      responseBody: baseReport.voicesErrorBody,
+    });
+    return baseReport;
+  }
+
+  const fetchImpl = options.fetchFn ?? fetch;
+  let voicesResponse: Response;
+  try {
+    voicesResponse = await fetchImpl(voicesEndpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    const msg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', apiKey);
+    baseReport.voicesErrorBody = msg;
+    console.error('[speechify-call]', {
+      endpoint: voicesEndpoint,
+      method: 'GET',
+      voice_id: null,
+      language: 'bn',
+      model: null,
+      statusCode: null,
+      responseBody: msg,
+    });
+    return baseReport;
+  }
+
+  baseReport.voicesStatusCode = voicesResponse.status;
+  const voicesRawText = await voicesResponse.text().catch(() => '');
+  console.info('[speechify-call]', {
+    endpoint: voicesEndpoint,
+    method: 'GET',
+    voice_id: null,
+    language: 'bn',
+    model: null,
+    statusCode: voicesResponse.status,
+    responseBody: redactSpeechifySecretFull(voicesRawText || voicesResponse.statusText, apiKey),
+  });
+
+  if (!voicesResponse.ok) {
+    baseReport.voicesErrorBody = redactSpeechifySecretFull(
+      voicesRawText || voicesResponse.statusText,
+      apiKey,
+    );
+    return baseReport;
+  }
+
+  let parsedVoices: unknown = null;
+  try {
+    parsedVoices = JSON.parse(voicesRawText);
+  } catch {
+    baseReport.voicesErrorBody = 'Invalid JSON returned from /voices.';
+    return baseReport;
+  }
+
+  const rawList = Array.isArray(parsedVoices)
+    ? parsedVoices
+    : parsedVoices &&
+        typeof parsedVoices === 'object' &&
+        Array.isArray((parsedVoices as Record<string, unknown>).voices)
+      ? ((parsedVoices as Record<string, unknown>).voices as unknown[])
+      : [];
+
+  const bnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }> = [];
+  const seenIds = new Set<string>();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const locale = extractBanglaLocale(rec);
+    if (!locale) continue;
+    const id = String(rec.id ?? '').trim();
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    bnVoices.push({
+      id,
+      gender: normalizeVoiceGender(rec.gender),
+      locale,
+    });
+  }
+
+  baseReport.bnVoiceCount = bnVoices.length;
+  baseReport.sampleBnVoices = bnVoices.slice(0, 3);
+
+  const firstVoiceId = bnVoices[0]?.id;
+  if (!firstVoiceId) {
+    baseReport.voicesErrorBody = 'No bn voices returned by Speechify /voices.';
+    return baseReport;
+  }
+
+  const attemptPlans: Array<{ language: string; model: string | null }> = [
+    { language: 'bn-BD', model: SPEECHIFY_MODEL_ID },
+    { language: 'bn', model: SPEECHIFY_MODEL_ID },
+    { language: 'bn', model: null },
+  ];
+
+  for (let i = 0; i < attemptPlans.length; i++) {
+    const plan = attemptPlans[i];
+    const reqBody: Record<string, unknown> = {
+      input: testPhrase,
+      voice_id: firstVoiceId,
+      audio_format: 'mp3',
+      language: plan.language,
+    };
+    if (plan.model !== null) {
+      reqBody.model = plan.model;
+    }
+
+    let synthRes: Response;
+    try {
+      synthRes = await fetchImpl(speechEndpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, audio/mpeg',
+        },
+        body: JSON.stringify(reqBody),
+        signal: AbortSignal.timeout(45_000),
+      });
+    } catch (err) {
+      const msg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', apiKey);
+      console.error('[speechify-call]', {
+        endpoint: speechEndpoint,
+        method: 'POST',
+        voice_id: firstVoiceId,
+        language: plan.language,
+        model: plan.model,
+        statusCode: null,
+        responseBody: msg,
+      });
+      baseReport.synthesisAttempts.push({
+        attempt: i + 1,
+        endpoint: speechEndpoint,
+        voiceId: firstVoiceId,
+        language: plan.language,
+        model: plan.model,
+        statusCode: null,
+        ok: false,
+        contentType: null,
+        audioBytes: 0,
+        errorBody: msg,
+      });
+      continue;
+    }
+
+    const contentType = synthRes.headers.get('content-type') ?? null;
+    if (!synthRes.ok) {
+      const errText = await synthRes.text().catch(() => '');
+      const redactedErr = redactSpeechifySecretFull(errText || synthRes.statusText, apiKey);
+      console.error('[speechify-call]', {
+        endpoint: speechEndpoint,
+        method: 'POST',
+        voice_id: firstVoiceId,
+        language: plan.language,
+        model: plan.model,
+        statusCode: synthRes.status,
+        contentType,
+        responseBody: redactedErr,
+      });
+      baseReport.synthesisAttempts.push({
+        attempt: i + 1,
+        endpoint: speechEndpoint,
+        voiceId: firstVoiceId,
+        language: plan.language,
+        model: plan.model,
+        statusCode: synthRes.status,
+        ok: false,
+        contentType,
+        audioBytes: 0,
+        errorBody: redactedErr,
+      });
+      continue;
+    }
+
+    if ((contentType ?? '').toLowerCase().includes('audio/')) {
+      const ab = await synthRes.arrayBuffer();
+      const byteLen = ab.byteLength;
+      console.info('[speechify-call]', {
+        endpoint: speechEndpoint,
+        method: 'POST',
+        voice_id: firstVoiceId,
+        language: plan.language,
+        model: plan.model,
+        statusCode: synthRes.status,
+        contentType,
+        responseBody: `<binary audio ${byteLen} bytes>`,
+      });
+      const ok = byteLen > 0;
+      baseReport.synthesisAttempts.push({
+        attempt: i + 1,
+        endpoint: speechEndpoint,
+        voiceId: firstVoiceId,
+        language: plan.language,
+        model: plan.model,
+        statusCode: synthRes.status,
+        ok,
+        contentType,
+        audioBytes: byteLen,
+        errorBody: ok ? null : 'Empty binary audio response.',
+      });
+      if (ok) break;
+      continue;
+    }
+
+    const rawText = await synthRes.text().catch(() => '');
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    const audioData = typeof json?.audio_data === 'string' ? json.audio_data.trim() : '';
+    const audioBytes = audioData ? Buffer.from(audioData, 'base64').length : 0;
+    const ok = audioBytes > 0;
+    console.info('[speechify-call]', {
+      endpoint: speechEndpoint,
+      method: 'POST',
+      voice_id: firstVoiceId,
+      language: plan.language,
+      model: plan.model,
+      statusCode: synthRes.status,
+      contentType,
+      responseBody: ok
+        ? JSON.stringify({ ...json, audio_data: `<base64 ${audioData.length} chars>` })
+        : redactSpeechifySecretFull(rawText, apiKey),
+    });
+    baseReport.synthesisAttempts.push({
+      attempt: i + 1,
+      endpoint: speechEndpoint,
+      voiceId: firstVoiceId,
+      language: plan.language,
+      model: plan.model,
+      statusCode: synthRes.status,
+      ok,
+      contentType,
+      audioBytes,
+      errorBody: ok ? null : redactSpeechifySecretFull(rawText || 'Missing audio_data in response.', apiKey),
+    });
+    if (ok) break;
+  }
+
+  return baseReport;
 }

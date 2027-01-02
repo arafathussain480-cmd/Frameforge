@@ -128,6 +128,7 @@ import {
   fetchSpeechifyVoicesForLanguage,
   getSpeechifyUsageStatus,
   inferCharacterGender,
+  runSpeechifyDebugCheck,
   selectBanglaVoiceForGender,
   synthesizeWithSpeechify,
   type SpeechifyServiceOptions,
@@ -2790,6 +2791,11 @@ export function createApp(options: CreateAppOptions = {}) {
       },
       diagnostics: getVoiceFallbackDiagnostics(100),
     });
+  }));
+
+  app.get('/api/debug/speechify', requireAuth, requireRole('admin'), asyncHandler(async (_req: Request, res: Response) => {
+    const report = await runSpeechifyDebugCheck(activeSpeechifyOptions);
+    res.json(report);
   }));
 
   app.patch('/api/voice/settings', requireAuth, requireRole('admin', 'operator'), asyncHandler(async (req: Request, res: Response) => {

@@ -5,6 +5,7 @@ import type {
   GpuResourcePolicy,
   ImageUsageSummary,
   SetupBundle,
+  SpeechifyDebugReport,
   SystemStatus,
   VoiceSystemStatusSnapshot,
 } from '../types';
@@ -45,7 +46,50 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
     Awaited<ReturnType<typeof api.getLatestVoiceQualityTest>>['report']
   >(null);
   const [resumingVoiceJobId, setResumingVoiceJobId] = useState<string | null>(null);
+  const [speechifyDebugLoading, setSpeechifyDebugLoading] = useState(false);
+  const [speechifyDebugError, setSpeechifyDebugError] = useState<string | null>(null);
+  const [speechifyDebugReport, setSpeechifyDebugReport] = useState<SpeechifyDebugReport | null>(null);
+  const [speechifyDebugCopied, setSpeechifyDebugCopied] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; message: string } | null>(null);
+
+  const handleRunSpeechifyDebug = async () => {
+    setSpeechifyDebugLoading(true);
+    setSpeechifyDebugError(null);
+    setSpeechifyDebugCopied(false);
+    try {
+      const report = await api.runSpeechifyDebug();
+      setSpeechifyDebugReport(report);
+    } catch (err) {
+      setSpeechifyDebugError(err instanceof Error ? err.message : 'Unable to run Speechify debug check.');
+    } finally {
+      setSpeechifyDebugLoading(false);
+    }
+  };
+
+  const handleCopySpeechifyDebug = async () => {
+    if (!speechifyDebugReport) return;
+    const text = JSON.stringify(speechifyDebugReport, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      setSpeechifyDebugCopied(true);
+      setTimeout(() => setSpeechifyDebugCopied(false), 2000);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        setSpeechifyDebugCopied(true);
+        setTimeout(() => setSpeechifyDebugCopied(false), 2000);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
+  };
 
   useEffect(() => {
     api.getSetupBundle().then(setSetup).catch(() => {});
@@ -818,6 +862,43 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
                     No silent fallback events recorded yet.
                   </div>
                 )}
+
+                <div className="pt-3 space-y-2 border-t border-[#1E293B]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-[#E2E8F0]">
+                      Speechify Live Debug Check (GET /api/debug/speechify)
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {speechifyDebugReport && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySpeechifyDebug()}
+                          className="px-2.5 py-1 rounded bg-[#1E293B] hover:bg-[#334155] text-[#E2E8F0] text-[11px] cursor-pointer"
+                        >
+                          {speechifyDebugCopied ? 'Copied!' : 'Copy Debug JSON'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={speechifyDebugLoading}
+                        onClick={() => void handleRunSpeechifyDebug()}
+                        className="px-2.5 py-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-[11px] cursor-pointer"
+                      >
+                        {speechifyDebugLoading ? 'Testing Speechify...' : 'Run Speechify Debug'}
+                      </button>
+                    </div>
+                  </div>
+                  {speechifyDebugError && (
+                    <div className="p-2.5 rounded-lg bg-[#2B1418] border border-[#7F1D1D] text-[11px] text-[#FCA5A5]">
+                      {speechifyDebugError}
+                    </div>
+                  )}
+                  {speechifyDebugReport && (
+                    <pre className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B] text-[11px] text-[#CBD5E1] font-mono overflow-x-auto max-h-80 overflow-y-auto whitespace-pre-wrap break-words select-all">
+                      {JSON.stringify(speechifyDebugReport, null, 2)}
+                    </pre>
+                  )}
+                </div>
               </div>
             )}
           </>
