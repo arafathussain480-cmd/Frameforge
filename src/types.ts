@@ -1464,16 +1464,27 @@ export interface SogniSparkMonthlyStatus {
 
 export interface WorkersAiDailyNeuronStatus {
   dayUtc: string;
-  resetsAtUtc: string;
-  hardFreeDailyLimitNeurons: number;
+  hardFreeLimitNeurons: number;
   effectiveDailyLimitNeurons: number;
+  paidPlanBlocked?: boolean;
+  reportedNeuronsUsed?: number;
+  estimatedUnreportedNeurons?: number;
+  externalFluxReportedNeurons?: number;
+  externalFluxEstimatedUnreportedNeurons?: number;
+  graphqlReportedDailyNeurons?: number | null;
+  graphqlSyncedAt?: string | null;
   totalAccountedNeurons: number;
-  estimatedOnlyNeurons: number;
   remainingNeurons: number;
-  inFlightNeurons: number;
   recordCountToday: number;
   quotaBlockedCountToday: number;
-  paidFallbackEnabled: false;
+  inFlightCount?: number;
+  usageIsFullyConfirmed?: boolean;
+  // Optional legacy aliases in case an older payload sends these keys
+  resetsAtUtc?: string;
+  hardFreeDailyLimitNeurons?: number;
+  estimatedOnlyNeurons?: number;
+  inFlightNeurons?: number;
+  paidFallbackEnabled?: false;
 }
 
 export interface RegisteredArtworkProviderView {

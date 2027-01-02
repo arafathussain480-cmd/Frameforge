@@ -59,6 +59,24 @@ function statusForProvider(p: RegisteredArtworkProviderView): {
   return { label: 'BLOCKED', tone: 'warning' };
 }
 
+function safeFormatNumber(value: number | null | undefined): string {
+  return (typeof value === 'number' && Number.isFinite(value) ? value : 0).toLocaleString();
+}
+
+function formatUtcResetDay(resetsAtUtc?: string | null, dayUtc?: string | null): string {
+  if (typeof resetsAtUtc === 'string' && resetsAtUtc.length >= 10) {
+    return resetsAtUtc.slice(0, 10);
+  }
+  if (typeof dayUtc === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dayUtc)) {
+    const parsed = new Date(`${dayUtc}T00:00:00Z`);
+    if (!Number.isNaN(parsed.getTime())) {
+      parsed.setUTCDate(parsed.getUTCDate() + 1);
+      return parsed.toISOString().slice(0, 10);
+    }
+  }
+  return '00:00';
+}
+
 export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: ArtworkProvidersCardProps) {
   const [snapshot, setSnapshot] = useState<ArtworkProviderRegistrySnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -298,10 +316,9 @@ export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: Art
     sogniBudget && sogniBudget.effectiveMonthlyLimitSpark > 0
       ? Math.min(100, Math.round((sogniBudget.monthlyAccountedSpark / sogniBudget.effectiveMonthlyLimitSpark) * 100))
       : 0;
-  const cfPct =
-    cfBudget && cfBudget.effectiveDailyLimitNeurons > 0
-      ? Math.min(100, Math.round((cfBudget.totalAccountedNeurons / cfBudget.effectiveDailyLimitNeurons) * 100))
-      : 0;
+  const cfLimit = typeof cfBudget?.effectiveDailyLimitNeurons === 'number' ? cfBudget.effectiveDailyLimitNeurons : 0;
+  const cfUsed = typeof cfBudget?.totalAccountedNeurons === 'number' ? cfBudget.totalAccountedNeurons : 0;
+  const cfPct = cfLimit > 0 ? Math.min(100, Math.round((cfUsed / cfLimit) * 100)) : 0;
 
   return (
     <section className="p-5 bg-[#12161B] border border-[#202630] rounded-lg space-y-4">
@@ -455,18 +472,18 @@ export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: Art
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-[#F8FAFC]">Cloudflare Workers AI Free Daily Neurons</span>
                 <StatusText
-                  label={cfBudget && cfBudget.remainingNeurons > 0 ? 'WITHIN FREE CAP' : 'CAP REACHED'}
-                  tone={cfBudget && cfBudget.remainingNeurons > 0 ? 'success' : 'warning'}
+                  label={cfBudget && (cfBudget.remainingNeurons ?? 0) > 0 ? 'WITHIN FREE CAP' : 'CAP REACHED'}
+                  tone={cfBudget && (cfBudget.remainingNeurons ?? 0) > 0 ? 'success' : 'warning'}
                 />
               </div>
               {cfBudget && (
                 <>
                   <div className="flex items-baseline justify-between text-[#CBD5E1] tabular-nums">
                     <span>
-                      {cfBudget.totalAccountedNeurons.toLocaleString()} / {cfBudget.effectiveDailyLimitNeurons.toLocaleString()} Neurons ({cfBudget.dayUtc})
+                      {safeFormatNumber(cfBudget.totalAccountedNeurons)} / {safeFormatNumber(cfBudget.effectiveDailyLimitNeurons)} Neurons ({cfBudget.dayUtc ?? '—'})
                     </span>
                     <span className="text-[11px] text-[#94A3B8]">
-                      Remaining: {cfBudget.remainingNeurons.toLocaleString()}
+                      Remaining: {safeFormatNumber(cfBudget.remainingNeurons)}
                     </span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-[#1E293B] overflow-hidden">
@@ -483,10 +500,10 @@ export function ArtworkProvidersCard({ isAdmin, canCheckAccount = isAdmin }: Art
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
                     <span>
-                      Hard limit: {cfBudget.hardFreeDailyLimitNeurons.toLocaleString()} Neurons/day · Resets {cfBudget.resetsAtUtc.slice(0, 10)} UTC
+                      Hard limit: {safeFormatNumber(cfBudget.hardFreeLimitNeurons ?? cfBudget.hardFreeDailyLimitNeurons)} Neurons/day · Resets {formatUtcResetDay(cfBudget.resetsAtUtc, cfBudget.dayUtc)} UTC
                     </span>
                     <span>
-                      Today: {cfBudget.recordCountToday} reqs · Blocked: {cfBudget.quotaBlockedCountToday}
+                      Today: {cfBudget.recordCountToday ?? 0} reqs · Blocked: {cfBudget.quotaBlockedCountToday ?? 0}
                     </span>
                   </div>
                   <p className="pt-2 border-t border-[#1E2530] text-[11px] text-[#94A3B8]">
