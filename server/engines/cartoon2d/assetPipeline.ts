@@ -1030,12 +1030,14 @@ export class CartoonAssetPipeline {
         );
       }
       const unavailableProps: string[] = [];
+      const restoredPropBytesByKey = new Map<string, Buffer>();
       for (const scene of episode.scenes ?? []) {
         for (const prop of scene.environmentSpec?.props ?? []) {
           const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
           const rasterPath = expectedPath.replace(/\.svg$/i, '.png');
-          let propBytes: Buffer | null = null;
-          if (fs.existsSync(rasterPath)) {
+          const libraryKey = [prop.kind, prop.state ?? 'default', prop.tintHex ?? 'natural'].join(':').toLowerCase();
+          let propBytes: Buffer | null = restoredPropBytesByKey.get(libraryKey) ?? null;
+          if (!propBytes && fs.existsSync(rasterPath)) {
             try {
               const cached = fs.readFileSync(rasterPath);
               const check = validateCartoonAssetBuffer(cached, 'png');
@@ -1058,12 +1060,14 @@ export class CartoonAssetPipeline {
                 const check = validateCartoonAssetBuffer(restored.data, 'png');
                 if (check.ok && check.width && check.height) {
                   propBytes = restored.data;
+                  restoredPropBytesByKey.set(libraryKey, restored.data);
                   cloudinaryReusedCount++;
                 }
               }
             } catch { cloudinaryFailedCount++; }
           }
           if (propBytes) {
+            restoredPropBytesByKey.set(libraryKey, propBytes);
             fs.mkdirSync(path.dirname(rasterPath), { recursive: true });
             if (!fs.existsSync(rasterPath)) {
               const temp = `${rasterPath}.${process.pid}.preflight.tmp`;
