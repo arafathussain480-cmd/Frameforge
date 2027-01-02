@@ -461,7 +461,7 @@ export async function findReusableArtworkAsset(
 export async function restoreCartoonArtworkFromLibrary(
   storage: MediaStorageAdapter,
   lookup: CartoonArtworkLibraryLookup,
-  options: { dbQuery?: typeof queryDb } = {},
+  options: { dbQuery?: typeof queryDb; libraryJsonPath?: string } = {},
 ): Promise<{ data: Buffer; width: number; height: number; checksumSha256: string; secureUrl: string } | null> {
   if (!storage.getConfiguration().configured || storage.providerId !== 'cloudinary') return null;
   const isPg = (process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() === 'postgres';
@@ -507,7 +507,7 @@ export async function restoreCartoonArtworkFromLibrary(
     width = Number(row.width);
     height = Number(row.height);
   } else {
-    const localStore = loadLocalLibraryStore();
+    const localStore = loadLocalLibraryStore(options.libraryJsonPath);
     const found = localStore.find((r) => {
       if (r.approvalStatus === 'rejected') return false;
       if (lookup.kind && r.assetKind !== lookup.kind) return false;
@@ -525,7 +525,16 @@ export async function restoreCartoonArtworkFromLibrary(
     height = found.height;
   }
 
-  if (!secureUrl || !checksumSha256) return null;
+  if (
+    !secureUrl ||
+    !checksumSha256 ||
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    width > 16384 ||
+    height > 16384
+  ) return null;
   const downloaded = await storage.download(secureUrl, checksumSha256);
   if (!downloaded.ok || !downloaded.data || downloaded.checksumMatched !== true) return null;
   return {
