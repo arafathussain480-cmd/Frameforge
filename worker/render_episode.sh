@@ -78,6 +78,9 @@ import { planEpisodeAnimalInteractions } from './server/engines/cartoon2d/animal
 import { rasterizeManifestAssetsToPng } from './server/engines/cartoon2d/svgRasterizer.ts';
 import { compileSceneToSynfigXml } from './server/engines/cartoon2d/rigCompiler.ts';
 import { defaultCloudflareLeonardoProvider } from './server/engines/cartoon2d/artwork/leonardoArtworkProvider.ts';
+import { CloudflareLeonardoCharacterAdapter, SenseNovaCharacterAdapter, SogniKreaCharacterAdapter } from './server/engines/cartoon2d/artwork/characterArtworkPipeline.ts';
+import { SenseNovaArtworkProvider } from './server/engines/cartoon2d/artwork/sensenovaArtworkProvider.ts';
+import { SogniKreaArtworkProvider } from './server/engines/cartoon2d/artwork/sogniKreaProvider.ts';
 import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts';
 (async () => {
   const rawManifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
@@ -112,12 +115,21 @@ import { CloudinaryStorageAdapter } from './server/storage/cloudinaryAdapter.ts'
       ', CloudflareLeonardoOpaque=' + cfConfig.eligibleForLiveGeneration +
       ', paidFallback=false, FLUX=false'
     );
+    // Wire every existing character adapter into the production runner. The generation pipeline
+    // independently rejects providers that cannot satisfy transparent-alpha/reference/identity
+    // requirements or verified $0 quota; wiring must never weaken those capability gates.
+    const characterArtworkAdapters = [
+      new CloudflareLeonardoCharacterAdapter(defaultCloudflareLeonardoProvider),
+      new SogniKreaCharacterAdapter(new SogniKreaArtworkProvider()),
+      new SenseNovaCharacterAdapter(new SenseNovaArtworkProvider()),
+    ];
     const assetPipeline = new CartoonAssetPipeline({
       cacheRootDir: path.join(outDir, 'v2-assets'),
       cloudinary: cloudinaryReady ? cloudinary : undefined,
       syncCloudinary: cloudinaryReady,
       enableOptionalFlux: false,
       cloudflareLeonardoProvider: defaultCloudflareLeonardoProvider,
+      characterArtworkAdapters,
     });
     const readiness = assetPipeline.evaluateReadiness(manifest);
     if (strictRaster && !readiness.strictModeEnabled) {
