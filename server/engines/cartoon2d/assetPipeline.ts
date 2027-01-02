@@ -687,6 +687,11 @@ export class CartoonAssetPipeline {
             `Character artwork generation paused on quota exhaustion for ${character.id} (checkpoint saved at ${genResult.checkpointPath}): ${genResult.errorMessage ?? 'quota exhausted'}`,
           );
         }
+        if (genResult.blocked || !genResult.ok) {
+          throw new Error(
+            `Character artwork generation blocked for ${character.id} (checkpoint saved at ${genResult.checkpointPath}): ${genResult.errorMessage ?? 'no eligible provider or valid artwork was produced'}`,
+          );
+        }
         if (genResult.ok && fs.existsSync(fullBodyPath)) {
           const genBytes = fs.readFileSync(fullBodyPath);
           const check = validateCartoonAssetBuffer(genBytes, 'png');
