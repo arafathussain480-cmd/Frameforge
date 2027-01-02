@@ -446,9 +446,29 @@ export class CartoonAssetPipeline {
           };
         };
 
+        let sogniPreferredAttemptFailed = false;
         if (preferSogniEnv) {
-          const res = await runSogniEnv();
-          if (res) return res;
+          try {
+            const res = await runSogniEnv();
+            if (res) return res;
+          } catch (err) {
+            if (!(err instanceof SogniArtworkError)) throw err;
+            // A provider selected by the router must not prevent trying another
+            // independently eligible $0 provider for the same opaque background.
+            // Preserve quota/policy telemetry, then continue to Leonardo.
+            sogniPreferredAttemptFailed = true;
+            if (err.code === 'quota_exhausted') {
+              await this.providerRegistry?.pauseOnQuotaExhausted('sogni-krea-2-turbo', err.message).catch(() => {});
+            }
+            await this.providerRegistry?.recordGenerationEvent({
+              providerId: 'sogni-krea-2-turbo',
+              modelId: 'krea2_turbo_fp8_scaled',
+              task: 'environment_artwork',
+              requestId: `env-sg-${identity.slice(0, 28)}`,
+              status: err.code === 'quota_exhausted' ? 'quota_blocked' : 'provider_failed',
+              errorMessage: err.message,
+            }).catch(() => {});
+          }
         }
 
         // Priority 1 (no-GPU): Cloudflare Workers AI Leonardo opaque background generation
@@ -545,7 +565,7 @@ export class CartoonAssetPipeline {
           };
         }
 
-        const fallbackSogni = await runSogniEnv();
+        const fallbackSogni = sogniPreferredAttemptFailed ? null : await runSogniEnv();
         if (fallbackSogni) return fallbackSogni;
 
         return null;
