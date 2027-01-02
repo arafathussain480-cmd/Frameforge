@@ -23,9 +23,11 @@ on:
       - "package-lock.json"
       - ".github/workflows/verify-cartoon-artwork.yml"
   push:
-    branches: [fix/phase3-environment-engine]
+    branches: [main, fix/phase3-environment-engine]
     paths:
       - "server/engines/cartoon2d/**"
+      - "tests/cloudinary-artwork-library.test.ts"
+      - ".github/workflows/verify-cartoon-artwork.yml"
       - "tests/rig-v2-realistic-artwork.test.ts"
       - "tests/strict-raster-prop-gate.test.ts"
       - "tests/scene-audio-director.test.ts"
