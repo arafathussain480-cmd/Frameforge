@@ -8,9 +8,14 @@ on:
         description: "Frameforge job ID"
         required: true
       manifest_url:
-        description: "Optional HTTPS URL to an episode manifest JSON (omit to run the minimal smoke manifest; never include tokens in URL)"
+        description: "HTTPS URL to the real episode manifest JSON (required unless smoke_test=true; never include tokens in URL)"
         required: false
         default: ""
+      smoke_test:
+        description: "Run the synthetic 3-second smoke manifest instead of a real production episode"
+        required: false
+        default: false
+        type: boolean
       rig_version:
         description: "Rig compiler version (synfig-rig-v1 default; synfig-rig-v2 opt-in)"
         required: false
@@ -73,6 +78,7 @@ jobs:
         id: manifest
         env:
           MANIFEST_URL: ${{ inputs.manifest_url }}
+          SMOKE_TEST: ${{ inputs.smoke_test }}
           RIG_VERSION: ${{ inputs.rig_version }}
           PIPELINE_ACCESS_TOKEN: ${{ secrets.PIPELINE_ACCESS_TOKEN }}
         run: |
@@ -98,6 +104,10 @@ jobs:
               })().catch((err) => { console.error(err.message); process.exit(1); });
             "
           else
+            if [ "$SMOKE_TEST" != "true" ]; then
+              echo "Production render blocked: manifest_url is required. Set smoke_test=true only for the synthetic smoke run." >&2
+              exit 1
+            fi
             node -e "
               const fs = require('node:fs');
               const rigVersion = process.env.RIG_VERSION === 'synfig-rig-v2' ? 'synfig-rig-v2' : 'synfig-rig-v1';
