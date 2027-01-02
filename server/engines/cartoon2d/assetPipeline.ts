@@ -465,7 +465,7 @@ export class CartoonAssetPipeline {
               modelId: 'krea2_turbo_fp8_scaled',
               task: 'environment_artwork',
               requestId: `env-sg-${identity.slice(0, 28)}`,
-              status: err.code === 'quota_exhausted' ? 'quota_blocked' : 'provider_failed',
+              status: err.code === 'quota_exhausted' ? 'quota_blocked' : 'failed',
               errorMessage: err.message,
             }).catch(() => {});
           }
