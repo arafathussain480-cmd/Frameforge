@@ -36,6 +36,7 @@ import type { ProductionRun } from '../types';
 import { EpisodeProgressTracker } from './EpisodeProgressTracker';
 import { MonetizationPolicyCard } from './MonetizationPolicyCard';
 import { ProductionTimeline } from './ProductionTimeline';
+import { SceneSpeechifyPanel } from './SceneSpeechifyPanel';
 import { StatusText, jobStatusMeta } from './StatusText';
 
 interface ProductionDetailsViewProps {
@@ -1213,6 +1214,8 @@ export function ProductionDetailsView({
                       </div>
                     </div>
                   )}
+
+                  <SceneSpeechifyPanel run={run} />
 
                   {run.assets.voiceAssets && run.assets.voiceAssets.length > 0 && (
                     <div className="overflow-x-auto border border-[#192235] rounded-lg">

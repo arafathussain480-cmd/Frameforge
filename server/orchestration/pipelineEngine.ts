@@ -45,6 +45,13 @@ import {
   defaultCharacterStore,
 } from '../engines/cinematic/characterStore.ts';
 import {
+  SpeechifyError,
+  fetchSpeechifyBanglaVoices,
+  inferCharacterGender,
+  selectBanglaVoiceForGender,
+  synthesizeWithSpeechify,
+} from '../engines/voice/speechifyTts.ts';
+import {
   assembleCinematicEpisode,
   buildShotMovementPlan,
   computeExpectedAssembledDuration,
@@ -2699,6 +2706,132 @@ export class PipelineEngine {
               ? 'No spoken dialogue lines in manifest; music & SFX path preserved'
               : 'No voiceover lines required for cinematic shots';
           await this.deps.store.save(run, 'stage_update');
+          return;
+        }
+
+        if (run.voiceProvider === 'speechify') {
+          const charStore = this.deps.characterStore ?? defaultCharacterStore;
+          const allChars = await charStore.listProfiles(run.ownerUserId, true);
+          const banglaVoices = await fetchSpeechifyBanglaVoices();
+          if (banglaVoices.length === 0) {
+            throw new StageExecutionError(
+              'Speechify returned no Bangla (bn*) voices for this API key.',
+              { transient: true },
+            );
+          }
+
+          const usedVoiceIds = new Set<string>(
+            allChars.map((c) => c.speechifyVoiceId).filter((v): v is string => Boolean(v)),
+          );
+          const assignedBySpeaker = new Map<string, { voiceId: string; speed: number; pitch: number }>();
+          const speechifyAssets: VoiceAssetSummary[] = [];
+
+          for (let i = 0; i < lineRequests.length; i += 1) {
+            const line = lineRequests[i];
+            const lowerSpeaker = line.speakerId.trim().toLowerCase();
+            const lowerName = line.characterName.trim().toLowerCase();
+            const matchedProfile =
+              (line.characterProfileId ? allChars.find((c) => c.id === line.characterProfileId) : undefined) ??
+              allChars.find(
+                (c) =>
+                  c.id.toLowerCase() === lowerSpeaker ||
+                  c.name.trim().toLowerCase() === lowerName ||
+                  c.name.trim().toLowerCase() === lowerSpeaker,
+              );
+
+            let speakerCfg = assignedBySpeaker.get(lowerSpeaker);
+            if (!speakerCfg) {
+              if (matchedProfile?.speechifyVoiceId) {
+                speakerCfg = {
+                  voiceId: matchedProfile.speechifyVoiceId,
+                  speed: matchedProfile.speechifySpeed ?? 0.95,
+                  pitch: matchedProfile.speechifyPitch ?? 0,
+                };
+              } else {
+                const inferredGender = inferCharacterGender({
+                  gender: matchedProfile?.gender,
+                  name: matchedProfile?.name ?? line.characterName,
+                  voiceId: matchedProfile?.voiceId ?? line.requestedVoiceId,
+                  immutableTraits: matchedProfile?.immutableTraits,
+                });
+                const picked = selectBanglaVoiceForGender(
+                  banglaVoices,
+                  inferredGender,
+                  Array.from(usedVoiceIds),
+                );
+                if (!picked) {
+                  throw new StageExecutionError(
+                    `Could not assign a native Bangla voice for speaker "${line.characterName}".`,
+                    { blocked: true },
+                  );
+                }
+                usedVoiceIds.add(picked.id);
+                speakerCfg = {
+                  voiceId: picked.id,
+                  speed: matchedProfile?.speechifySpeed ?? 0.95,
+                  pitch: matchedProfile?.speechifyPitch ?? 0,
+                };
+                if (matchedProfile) {
+                  await charStore.updateVoiceSettings(matchedProfile.id, {
+                    gender: matchedProfile.gender ?? (inferredGender === 'male' ? 'boy' : 'girl'),
+                    speechifyVoiceId: picked.id,
+                    speechifySpeed: speakerCfg.speed,
+                    speechifyPitch: speakerCfg.pitch,
+                  });
+                }
+              }
+              assignedBySpeaker.set(lowerSpeaker, speakerCfg);
+            }
+
+            try {
+              const synth = await synthesizeWithSpeechify({
+                text: line.text,
+                voiceId: speakerCfg.voiceId,
+                speed: speakerCfg.speed,
+                pitch: speakerCfg.pitch,
+              });
+              speechifyAssets.push({
+                lineId: line.lineId,
+                speakerId: line.speakerId,
+                voiceId: synth.voiceId,
+                language: synth.languageUsed,
+                emotion: line.emotionHint ?? 'normal',
+                textPreview: line.text.slice(0, 80),
+                modelUsed: 'speechify-simba-3.5',
+                durationSeconds: Math.max(0.5, Number((synth.audioBuffer.length / 16000).toFixed(2))),
+                cached: synth.cached,
+                status: synth.cached ? 'cached' : 'synthesized',
+              });
+            } catch (err) {
+              const msg = err instanceof SpeechifyError ? err.message : (err instanceof Error ? err.message : 'Speechify synthesis failed.');
+              throw new StageExecutionError(
+                `Speechify Bangla TTS failed for "${line.characterName}": ${msg}`,
+                { transient: err instanceof SpeechifyError ? err.retryable : true },
+              );
+            }
+          }
+
+          await this.deps.store.mutate(
+            runId,
+            (latest) => {
+              latest.assets.voiceAssets = speechifyAssets;
+              const st = latest.stages.find((s) => s.id === 'voice_generation');
+              if (st) {
+                st.progressPercent = 100;
+                st.progressDetail = `${speechifyAssets.length}/${lineRequests.length} Speechify Bangla lines ready`;
+                st.activityMessage = `Ready: ${speechifyAssets.length} Speechify Bangla voice line(s) generated across ${assignedBySpeaker.size} character voice(s)`;
+                st.outputPreview = {
+                  kind: 'audio',
+                  summary: `${speechifyAssets.length} Speechify Bangla MP3 line(s)`,
+                  items: speechifyAssets.slice(0, 4).map((a) => ({
+                    label: `${a.speakerId} (${a.voiceId})`,
+                    value: `${a.language} · ${a.cached ? 'cached' : 'synthesized'}`,
+                  })),
+                };
+              }
+            },
+            'stage_update',
+          );
           return;
         }
 

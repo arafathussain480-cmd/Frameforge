@@ -1,0 +1,1109 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getPool } from '../../db/client.ts';
+
+export const SPEECHIFY_API_BASE = 'https://api.speechify.ai/v1';
+export const SPEECHIFY_MODEL_ID = 'simba-3.5';
+export const SPEECHIFY_PRIMARY_LANGUAGE = 'bn-BD';
+export const SPEECHIFY_FALLBACK_LANGUAGE = 'bn';
+export const SPEECHIFY_MAX_CHUNK_CHARS = 400;
+export const SPEECHIFY_DEFAULT_SPEED = 0.95;
+export const SPEECHIFY_MIN_SPEED = 0.8;
+export const SPEECHIFY_MAX_SPEED = 1.1;
+export const SPEECHIFY_MONTHLY_WARN_CHARS = 300_000;
+export const SPEECHIFY_MONTHLY_LIMIT_CHARS = 330_000;
+export const SPEECHIFY_TEST_PHRASE = 'আসসালামু আলাইকুম, আমি ঢাকা থেকে বলছি।';
+
+export type CharacterGender = 'boy' | 'girl' | 'male' | 'female' | 'neutral';
+
+export interface SpeechifyBanglaVoice {
+  id: string;
+  display_name: string;
+  gender: 'male' | 'female' | 'neutral';
+  locale: string;
+}
+
+export interface SpeechifyUsageStatus {
+  monthUtc: string;
+  charactersUsed: number;
+  warnThreshold: number;
+  hardLimit: number;
+  remainingChars: number;
+  warning: boolean;
+  blocked: boolean;
+  requestCount: number;
+  cacheHitCount: number;
+}
+
+export class SpeechifyError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly retryable: boolean;
+  public readonly usage?: SpeechifyUsageStatus;
+
+  constructor(
+    message: string,
+    options: {
+      statusCode?: number;
+      code?: string;
+      retryable?: boolean;
+      usage?: SpeechifyUsageStatus;
+    } = {},
+  ) {
+    super(message);
+    this.name = 'SpeechifyError';
+    this.statusCode = options.statusCode ?? 502;
+    this.code = options.code ?? 'speechify_error';
+    this.retryable = options.retryable ?? false;
+    this.usage = options.usage;
+  }
+}
+
+export interface SpeechifyServiceOptions {
+  apiKey?: string;
+  fetchFn?: typeof fetch;
+  cacheDir?: string;
+  usageFilePath?: string;
+  usePostgresOverride?: boolean;
+  nowFn?: () => Date;
+}
+
+interface SpeechifyUsageFileState {
+  version: 1;
+  months: Record<
+    string,
+    {
+      charactersUsed: number;
+      requestCount: number;
+      cacheHitCount: number;
+      updatedAt: string;
+    }
+  >;
+}
+
+interface SpeechifyCacheMeta {
+  cacheKey: string;
+  voiceId: string;
+  speed: number;
+  languageUsed: string;
+  charCount: number;
+  audioFileName: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+function isPostgresEnabled(override?: boolean): boolean {
+  if (typeof override === 'boolean') return override;
+  return (
+    (process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() === 'postgres' &&
+    Boolean((process.env.DATABASE_URL ?? '').trim())
+  );
+}
+
+function getSpeechifyApiKey(override?: string): string {
+  const raw = (override ?? process.env.SPEECHIFY_API_KEY ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (
+    raw.length >= 2 &&
+    ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")))
+  ) {
+    return raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
+export function isSpeechifyConfigured(overrideKey?: string): boolean {
+  return getSpeechifyApiKey(overrideKey).length > 0;
+}
+
+function redactSpeechifySecret(message: string, keyOverride?: string): string {
+  let out = String(message ?? '');
+  const key = getSpeechifyApiKey(keyOverride);
+  if (key && key.length >= 6) {
+    out = out.split(key).join('[REDACTED]');
+  }
+  return out.replace(/\bBearer\s+[A-Za-z0-9._-]{12,}/gi, 'Bearer [REDACTED]').slice(0, 320);
+}
+
+export function clampSpeechifySpeed(value: unknown): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? value : SPEECHIFY_DEFAULT_SPEED;
+  return Number(Math.max(SPEECHIFY_MIN_SPEED, Math.min(SPEECHIFY_MAX_SPEED, n)).toFixed(2));
+}
+
+export function clampSpeechifyPitch(value: unknown): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return Number(Math.max(-4, Math.min(4, n)).toFixed(2));
+}
+
+function getDefaultCacheDir(): string {
+  return path.resolve(process.cwd(), 'data', 'speechify-tts-cache');
+}
+
+function getDefaultUsageFilePath(): string {
+  return path.resolve(process.cwd(), 'data', 'speechify-usage.json');
+}
+
+function currentMonthUtc(nowFn?: () => Date): string {
+  const now = nowFn ? nowFn() : new Date();
+  return now.toISOString().slice(0, 7);
+}
+
+function writeAtomic(filePath: string, data: Buffer | string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, filePath);
+  } finally {
+    if (fs.existsSync(tmp)) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+function buildUsageStatus(
+  monthUtc: string,
+  charactersUsed: number,
+  requestCount: number,
+  cacheHitCount: number,
+): SpeechifyUsageStatus {
+  const safeUsed = Math.max(0, Math.round(charactersUsed));
+  return {
+    monthUtc,
+    charactersUsed: safeUsed,
+    warnThreshold: SPEECHIFY_MONTHLY_WARN_CHARS,
+    hardLimit: SPEECHIFY_MONTHLY_LIMIT_CHARS,
+    remainingChars: Math.max(0, SPEECHIFY_MONTHLY_LIMIT_CHARS - safeUsed),
+    warning: safeUsed >= SPEECHIFY_MONTHLY_WARN_CHARS,
+    blocked: safeUsed >= SPEECHIFY_MONTHLY_LIMIT_CHARS,
+    requestCount: Math.max(0, Math.round(requestCount)),
+    cacheHitCount: Math.max(0, Math.round(cacheHitCount)),
+  };
+}
+
+// ------------------------------------------------------------------
+// Bangladeshi Bangla Digits & Text Normalizer
+// ------------------------------------------------------------------
+
+const BN_DIGITS_MAP: Record<string, string> = {
+  '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4',
+  '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9',
+};
+
+const BN_NUMBER_WORDS_0_TO_99: string[] = [
+  'শূন্য', 'এক', 'দুই', 'তিন', 'চার', 'পাঁচ', 'ছয়', 'সাত', 'আট', 'নয়',
+  'দশ', 'এগারো', 'বারো', 'তেরো', 'চৌদ্দ', 'পনেরো', 'ষোলো', 'সতেরো', 'আঠারো', 'উনিশ',
+  'বিশ', 'একুশ', 'বাইশ', 'তেইশ', 'চব্বিশ', 'পঁচিশ', 'ছাব্বিশ', 'সাতাশ', 'আঠাশ', 'ঊনত্রিশ',
+  'ত্রিশ', 'একত্রিশ', 'বত্রিশ', 'তেত্রিশ', 'চৌত্রিশ', 'পঁয়ত্রিশ', 'ছত্রিশ', 'সাঁইত্রিশ', 'আটত্রিশ', 'ঊনচল্লিশ',
+  'চল্লিশ', 'একচল্লিশ', 'বিয়াল্লিশ', 'তেতাল্লিশ', 'চুয়াল্লিশ', 'পঁয়তাল্লিশ', 'ছেচল্লিশ', 'সাতচল্লিশ', 'আটচল্লিশ', 'ঊনপঞ্চাশ',
+  'পঞ্চাশ', 'একান্ন', 'বায়ান্ন', 'তিপ্পান্ন', 'চুয়ান্ন', 'পঞ্চান্ন', 'ছাপ্পান্ন', 'সাতান্ন', 'আটান্ন', 'ঊনষাট',
+  'ষাট', 'একষট্টি', 'বাষট্টি', 'তেষট্টি', 'চৌষট্টি', 'পঁয়ষট্টি', 'ছেষট্টি', 'সাতষট্টি', 'আটষট্টি', 'ঊনসত্তর',
+  'সত্তর', 'একাত্তর', 'বাহাত্তর', 'তিয়াত্তর', 'চুয়াত্তর', 'পঁচাত্তর', 'ছিয়াত্তর', 'সাতাত্তর', 'আটাত্তর', 'ঊনআশি',
+  'আশি', 'একাশি', 'বিরাশি', 'তিরাশি', 'চুরাশি', 'পঁচাশি', 'ছিয়াশি', 'সাতাশি', 'আটাশি', 'ঊননব্বই',
+  'নব্বই', 'একানব্বই', 'বিরানব্বই', 'তিরানব্বই', 'চুরানব্বই', 'পঁচানব্বই', 'ছিয়ানব্বই', 'সাতানব্বই', 'আটানব্বই', 'নিরানব্বই',
+];
+
+function integerToBanglaWords(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return String(n);
+  const intVal = Math.floor(n);
+  if (intVal < 100) return BN_NUMBER_WORDS_0_TO_99[intVal];
+  if (intVal < 1000) {
+    const hundreds = Math.floor(intVal / 100);
+    const rem = intVal % 100;
+    const prefix = `${BN_NUMBER_WORDS_0_TO_99[hundreds]}শো`;
+    return rem === 0 ? prefix : `${prefix} ${BN_NUMBER_WORDS_0_TO_99[rem]}`;
+  }
+  if (intVal < 100_000) {
+    const thousands = Math.floor(intVal / 1000);
+    const rem = intVal % 1000;
+    const prefix = `${integerToBanglaWords(thousands)} হাজার`;
+    return rem === 0 ? prefix : `${prefix} ${integerToBanglaWords(rem)}`;
+  }
+  if (intVal < 10_000_000) {
+    const lakhs = Math.floor(intVal / 100_000);
+    const rem = intVal % 100_000;
+    const prefix = `${integerToBanglaWords(lakhs)} লাখ`;
+    return rem === 0 ? prefix : `${prefix} ${integerToBanglaWords(rem)}`;
+  }
+  if (intVal <= 999_999_999) {
+    const crores = Math.floor(intVal / 10_000_000);
+    const rem = intVal % 10_000_000;
+    const prefix = `${integerToBanglaWords(crores)} কোটি`;
+    return rem === 0 ? prefix : `${prefix} ${integerToBanglaWords(rem)}`;
+  }
+  // Very long numbers (e.g. phone IDs): read digit by digit
+  return String(intVal)
+    .split('')
+    .map((d) => BN_NUMBER_WORDS_0_TO_99[Number(d)] ?? d)
+    .join(' ');
+}
+
+function convertDigitsToBanglaWords(text: string): string {
+  return text.replace(/[০-৯0-9]+(?:\.[০-৯0-9]+)?/g, (raw) => {
+    const ascii = raw.replace(/[০-৯]/g, (d) => BN_DIGITS_MAP[d] ?? d);
+    if (ascii.includes('.')) {
+      const [intPart, fracPart] = ascii.split('.');
+      const fracWords = fracPart
+        .split('')
+        .map((d) => BN_NUMBER_WORDS_0_TO_99[Number(d)] ?? d)
+        .join(' ');
+      if (intPart.length > 9) {
+        const intWords = intPart
+          .split('')
+          .map((d) => BN_NUMBER_WORDS_0_TO_99[Number(d)] ?? d)
+          .join(' ');
+        return `${intWords} দশমিক ${fracWords}`;
+      }
+      return `${integerToBanglaWords(Number(intPart))} দশমিক ${fracWords}`;
+    }
+    if (ascii.length > 9 || (ascii.length > 1 && ascii.startsWith('0'))) {
+      return ascii
+        .split('')
+        .map((d) => BN_NUMBER_WORDS_0_TO_99[Number(d)] ?? d)
+        .join(' ');
+    }
+    return integerToBanglaWords(Number(ascii));
+  });
+}
+
+/**
+ * Normalizes formal/West-Bengal Bangla phrasing & digits into natural Bangladeshi Bangla
+ * before sending text to Speechify TTS.
+ */
+export function normalizeBangladeshiBangla(input: string): string {
+  let out = String(input ?? '').replace(/\s+/g, ' ').trim();
+  if (!out) return '';
+
+  // Convert digits first so e.g. "৩টি" becomes "তিনটি" and then normalizes to "তিনটা"
+  out = convertDigitsToBanglaWords(out);
+
+  // Specific requested colloquial Bangladeshi Bangla replacements using Bangla boundaries
+  const bnBoundaryBefore = '(?<![\\u0980-\\u09FF])';
+  const bnBoundaryAfter = '(?![\\u0980-\\u09FF])';
+
+  const replacements: Array<[RegExp, string]> = [
+    // জল → পানি (with common inflections while avoiding compounds like জলবায়ু/জলছবি)
+    [new RegExp(`${bnBoundaryBefore}জলের${bnBoundaryAfter}`, 'g'), 'পানির'],
+    [new RegExp(`${bnBoundaryBefore}জলে${bnBoundaryAfter}`, 'g'), 'পানিতে'],
+    [new RegExp(`${bnBoundaryBefore}জলটা${bnBoundaryAfter}`, 'g'), 'পানিটা'],
+    [new RegExp(`${bnBoundaryBefore}জলটি${bnBoundaryAfter}`, 'g'), 'পানিটা'],
+    [new RegExp(`${bnBoundaryBefore}জলও${bnBoundaryAfter}`, 'g'), 'পানিও'],
+    [new RegExp(`${bnBoundaryBefore}জল${bnBoundaryAfter}`, 'g'), 'পানি'],
+    // তিনটি → তিনটা
+    [new RegExp(`${bnBoundaryBefore}তিনটি${bnBoundaryAfter}`, 'g'), 'তিনটা'],
+    // যাব → যাবো (preserve যাবো/যাবেন)
+    [new RegExp(`${bnBoundaryBefore}যাব${bnBoundaryAfter}`, 'g'), 'যাবো'],
+    // খাব → খাবো (preserve খাবো/খাবার/খাবেন)
+    [new RegExp(`${bnBoundaryBefore}খাব${bnBoundaryAfter}`, 'g'), 'খাবো'],
+  ];
+
+  for (const [pattern, replacement] of replacements) {
+    out = out.replace(pattern, replacement);
+  }
+
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+// ------------------------------------------------------------------
+// Sentence-Boundary Chunking (max 400 chars at । ? ! boundaries)
+// ------------------------------------------------------------------
+
+export function splitBanglaTextIntoChunks(
+  text: string,
+  maxChars = SPEECHIFY_MAX_CHUNK_CHARS,
+): string[] {
+  const cleaned = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  const limit = Math.max(20, Math.floor(maxChars));
+  if (cleaned.length <= limit) return [cleaned];
+
+  // Split preserving sentence terminators ।, ?, !
+  const rawSentences = cleaned.match(/[^।?!]+[।?!]*|[।?!]+/g) ?? [cleaned];
+  const sentences = rawSentences.map((s) => s.trim()).filter(Boolean);
+
+  const chunks: string[] = [];
+  let current = '';
+
+  const flushLongSegment = (segment: string) => {
+    let remaining = segment.trim();
+    while (remaining.length > limit) {
+      let splitIdx = remaining.lastIndexOf('।', limit);
+      if (splitIdx < limit * 0.35) splitIdx = remaining.lastIndexOf(',', limit);
+      if (splitIdx < limit * 0.35) splitIdx = remaining.lastIndexOf(';', limit);
+      if (splitIdx < limit * 0.35) splitIdx = remaining.lastIndexOf(' ', limit);
+      if (splitIdx <= 0) splitIdx = limit;
+      const part = remaining.slice(0, splitIdx).trim();
+      if (part) chunks.push(part);
+      remaining = remaining.slice(splitIdx).trim();
+    }
+    if (remaining) {
+      current = remaining;
+    }
+  };
+
+  for (const sentence of sentences) {
+    if (!current) {
+      if (sentence.length <= limit) {
+        current = sentence;
+      } else {
+        flushLongSegment(sentence);
+      }
+      continue;
+    }
+
+    const candidate = `${current} ${sentence}`;
+    if (candidate.length <= limit) {
+      current = candidate;
+    } else {
+      chunks.push(current);
+      current = '';
+      if (sentence.length <= limit) {
+        current = sentence;
+      } else {
+        flushLongSegment(sentence);
+      }
+    }
+  }
+
+  if (current) {
+    chunks.push(current);
+  }
+
+  return chunks;
+}
+
+// ------------------------------------------------------------------
+// MP3 Buffer Concatenation (strips duplicate ID3v2 headers on chunks 2+)
+// ------------------------------------------------------------------
+
+function stripLeadingId3v2(buffer: Buffer): Buffer {
+  if (
+    buffer.length >= 10 &&
+    buffer[0] === 0x49 && // I
+    buffer[1] === 0x44 && // D
+    buffer[2] === 0x33    // 3
+  ) {
+    const tagSize =
+      ((buffer[6] & 0x7f) << 21) |
+      ((buffer[7] & 0x7f) << 14) |
+      ((buffer[8] & 0x7f) << 7) |
+      (buffer[9] & 0x7f);
+    const totalSkip = 10 + tagSize;
+    if (totalSkip < buffer.length) {
+      return buffer.subarray(totalSkip);
+    }
+  }
+  return buffer;
+}
+
+export function concatenateMp3Buffers(buffers: Buffer[]): Buffer {
+  if (buffers.length === 0) return Buffer.alloc(0);
+  if (buffers.length === 1) return buffers[0];
+  const normalized = buffers.map((b, idx) => (idx === 0 ? b : stripLeadingId3v2(b)));
+  return Buffer.concat(normalized);
+}
+
+// ------------------------------------------------------------------
+// Cache Key (hash of text + voiceId + speed)
+// ------------------------------------------------------------------
+
+export function computeSpeechifyCacheKey(
+  normalizedText: string,
+  voiceId: string,
+  speed: number,
+): string {
+  const clamped = clampSpeechifySpeed(speed).toFixed(2);
+  return crypto
+    .createHash('sha256')
+    .update(`${normalizedText.trim()}\0${voiceId.trim()}\0${clamped}`, 'utf-8')
+    .digest('hex');
+}
+
+// ------------------------------------------------------------------
+// Character Gender Inference & Distinct Bangla Voice Auto-Assignment
+// ------------------------------------------------------------------
+
+const MALE_KEYWORDS = [
+  'boy', 'male', 'man', 'men', 'father', 'dad', 'brother', 'son', 'uncle', 'grandfather', 'grandpa', 'king', 'prince', 'hero', 'guy', 'mr.', 'mr ',
+  'ছেলে', 'বালক', 'পুরুষ', 'বাবা', 'ভাই', 'দাদা', 'নানা', 'চাচা', 'মামা', 'রাজা', 'রাজপুত্র',
+  'রহিম', 'করিম', 'রাফি', 'আরিফ', 'তামিম', 'সাজিদ', 'হাসান', 'আহমেদ', 'রাকিব', 'সাকিব', 'নাবিল', 'ইমরান', 'ফাহিম', 'তানভীর', 'রাহুল', 'অর্জুন', 'রনি', 'জয়',
+];
+
+const FEMALE_KEYWORDS = [
+  'girl', 'female', 'woman', 'women', 'mother', 'mom', 'sister', 'daughter', 'aunt', 'grandmother', 'grandma', 'queen', 'princess', 'heroine', 'lady', 'ms.', 'mrs.',
+  'মেয়ে', 'মেয়ে', 'বালিকা', 'মহিলা', 'নারী', 'মা', 'বোন', 'আপু', 'দাদি', 'নানি', 'খালা', 'ফুফু', 'রানি', 'রাজকন্যা',
+  'মিতু', 'মীনা', 'সুমি', 'তানিয়া', 'নুসরাত', 'ফাতিমা', 'সাদিয়া', 'আয়েশা', 'রিনা', 'টিনা', 'রিয়া', 'প্রিয়া', 'মায়া', 'তিশা', 'আনামিকা', 'নাদিয়া', 'জারা', 'লিজা',
+];
+
+export function inferCharacterGender(character: {
+  gender?: string | null;
+  name?: string | null;
+  voiceId?: string | null;
+  immutableTraits?: {
+    canonicalAppearance?: string;
+    ageAppearance?: string;
+    visualFeatures?: string;
+    fixedClothing?: string;
+    facialStructure?: string;
+    hairstyle?: string;
+  } | null;
+}): 'male' | 'female' {
+  const explicit = (character.gender ?? '').trim().toLowerCase();
+  if (explicit === 'boy' || explicit === 'male') return 'male';
+  if (explicit === 'girl' || explicit === 'female') return 'female';
+
+  const haystack = [
+    character.name ?? '',
+    character.immutableTraits?.canonicalAppearance ?? '',
+    character.immutableTraits?.ageAppearance ?? '',
+    character.immutableTraits?.visualFeatures ?? '',
+    character.immutableTraits?.fixedClothing ?? '',
+    character.immutableTraits?.facialStructure ?? '',
+    character.immutableTraits?.hairstyle ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  let femaleScore = 0;
+  let maleScore = 0;
+  for (const kw of FEMALE_KEYWORDS) {
+    if (haystack.includes(kw)) femaleScore += 1;
+  }
+  for (const kw of MALE_KEYWORDS) {
+    if (haystack.includes(kw)) maleScore += 1;
+  }
+
+  if (femaleScore > maleScore) return 'female';
+  if (maleScore > femaleScore) return 'male';
+
+  // Tie-breaker: existing Gemini voiceId convention in FrameForge
+  const legacy = (character.voiceId ?? '').trim();
+  if (legacy === 'Puck' || legacy === 'Charon' || legacy === 'Fenrir') return 'male';
+  if (legacy === 'Kore' || legacy === 'Zephyr') return 'female';
+  return 'female';
+}
+
+export function selectBanglaVoiceForGender(
+  voices: SpeechifyBanglaVoice[],
+  targetGender: 'male' | 'female',
+  avoidVoiceIds: string[] = [],
+): SpeechifyBanglaVoice | null {
+  if (voices.length === 0) return null;
+  const avoid = new Set(avoidVoiceIds.map((v) => v.trim()).filter(Boolean));
+  const matching = voices.filter((v) => v.gender === targetGender);
+  const matchingBd = matching.filter((v) => v.locale.toLowerCase().startsWith('bn-bd'));
+
+  const pick = (pool: SpeechifyBanglaVoice[]) =>
+    pool.find((v) => !avoid.has(v.id)) ?? pool[0] ?? null;
+
+  return (
+    pick(matchingBd) ??
+    pick(matching) ??
+    pick(voices.filter((v) => v.locale.toLowerCase().startsWith('bn-bd'))) ??
+    pick(voices)
+  );
+}
+
+// ------------------------------------------------------------------
+// Usage Guard Persistence (Postgres + File fallback)
+// ------------------------------------------------------------------
+
+let usageFileMutex: Promise<void> = Promise.resolve();
+function withUsageFileLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = usageFileMutex.then(fn, fn);
+  usageFileMutex = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+function loadUsageFile(filePath: string): SpeechifyUsageFileState {
+  if (!fs.existsSync(filePath)) {
+    return { version: 1, months: {} };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Partial<SpeechifyUsageFileState>;
+    return {
+      version: 1,
+      months: parsed.months && typeof parsed.months === 'object' ? parsed.months : {},
+    };
+  } catch {
+    return { version: 1, months: {} };
+  }
+}
+
+export async function getSpeechifyUsageStatus(
+  options: Pick<SpeechifyServiceOptions, 'usageFilePath' | 'usePostgresOverride' | 'nowFn'> = {},
+): Promise<SpeechifyUsageStatus> {
+  const monthUtc = currentMonthUtc(options.nowFn);
+  if (isPostgresEnabled(options.usePostgresOverride)) {
+    const pool = getPool();
+    const res = await pool.query<{
+      characters_used: string | number;
+      request_count: string | number;
+      cache_hit_count: string | number;
+    }>(
+      'SELECT characters_used, request_count, cache_hit_count FROM speechify_usage_monthly WHERE month_utc = $1',
+      [monthUtc],
+    );
+    const row = res.rows[0];
+    return buildUsageStatus(
+      monthUtc,
+      Number(row?.characters_used ?? 0),
+      Number(row?.request_count ?? 0),
+      Number(row?.cache_hit_count ?? 0),
+    );
+  }
+
+  const filePath = options.usageFilePath ?? getDefaultUsageFilePath();
+  return withUsageFileLock(() => {
+    const state = loadUsageFile(filePath);
+    const entry = state.months[monthUtc];
+    return buildUsageStatus(
+      monthUtc,
+      entry?.charactersUsed ?? 0,
+      entry?.requestCount ?? 0,
+      entry?.cacheHitCount ?? 0,
+    );
+  });
+}
+
+async function recordSpeechifyUsageDelta(
+  delta: { charactersAdded: number; requestsAdded: number; cacheHitsAdded: number },
+  options: Pick<SpeechifyServiceOptions, 'usageFilePath' | 'usePostgresOverride' | 'nowFn'> = {},
+): Promise<SpeechifyUsageStatus> {
+  const monthUtc = currentMonthUtc(options.nowFn);
+  const nowIso = (options.nowFn ? options.nowFn() : new Date()).toISOString();
+
+  if (isPostgresEnabled(options.usePostgresOverride)) {
+    const pool = getPool();
+    const res = await pool.query<{
+      characters_used: string | number;
+      request_count: string | number;
+      cache_hit_count: string | number;
+    }>(
+      `INSERT INTO speechify_usage_monthly (month_utc, characters_used, request_count, cache_hit_count, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (month_utc) DO UPDATE SET
+         characters_used = speechify_usage_monthly.characters_used + EXCLUDED.characters_used,
+         request_count = speechify_usage_monthly.request_count + EXCLUDED.request_count,
+         cache_hit_count = speechify_usage_monthly.cache_hit_count + EXCLUDED.cache_hit_count,
+         updated_at = EXCLUDED.updated_at
+       RETURNING characters_used, request_count, cache_hit_count`,
+      [monthUtc, delta.charactersAdded, delta.requestsAdded, delta.cacheHitsAdded, nowIso],
+    );
+    const row = res.rows[0];
+    return buildUsageStatus(
+      monthUtc,
+      Number(row?.characters_used ?? 0),
+      Number(row?.request_count ?? 0),
+      Number(row?.cache_hit_count ?? 0),
+    );
+  }
+
+  const filePath = options.usageFilePath ?? getDefaultUsageFilePath();
+  return withUsageFileLock(() => {
+    const state = loadUsageFile(filePath);
+    const prev = state.months[monthUtc] ?? {
+      charactersUsed: 0,
+      requestCount: 0,
+      cacheHitCount: 0,
+      updatedAt: nowIso,
+    };
+    const next = {
+      charactersUsed: prev.charactersUsed + delta.charactersAdded,
+      requestCount: prev.requestCount + delta.requestsAdded,
+      cacheHitCount: prev.cacheHitCount + delta.cacheHitsAdded,
+      updatedAt: nowIso,
+    };
+    state.months[monthUtc] = next;
+    writeAtomic(filePath, JSON.stringify(state, null, 2));
+    return buildUsageStatus(monthUtc, next.charactersUsed, next.requestCount, next.cacheHitCount);
+  });
+}
+
+// ------------------------------------------------------------------
+// Audio Cache (disk MP3 + optional Postgres metadata)
+// ------------------------------------------------------------------
+
+function resolveCachePaths(cacheDir: string, cacheKey: string): { mp3Path: string; metaPath: string } {
+  if (!/^[a-f0-9]{64}$/.test(cacheKey)) {
+    throw new SpeechifyError('Invalid TTS cache key.', { statusCode: 400, code: 'invalid_cache_key' });
+  }
+  const baseDir = path.resolve(cacheDir);
+  const mp3Path = path.resolve(baseDir, `${cacheKey}.mp3`);
+  const metaPath = path.resolve(baseDir, `${cacheKey}.json`);
+  if (!mp3Path.startsWith(baseDir + path.sep) || !metaPath.startsWith(baseDir + path.sep)) {
+    throw new SpeechifyError('Invalid cache path.', { statusCode: 400, code: 'invalid_cache_path' });
+  }
+  return { mp3Path, metaPath };
+}
+
+async function readCachedAudio(
+  cacheKey: string,
+  options: Pick<SpeechifyServiceOptions, 'cacheDir' | 'usePostgresOverride'> = {},
+): Promise<{ audioBuffer: Buffer; meta: SpeechifyCacheMeta } | null> {
+  const cacheDir = options.cacheDir ?? getDefaultCacheDir();
+  const { mp3Path, metaPath } = resolveCachePaths(cacheDir, cacheKey);
+  if (!fs.existsSync(mp3Path)) return null;
+  const audioBuffer = fs.readFileSync(mp3Path);
+  if (audioBuffer.length === 0) return null;
+
+  let meta: SpeechifyCacheMeta | null = null;
+  if (fs.existsSync(metaPath)) {
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as SpeechifyCacheMeta;
+    } catch {
+      meta = null;
+    }
+  }
+
+  if (isPostgresEnabled(options.usePostgresOverride)) {
+    try {
+      const pool = getPool();
+      await pool.query('UPDATE speechify_tts_cache SET last_used_at = now() WHERE cache_key = $1', [cacheKey]);
+    } catch {
+      // Non-fatal metadata touch
+    }
+  }
+
+  return {
+    audioBuffer,
+    meta: meta ?? {
+      cacheKey,
+      voiceId: 'unknown',
+      speed: SPEECHIFY_DEFAULT_SPEED,
+      languageUsed: SPEECHIFY_PRIMARY_LANGUAGE,
+      charCount: 0,
+      audioFileName: path.basename(mp3Path),
+      sizeBytes: audioBuffer.length,
+      createdAt: new Date().toISOString(),
+    },
+  };
+}
+
+async function writeCachedAudio(
+  cacheKey: string,
+  audioBuffer: Buffer,
+  meta: Omit<SpeechifyCacheMeta, 'audioFileName' | 'sizeBytes' | 'createdAt'>,
+  options: Pick<SpeechifyServiceOptions, 'cacheDir' | 'usePostgresOverride'> = {},
+): Promise<void> {
+  const cacheDir = options.cacheDir ?? getDefaultCacheDir();
+  const { mp3Path, metaPath } = resolveCachePaths(cacheDir, cacheKey);
+  const fullMeta: SpeechifyCacheMeta = {
+    ...meta,
+    audioFileName: path.basename(mp3Path),
+    sizeBytes: audioBuffer.length,
+    createdAt: new Date().toISOString(),
+  };
+  writeAtomic(mp3Path, audioBuffer);
+  writeAtomic(metaPath, JSON.stringify(fullMeta, null, 2));
+
+  if (isPostgresEnabled(options.usePostgresOverride)) {
+    try {
+      const pool = getPool();
+      await pool.query(
+        `INSERT INTO speechify_tts_cache (
+           cache_key, voice_id, speed, language_used, char_count, audio_file_name, size_bytes, created_at, last_used_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,now(),now())
+         ON CONFLICT (cache_key) DO UPDATE SET last_used_at = now()`,
+        [
+          fullMeta.cacheKey,
+          fullMeta.voiceId,
+          fullMeta.speed,
+          fullMeta.languageUsed,
+          fullMeta.charCount,
+          fullMeta.audioFileName,
+          fullMeta.sizeBytes,
+        ],
+      );
+    } catch {
+      // Cache metadata table write failure should not discard valid generated MP3
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Speechify HTTP Client
+// ------------------------------------------------------------------
+
+function normalizeVoiceGender(raw: unknown): 'male' | 'female' | 'neutral' {
+  const g = String(raw ?? '').trim().toLowerCase();
+  if (g === 'male' || g === 'm' || g === 'boy' || g === 'man') return 'male';
+  if (g === 'female' || g === 'f' || g === 'girl' || g === 'woman') return 'female';
+  return 'neutral';
+}
+
+function extractBanglaLocale(voice: Record<string, unknown>): string | null {
+  const direct = String(voice.locale ?? voice.language ?? '').trim();
+  if (direct.toLowerCase().startsWith('bn')) return direct;
+
+  if (Array.isArray(voice.models)) {
+    for (const model of voice.models) {
+      if (!model || typeof model !== 'object') continue;
+      const languages = (model as Record<string, unknown>).languages;
+      if (!Array.isArray(languages)) continue;
+      for (const lang of languages) {
+        if (!lang || typeof lang !== 'object') continue;
+        const loc = String((lang as Record<string, unknown>).locale ?? '').trim();
+        if (loc.toLowerCase().startsWith('bn')) return loc;
+      }
+    }
+  }
+  return null;
+}
+
+export async function fetchSpeechifyVoicesForLanguage(
+  languagePrefix = 'bn',
+  options: SpeechifyServiceOptions = {},
+): Promise<SpeechifyBanglaVoice[]> {
+  const apiKey = getSpeechifyApiKey(options.apiKey);
+  if (!apiKey) {
+    throw new SpeechifyError(
+      'SPEECHIFY_API_KEY is not configured on the server. Add it in Render environment variables to enable native voices.',
+      { statusCode: 503, code: 'speechify_not_configured', retryable: false },
+    );
+  }
+
+  const fetchImpl = options.fetchFn ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(`${SPEECHIFY_API_BASE}/voices`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    throw new SpeechifyError(
+      `Could not reach Speechify voice service: ${redactSpeechifySecret(err instanceof Error ? err.message : 'Network error', options.apiKey)}`,
+      { statusCode: 502, code: 'speechify_network_error', retryable: true },
+    );
+  }
+
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => '');
+    throw new SpeechifyError(
+      `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(bodyText || response.statusText, options.apiKey)}`,
+      {
+        statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
+        code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
+        retryable: response.status >= 500 || response.status === 429,
+      },
+    );
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
+      statusCode: 502,
+      code: 'speechify_invalid_response',
+      retryable: true,
+    });
+  }
+
+  const rawList = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray((payload as Record<string, unknown>).voices)
+      ? ((payload as Record<string, unknown>).voices as unknown[])
+      : [];
+
+  const targetLang = String(languagePrefix ?? 'bn').trim().toLowerCase().split('-')[0] || 'bn';
+  const preferredLocale = String(languagePrefix ?? 'bn-BD').trim().toLowerCase();
+
+  const extractMatchingLocale = (voice: Record<string, unknown>): string | null => {
+    const direct = String(voice.locale ?? voice.language ?? '').trim();
+    if (direct.toLowerCase().startsWith(targetLang)) return direct;
+    if (Array.isArray(voice.models)) {
+      for (const model of voice.models) {
+        if (!model || typeof model !== 'object') continue;
+        const languages = (model as Record<string, unknown>).languages;
+        if (!Array.isArray(languages)) continue;
+        for (const lang of languages) {
+          if (!lang || typeof lang !== 'object') continue;
+          const loc = String((lang as Record<string, unknown>).locale ?? '').trim();
+          if (loc.toLowerCase().startsWith(targetLang)) return loc;
+        }
+      }
+    }
+    return null;
+  };
+
+  const voices: SpeechifyBanglaVoice[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const locale = targetLang === 'bn' ? extractBanglaLocale(rec) : extractMatchingLocale(rec);
+    if (!locale) continue;
+    const id = String(rec.id ?? '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    voices.push({
+      id,
+      display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
+      gender: normalizeVoiceGender(rec.gender),
+      locale,
+    });
+  }
+
+  return voices.sort((a, b) => {
+    const aExact = a.locale.toLowerCase() === preferredLocale || (targetLang === 'bn' && a.locale.toLowerCase().startsWith('bn-bd')) ? 0 : 1;
+    const bExact = b.locale.toLowerCase() === preferredLocale || (targetLang === 'bn' && b.locale.toLowerCase().startsWith('bn-bd')) ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    if (a.gender !== b.gender) return a.gender.localeCompare(b.gender);
+    return a.display_name.localeCompare(b.display_name);
+  });
+}
+
+export async function fetchSpeechifyBanglaVoices(
+  options: SpeechifyServiceOptions = {},
+): Promise<SpeechifyBanglaVoice[]> {
+  return fetchSpeechifyVoicesForLanguage('bn-BD', options);
+}
+
+async function callSpeechifySpeechChunk(params: {
+  chunk: string;
+  voiceId: string;
+  language: string;
+  apiKey: string;
+  fetchImpl: typeof fetch;
+}): Promise<Buffer> {
+  const response = await params.fetchImpl(`${SPEECHIFY_API_BASE}/audio/speech`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, audio/mpeg',
+    },
+    body: JSON.stringify({
+      input: params.chunk,
+      voice_id: params.voiceId,
+      audio_format: 'mp3',
+      language: params.language,
+      model: SPEECHIFY_MODEL_ID,
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => '');
+    throw new SpeechifyError(
+      `Speechify speech synthesis failed (HTTP ${response.status}, language=${params.language}): ${redactSpeechifySecret(bodyText || response.statusText, params.apiKey)}`,
+      {
+        statusCode: response.status >= 400 && response.status < 500 ? (response.status === 401 || response.status === 403 ? 502 : response.status) : 502,
+        code: response.status === 429 ? 'speechify_rate_limited' : response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
+        retryable: response.status >= 500 || response.status === 429,
+      },
+    );
+  }
+
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  if (contentType.includes('audio/')) {
+    const ab = await response.arrayBuffer();
+    const buf = Buffer.from(ab);
+    if (buf.length === 0) {
+      throw new SpeechifyError('Speechify returned empty audio bytes.', {
+        statusCode: 502,
+        code: 'speechify_empty_audio',
+        retryable: true,
+      });
+    }
+    return buf;
+  }
+
+  const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  const audioData = typeof json?.audio_data === 'string' ? json.audio_data.trim() : '';
+  if (!audioData) {
+    throw new SpeechifyError('Speechify response did not include audio_data.', {
+      statusCode: 502,
+      code: 'speechify_invalid_audio_response',
+      retryable: true,
+    });
+  }
+  const buf = Buffer.from(audioData, 'base64');
+  if (buf.length === 0) {
+    throw new SpeechifyError('Speechify returned empty base64 audio.', {
+      statusCode: 502,
+      code: 'speechify_empty_audio',
+      retryable: true,
+    });
+  }
+  return buf;
+}
+
+export interface SynthesizeSpeechifyResult {
+  audioBuffer: Buffer;
+  contentType: 'audio/mpeg';
+  cached: boolean;
+  voiceId: string;
+  speed: number;
+  pitch: number;
+  languageUsed: string;
+  chunkCount: number;
+  normalizedText: string;
+  cacheKey: string;
+  usage: SpeechifyUsageStatus;
+}
+
+export async function synthesizeWithSpeechify(
+  input: {
+    text: string;
+    voiceId: string;
+    speed?: number;
+    pitch?: number;
+  },
+  options: SpeechifyServiceOptions = {},
+): Promise<SynthesizeSpeechifyResult> {
+  const voiceId = String(input.voiceId ?? '').trim();
+  if (!voiceId) {
+    throw new SpeechifyError('A Bangla voiceId is required for synthesis.', {
+      statusCode: 400,
+      code: 'missing_voice_id',
+      retryable: false,
+    });
+  }
+
+  const normalizedText = normalizeBangladeshiBangla(input.text);
+  if (!normalizedText) {
+    throw new SpeechifyError('Dialogue text cannot be empty.', {
+      statusCode: 400,
+      code: 'empty_text',
+      retryable: false,
+    });
+  }
+
+  const speed = clampSpeechifySpeed(input.speed);
+  const pitch = clampSpeechifyPitch(input.pitch);
+  const cacheKey = computeSpeechifyCacheKey(normalizedText, voiceId, speed);
+
+  // 1. Check cache before checking API key or incrementing usage
+  const cached = await readCachedAudio(cacheKey, options);
+  if (cached) {
+    const usage = await recordSpeechifyUsageDelta(
+      { charactersAdded: 0, requestsAdded: 0, cacheHitsAdded: 1 },
+      options,
+    );
+    return {
+      audioBuffer: cached.audioBuffer,
+      contentType: 'audio/mpeg',
+      cached: true,
+      voiceId,
+      speed,
+      pitch,
+      languageUsed: cached.meta.languageUsed || SPEECHIFY_PRIMARY_LANGUAGE,
+      chunkCount: Math.max(1, splitBanglaTextIntoChunks(normalizedText, SPEECHIFY_MAX_CHUNK_CHARS).length),
+      normalizedText,
+      cacheKey,
+      usage,
+    };
+  }
+
+  // 2. Verify Speechify API key is configured server-side
+  const apiKey = getSpeechifyApiKey(options.apiKey);
+  if (!apiKey) {
+    throw new SpeechifyError(
+      'SPEECHIFY_API_KEY is not configured on the server. Add it in Render environment variables and retry.',
+      { statusCode: 503, code: 'speechify_not_configured', retryable: false },
+    );
+  }
+
+  // 3. Enforce monthly character usage guard (warn at 300k, block at 330k)
+  const currentUsage = await getSpeechifyUsageStatus(options);
+  const charCount = normalizedText.length;
+  if (currentUsage.charactersUsed >= SPEECHIFY_MONTHLY_LIMIT_CHARS || currentUsage.charactersUsed + charCount > SPEECHIFY_MONTHLY_LIMIT_CHARS) {
+    throw new SpeechifyError(
+      `Speechify monthly limit reached (${currentUsage.charactersUsed.toLocaleString()} / ${SPEECHIFY_MONTHLY_LIMIT_CHARS.toLocaleString()} characters). Generation is blocked until next UTC month.`,
+      {
+        statusCode: 429,
+        code: 'speechify_monthly_limit_exceeded',
+        retryable: false,
+        usage: { ...currentUsage, blocked: true, warning: true },
+      },
+    );
+  }
+
+  // 4. Split text into <=400-char chunks at । ? ! boundaries
+  const chunks = splitBanglaTextIntoChunks(normalizedText, SPEECHIFY_MAX_CHUNK_CHARS);
+  const fetchImpl = options.fetchFn ?? fetch;
+  const audioChunks: Buffer[] = [];
+  let languageUsed = SPEECHIFY_PRIMARY_LANGUAGE;
+
+  for (const chunk of chunks) {
+    let chunkBuf: Buffer;
+    try {
+      chunkBuf = await callSpeechifySpeechChunk({
+        chunk,
+        voiceId,
+        language: SPEECHIFY_PRIMARY_LANGUAGE,
+        apiKey,
+        fetchImpl,
+      });
+      languageUsed = SPEECHIFY_PRIMARY_LANGUAGE;
+    } catch (firstErr) {
+      // Retry ONCE with fallback language "bn" when "bn-BD" returns an error
+      try {
+        chunkBuf = await callSpeechifySpeechChunk({
+          chunk,
+          voiceId,
+          language: SPEECHIFY_FALLBACK_LANGUAGE,
+          apiKey,
+          fetchImpl,
+        });
+        languageUsed = SPEECHIFY_FALLBACK_LANGUAGE;
+      } catch (fallbackErr) {
+        if (fallbackErr instanceof SpeechifyError) throw fallbackErr;
+        throw firstErr instanceof SpeechifyError
+          ? firstErr
+          : new SpeechifyError(
+              `Speechify synthesis failed: ${redactSpeechifySecret(fallbackErr instanceof Error ? fallbackErr.message : 'Unknown error', options.apiKey)}`,
+              { statusCode: 502, code: 'speechify_upstream_error', retryable: true },
+            );
+      }
+    }
+    audioChunks.push(chunkBuf);
+  }
+
+  const joined = concatenateMp3Buffers(audioChunks);
+
+  // 5. Persist cache + record monthly character usage
+  await writeCachedAudio(
+    cacheKey,
+    joined,
+    {
+      cacheKey,
+      voiceId,
+      speed,
+      languageUsed,
+      charCount,
+    },
+    options,
+  );
+  const usage = await recordSpeechifyUsageDelta(
+    { charactersAdded: charCount, requestsAdded: chunks.length, cacheHitsAdded: 0 },
+    options,
+  );
+
+  return {
+    audioBuffer: joined,
+    contentType: 'audio/mpeg',
+    cached: false,
+    voiceId,
+    speed,
+    pitch,
+    languageUsed,
+    chunkCount: chunks.length,
+    normalizedText,
+    cacheKey,
+    usage,
+  };
+}

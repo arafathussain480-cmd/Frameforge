@@ -1,6 +1,8 @@
 import type {
+  CharacterGender,
   CharacterImmutableTraits,
   CharacterProfile,
+  CharacterRole,
   CinematicCapabilityReport,
   CinematicProviderId,
   CostProtectionSettings,
@@ -8,6 +10,8 @@ import type {
   FluxProviderConfigStatus,
   ImageQuotaSettings,
   ImageUsageSummary,
+  SpeechifyBanglaVoice,
+  SpeechifyUsageStatus,
   JobActionType,
   PipelinePublishConfig,
   ProductionMode,
@@ -564,12 +568,96 @@ export const api = {
     name: string;
     styleMode: 'realistic_cinematic' | '2d_cartoon';
     voiceId?: CharacterProfile['voiceId'];
+    gender?: CharacterGender | null;
+    role?: CharacterRole | null;
+    storyTopic?: string | null;
+    language?: string | null;
+    autoCast?: boolean;
+    speechifyVoiceId?: string | null;
+    speechifySpeed?: number;
+    speechifyPitch?: number;
     immutableTraits: Partial<CharacterImmutableTraits>;
   }) =>
     requestJson<{ character: CharacterProfile }>('/api/characters', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateCharacterVoice: (
+    characterId: string,
+    payload: {
+      gender?: CharacterGender | null;
+      role?: CharacterRole | null;
+      storyTopic?: string | null;
+      voiceLanguage?: string | null;
+      speechifyVoiceId?: string | null;
+      speechifySpeed?: number;
+      speechifyPitch?: number;
+      voiceId?: CharacterProfile['voiceId'];
+    },
+  ) =>
+    requestJson<{ character: CharacterProfile }>(
+      `/api/characters/${encodeURIComponent(characterId)}/voice`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  listBanglaVoices: () =>
+    requestJson<{ voices: SpeechifyBanglaVoice[]; usage: SpeechifyUsageStatus }>(
+      '/api/voices/bangla',
+    ),
+  getSpeechifyUsage: () =>
+    requestJson<{ usage: SpeechifyUsageStatus }>('/api/voices/bangla/usage'),
+  synthesizeCharacterLine: async (payload: {
+    text: string;
+    characterId: string;
+    voiceId?: string;
+    speed?: number;
+    pitch?: number;
+  }): Promise<{
+    blob: Blob;
+    voiceId: string;
+    speed: number;
+    language: string;
+    cached: boolean;
+    chunks: number;
+    autoAssigned: boolean;
+    usageUsed: number;
+    usageWarning: boolean;
+    usageBlocked: boolean;
+    usageLimit: number;
+  }> => {
+    const res = await fetch('/api/tts/character-line', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FrameForge',
+      },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let message = `Speechify voice synthesis failed (HTTP ${res.status}).`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data?.error) message = data.error;
+      } catch {
+        // Keep generic message
+      }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    return {
+      blob,
+      voiceId: res.headers.get('X-TTS-Voice-Id') ?? '',
+      speed: Number(res.headers.get('X-TTS-Speed') ?? '0.95'),
+      language: res.headers.get('X-TTS-Language') ?? 'bn-BD',
+      cached: res.headers.get('X-TTS-Cache-Hit') === 'true',
+      chunks: Number(res.headers.get('X-TTS-Chunks') ?? '1'),
+      autoAssigned: res.headers.get('X-TTS-Auto-Assigned') === 'true',
+      usageUsed: Number(res.headers.get('X-TTS-Usage-Used') ?? '0'),
+      usageWarning: res.headers.get('X-TTS-Usage-Warning') === 'true',
+      usageBlocked: res.headers.get('X-TTS-Usage-Blocked') === 'true',
+      usageLimit: Number(res.headers.get('X-TTS-Usage-Limit') ?? '330000'),
+    };
+  },
   addCharacterReference: (
     characterId: string,
     payload:

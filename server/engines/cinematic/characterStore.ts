@@ -51,6 +51,25 @@ export interface CharacterReferenceRecord {
   approvedBy: string | null;
 }
 
+export type CharacterGender = 'boy' | 'girl' | 'male' | 'female' | 'neutral';
+export type CharacterRole = 'hero' | 'villain' | 'mother' | 'child' | 'narrator';
+export type TopicEmotion = 'sad' | 'funny' | 'islamic_calm' | 'horror' | 'neutral';
+
+export interface StoredVoiceCasting {
+  autoAssigned: boolean;
+  manualOverride: boolean;
+  language: string;
+  storyTopic: string;
+  role: CharacterRole;
+  topicEmotion: TopicEmotion;
+  inferredGender: 'male' | 'female';
+  inferredAgeGroup: 'child' | 'young_adult' | 'adult' | 'elderly';
+  speed: number;
+  pitch: number;
+  reason: string;
+  castedAt: string;
+}
+
 export interface CharacterProfile {
   id: string;
   ownerUserId: string;
@@ -58,10 +77,53 @@ export interface CharacterProfile {
   styleMode: ProductionMode;
   immutableTraits: CharacterImmutableTraits;
   voiceId: CinematicCharacterSheet['voiceId'];
+  gender?: CharacterGender | null;
+  role?: CharacterRole | null;
+  storyTopic?: string | null;
+  voiceLanguage?: string;
+  voiceEmotion?: TopicEmotion | null;
+  speechifyVoiceId?: string | null;
+  speechifySpeed?: number;
+  speechifyPitch?: number;
+  voiceCasting?: StoredVoiceCasting | null;
   primaryReferenceId: string | null;
   references: CharacterReferenceRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+function clampSpeedValue(val: unknown): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : 0.95;
+  return Number(Math.max(0.8, Math.min(1.1, n)).toFixed(2));
+}
+
+function clampPitchValue(val: unknown): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  return Number(Math.max(-4, Math.min(4, n)).toFixed(2));
+}
+
+function normalizeGenderValue(val: unknown): CharacterGender | null {
+  const g = String(val ?? '').trim().toLowerCase();
+  if (g === 'boy' || g === 'girl' || g === 'male' || g === 'female' || g === 'neutral') {
+    return g;
+  }
+  return null;
+}
+
+function normalizeRoleValue(val: unknown): CharacterRole | null {
+  const r = String(val ?? '').trim().toLowerCase();
+  if (r === 'hero' || r === 'villain' || r === 'mother' || r === 'child' || r === 'narrator') {
+    return r;
+  }
+  return null;
+}
+
+function normalizeEmotionValue(val: unknown): TopicEmotion | null {
+  const e = String(val ?? '').trim().toLowerCase();
+  if (e === 'sad' || e === 'funny' || e === 'islamic_calm' || e === 'horror' || e === 'neutral') {
+    return e;
+  }
+  return null;
 }
 
 export interface SceneSpecificTraits {
@@ -255,6 +317,15 @@ export class CharacterReferenceStore {
             visualFeatures: String(row.visual_features ?? ''),
           },
           voiceId: (String(row.voice_id ?? 'Kore') as CinematicCharacterSheet['voiceId']),
+          gender: normalizeGenderValue(row.gender),
+          role: normalizeRoleValue(row.role),
+          storyTopic: row.story_topic ? String(row.story_topic) : null,
+          voiceLanguage: row.voice_language ? String(row.voice_language) : 'bn-BD',
+          voiceEmotion: normalizeEmotionValue(row.voice_emotion),
+          speechifyVoiceId: row.speechify_voice_id ? String(row.speechify_voice_id) : null,
+          speechifySpeed: clampSpeedValue(row.speechify_speed !== undefined && row.speechify_speed !== null ? Number(row.speechify_speed) : 0.95),
+          speechifyPitch: clampPitchValue(row.speechify_pitch !== undefined && row.speechify_pitch !== null ? Number(row.speechify_pitch) : 0),
+          voiceCasting: row.voice_casting_json && typeof row.voice_casting_json === 'object' ? (row.voice_casting_json as StoredVoiceCasting) : null,
           primaryReferenceId: row.primary_reference_id ? String(row.primary_reference_id) : null,
           references: refsByChar.get(id) ?? [],
           createdAt: new Date(String(row.created_at)).toISOString(),
@@ -275,6 +346,15 @@ export class CharacterReferenceStore {
       : data.profiles.filter((p) => p.ownerUserId === ownerUserId);
     return filtered.map((p) => ({
       ...p,
+      gender: normalizeGenderValue(p.gender),
+      role: normalizeRoleValue(p.role),
+      storyTopic: p.storyTopic ?? null,
+      voiceLanguage: p.voiceLanguage ?? 'bn-BD',
+      voiceEmotion: normalizeEmotionValue(p.voiceEmotion),
+      speechifyVoiceId: p.speechifyVoiceId ?? null,
+      speechifySpeed: clampSpeedValue(p.speechifySpeed),
+      speechifyPitch: clampPitchValue(p.speechifyPitch),
+      voiceCasting: p.voiceCasting ?? null,
       references: p.references.map((r) => ({
         ...r,
         usedInRunIds: linksByRef.get(r.id) ?? r.usedInRunIds ?? [],
@@ -294,6 +374,15 @@ export class CharacterReferenceStore {
     styleMode?: ProductionMode;
     immutableTraits: Partial<CharacterImmutableTraits>;
     voiceId?: CinematicCharacterSheet['voiceId'];
+    gender?: CharacterGender | null;
+    role?: CharacterRole | null;
+    storyTopic?: string | null;
+    voiceLanguage?: string | null;
+    voiceEmotion?: TopicEmotion | null;
+    speechifyVoiceId?: string | null;
+    speechifySpeed?: number;
+    speechifyPitch?: number;
+    voiceCasting?: StoredVoiceCasting | null;
   }): Promise<CharacterProfile> {
     const now = new Date().toISOString();
     const safeId = (input.id?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || `char_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
@@ -301,6 +390,20 @@ export class CharacterReferenceStore {
     const voiceId = validVoices.includes(input.voiceId as CinematicCharacterSheet['voiceId'])
       ? (input.voiceId as CinematicCharacterSheet['voiceId'])
       : 'Kore';
+    const gender = normalizeGenderValue(input.gender);
+    const role = normalizeRoleValue(input.role);
+    const storyTopic = typeof input.storyTopic === 'string' && input.storyTopic.trim()
+      ? input.storyTopic.trim().slice(0, 240)
+      : null;
+    const voiceLanguage = typeof input.voiceLanguage === 'string' && input.voiceLanguage.trim()
+      ? input.voiceLanguage.trim().slice(0, 20)
+      : 'bn-BD';
+    const voiceEmotion = normalizeEmotionValue(input.voiceEmotion);
+    const speechifyVoiceId = typeof input.speechifyVoiceId === 'string' && input.speechifyVoiceId.trim()
+      ? input.speechifyVoiceId.trim().slice(0, 128)
+      : null;
+    const speechifySpeed = clampSpeedValue(input.speechifySpeed);
+    const speechifyPitch = clampPitchValue(input.speechifyPitch);
 
     const profile: CharacterProfile = {
       id: safeId,
@@ -318,6 +421,15 @@ export class CharacterReferenceStore {
         visualFeatures: (input.immutableTraits.visualFeatures ?? '').trim().slice(0, 300),
       },
       voiceId,
+      gender,
+      role,
+      storyTopic,
+      voiceLanguage,
+      voiceEmotion,
+      speechifyVoiceId,
+      speechifySpeed,
+      speechifyPitch,
+      voiceCasting: input.voiceCasting ?? null,
       primaryReferenceId: null,
       references: [],
       createdAt: now,
@@ -330,8 +442,10 @@ export class CharacterReferenceStore {
         `INSERT INTO character_profiles (
            id, owner_user_id, name, canonical_appearance, facial_structure, age_appearance,
            hairstyle, eye_description, fixed_clothing, accessories, visual_features,
-           voice_id, primary_reference_id, style_mode, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL,$13,$14,$15)`,
+           voice_id, gender, role, story_topic, voice_language, voice_emotion,
+           speechify_voice_id, speechify_speed, speechify_pitch, voice_casting_json,
+           primary_reference_id, style_mode, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,NULL,$22,$23,$24)`,
         [
           profile.id,
           profile.ownerUserId,
@@ -345,6 +459,15 @@ export class CharacterReferenceStore {
           profile.immutableTraits.accessories,
           profile.immutableTraits.visualFeatures,
           profile.voiceId,
+          profile.gender ?? null,
+          profile.role ?? null,
+          profile.storyTopic ?? null,
+          profile.voiceLanguage ?? 'bn-BD',
+          profile.voiceEmotion ?? null,
+          profile.speechifyVoiceId ?? null,
+          profile.speechifySpeed ?? 0.95,
+          profile.speechifyPitch ?? 0,
+          profile.voiceCasting ? JSON.stringify(profile.voiceCasting) : null,
           profile.styleMode,
           now,
           now,
@@ -357,6 +480,107 @@ export class CharacterReferenceStore {
     data.profiles.unshift(profile);
     this.saveFile(data);
     return profile;
+  }
+
+  public async updateVoiceSettings(
+    characterId: string,
+    patch: {
+      gender?: CharacterGender | null;
+      role?: CharacterRole | null;
+      storyTopic?: string | null;
+      voiceLanguage?: string | null;
+      voiceEmotion?: TopicEmotion | null;
+      speechifyVoiceId?: string | null;
+      speechifySpeed?: number;
+      speechifyPitch?: number;
+      voiceId?: CinematicCharacterSheet['voiceId'];
+      voiceCasting?: StoredVoiceCasting | null;
+    },
+  ): Promise<CharacterProfile | null> {
+    const existing = await this.getProfileById(characterId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextGender = patch.gender !== undefined ? normalizeGenderValue(patch.gender) : (existing.gender ?? null);
+    const nextRole = patch.role !== undefined ? normalizeRoleValue(patch.role) : (existing.role ?? null);
+    const nextStoryTopic =
+      patch.storyTopic !== undefined
+        ? (typeof patch.storyTopic === 'string' && patch.storyTopic.trim() ? patch.storyTopic.trim().slice(0, 240) : null)
+        : (existing.storyTopic ?? null);
+    const nextVoiceLanguage =
+      patch.voiceLanguage !== undefined
+        ? (typeof patch.voiceLanguage === 'string' && patch.voiceLanguage.trim() ? patch.voiceLanguage.trim().slice(0, 20) : 'bn-BD')
+        : (existing.voiceLanguage ?? 'bn-BD');
+    const nextVoiceEmotion =
+      patch.voiceEmotion !== undefined ? normalizeEmotionValue(patch.voiceEmotion) : (existing.voiceEmotion ?? null);
+    const nextSpeechifyVoiceId =
+      patch.speechifyVoiceId !== undefined
+        ? (typeof patch.speechifyVoiceId === 'string' && patch.speechifyVoiceId.trim()
+            ? patch.speechifyVoiceId.trim().slice(0, 128)
+            : null)
+        : (existing.speechifyVoiceId ?? null);
+    const nextSpeed =
+      patch.speechifySpeed !== undefined ? clampSpeedValue(patch.speechifySpeed) : clampSpeedValue(existing.speechifySpeed);
+    const nextPitch =
+      patch.speechifyPitch !== undefined ? clampPitchValue(patch.speechifyPitch) : clampPitchValue(existing.speechifyPitch);
+    const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] as const;
+    const nextLegacyVoice =
+      patch.voiceId && validVoices.includes(patch.voiceId) ? patch.voiceId : existing.voiceId;
+    const nextCasting =
+      patch.voiceCasting !== undefined ? patch.voiceCasting : (existing.voiceCasting ?? null);
+
+    if (this.isPg()) {
+      const pool = getPool();
+      await pool.query(
+        `UPDATE character_profiles
+         SET gender = $2,
+             role = $3,
+             story_topic = $4,
+             voice_language = $5,
+             voice_emotion = $6,
+             speechify_voice_id = $7,
+             speechify_speed = $8,
+             speechify_pitch = $9,
+             voice_id = $10,
+             voice_casting_json = $11,
+             updated_at = $12
+         WHERE id = $1`,
+        [
+          characterId,
+          nextGender,
+          nextRole,
+          nextStoryTopic,
+          nextVoiceLanguage,
+          nextVoiceEmotion,
+          nextSpeechifyVoiceId,
+          nextSpeed,
+          nextPitch,
+          nextLegacyVoice,
+          nextCasting ? JSON.stringify(nextCasting) : null,
+          now,
+        ],
+      );
+      return this.getProfileById(characterId);
+    }
+
+    const data = this.loadFile();
+    const target = data.profiles.find((p) => p.id === characterId);
+    if (!target) return null;
+    target.gender = nextGender;
+    target.role = nextRole;
+    target.storyTopic = nextStoryTopic;
+    target.voiceLanguage = nextVoiceLanguage;
+    target.voiceEmotion = nextVoiceEmotion;
+    target.speechifyVoiceId = nextSpeechifyVoiceId;
+    target.speechifySpeed = nextSpeed;
+    target.speechifyPitch = nextPitch;
+    target.voiceId = nextLegacyVoice;
+    target.voiceCasting = nextCasting;
+    target.updatedAt = now;
+    this.saveFile(data);
+    return {
+      ...target,
+      references: target.references ?? [],
+    };
   }
 
   public async addReference(input: {

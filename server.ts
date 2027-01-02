@@ -113,7 +113,25 @@ import { planCinematicProject } from './server/engines/cinematic/orchestrator.ts
 import {
   CharacterReferenceStore,
   defaultCharacterStore,
+  type CharacterGender,
+  type CharacterRole,
 } from './server/engines/cinematic/characterStore.ts';
+import {
+  computeAutoVoiceCasting,
+  normalizeLanguageCode,
+} from './server/engines/voice/autoVoiceCasting.ts';
+import {
+  SpeechifyError,
+  clampSpeechifyPitch,
+  clampSpeechifySpeed,
+  fetchSpeechifyBanglaVoices,
+  fetchSpeechifyVoicesForLanguage,
+  getSpeechifyUsageStatus,
+  inferCharacterGender,
+  selectBanglaVoiceForGender,
+  synthesizeWithSpeechify,
+  type SpeechifyServiceOptions,
+} from './server/engines/voice/speechifyTts.ts';
 import { FluxWorkersAiProvider, defaultFluxProvider } from './server/engines/images/fluxProvider.ts';
 import {
   ImageQuotaLedger,
@@ -562,6 +580,7 @@ export interface CreateAppOptions {
   artworkProviderRegistryOverride?: ArtworkProviderRegistry;
   repoOverride?: StateRepository;
   youtubeFetchOverride?: typeof fetch;
+  speechifyOptionsOverride?: SpeechifyServiceOptions;
   loginMaxAttempts?: number;
   loginWindowMs?: number;
 }
@@ -580,6 +599,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const activeVoiceManager = options.voiceManagerOverride ?? defaultVoiceManager;
   const activeSogniProvider = options.sogniKreaProviderOverride ?? defaultSogniKreaProvider;
   const activeArtworkRegistry = options.artworkProviderRegistryOverride ?? defaultArtworkProviderRegistry;
+  const activeSpeechifyOptions: SpeechifyServiceOptions = options.speechifyOptionsOverride ?? {};
   const loginLimiter = new LoginRateLimiter(options.loginMaxAttempts ?? 8, options.loginWindowMs ?? 15 * 60_000);
 
   const safeAudit = async (
@@ -2948,6 +2968,162 @@ export function createApp(options: CreateAppOptions = {}) {
     res.sendFile(target);
   }));
 
+  // ------------------------------------------------------------------
+  // Speechify Bangladeshi Bangla TTS (server-side proxy only)
+  // ------------------------------------------------------------------
+  app.get('/api/voices/bangla', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    try {
+      const [voices, usage] = await Promise.all([
+        fetchSpeechifyBanglaVoices(activeSpeechifyOptions),
+        getSpeechifyUsageStatus(activeSpeechifyOptions),
+      ]);
+      res.json({ voices, usage });
+    } catch (err) {
+      if (err instanceof SpeechifyError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          ...(err.usage ? { usage: err.usage } : {}),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: 'Failed to load Bangla voices from Speechify.',
+        code: 'speechify_upstream_error',
+        retryable: true,
+      });
+    }
+  }));
+
+  app.get('/api/voices/bangla/usage', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const usage = await getSpeechifyUsageStatus(activeSpeechifyOptions);
+    res.json({ usage });
+  }));
+
+  app.post('/api/tts/character-line', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const text = safeString(body.text, 5000).trim();
+    const characterId = safeString(body.characterId, 120).trim();
+    if (!text || !characterId) {
+      res.status(400).json({
+        error: 'Both text and characterId are required.',
+        code: 'invalid_input',
+        retryable: false,
+      });
+      return;
+    }
+
+    const character = await activeCharacterStore.getProfileById(characterId);
+    if (!character) {
+      res.status(404).json({
+        error: `Character "${characterId}" not found.`,
+        code: 'character_not_found',
+        retryable: false,
+      });
+      return;
+    }
+
+    const user = req.authSession!.user;
+    if (user.role !== 'admin' && character.ownerUserId !== user.id) {
+      res.status(403).json({
+        error: 'Forbidden.',
+        code: 'forbidden',
+        retryable: false,
+      });
+      return;
+    }
+
+    const requestedVoiceOverride = safeString(body.voiceId, 128).trim();
+    const speed =
+      typeof body.speed === 'number' && Number.isFinite(body.speed)
+        ? clampSpeechifySpeed(body.speed)
+        : clampSpeechifySpeed(character.speechifySpeed ?? 0.95);
+    const pitch =
+      typeof body.pitch === 'number' && Number.isFinite(body.pitch)
+        ? clampSpeechifyPitch(body.pitch)
+        : clampSpeechifyPitch(character.speechifyPitch ?? 0);
+
+    let resolvedVoiceId = requestedVoiceOverride || (character.speechifyVoiceId ?? '').trim();
+    let autoAssigned = false;
+
+    try {
+      if (!resolvedVoiceId) {
+        const banglaVoices = await fetchSpeechifyBanglaVoices(activeSpeechifyOptions);
+        if (banglaVoices.length === 0) {
+          res.status(502).json({
+            error: 'Speechify returned no Bangla (bn*) voices for this API key.',
+            code: 'no_bangla_voices',
+            retryable: true,
+          });
+          return;
+        }
+        const targetGender = inferCharacterGender(character);
+        const existingProfiles = await activeCharacterStore.listProfiles(character.ownerUserId, user.role === 'admin');
+        const usedByOthers = existingProfiles
+          .filter((p) => p.id !== character.id && p.speechifyVoiceId)
+          .map((p) => p.speechifyVoiceId as string);
+        const picked = selectBanglaVoiceForGender(banglaVoices, targetGender, usedByOthers);
+        if (!picked) {
+          res.status(502).json({
+            error: 'Could not auto-assign a native Bangla voice for this character.',
+            code: 'no_bangla_voices',
+            retryable: true,
+          });
+          return;
+        }
+        resolvedVoiceId = picked.id;
+        autoAssigned = true;
+        await activeCharacterStore.updateVoiceSettings(character.id, {
+          gender: character.gender ?? (targetGender === 'male' ? 'boy' : 'girl'),
+          speechifyVoiceId: resolvedVoiceId,
+          speechifySpeed: speed,
+          speechifyPitch: pitch,
+        });
+      }
+
+      const result = await synthesizeWithSpeechify(
+        {
+          text,
+          voiceId: resolvedVoiceId,
+          speed,
+          pitch,
+        },
+        activeSpeechifyOptions,
+      );
+
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-TTS-Provider', 'speechify');
+      res.setHeader('X-TTS-Voice-Id', result.voiceId);
+      res.setHeader('X-TTS-Speed', String(result.speed));
+      res.setHeader('X-TTS-Language', result.languageUsed);
+      res.setHeader('X-TTS-Cache-Hit', result.cached ? 'true' : 'false');
+      res.setHeader('X-TTS-Chunks', String(result.chunkCount));
+      res.setHeader('X-TTS-Auto-Assigned', autoAssigned ? 'true' : 'false');
+      res.setHeader('X-TTS-Usage-Used', String(result.usage.charactersUsed));
+      res.setHeader('X-TTS-Usage-Warning', result.usage.warning ? 'true' : 'false');
+      res.setHeader('X-TTS-Usage-Blocked', result.usage.blocked ? 'true' : 'false');
+      res.setHeader('X-TTS-Usage-Limit', String(result.usage.hardLimit));
+      res.status(200).send(result.audioBuffer);
+    } catch (err) {
+      if (err instanceof SpeechifyError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          ...(err.usage ? { usage: err.usage } : {}),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: 'Speechify synthesis failed unexpectedly. Please retry.',
+        code: 'speechify_upstream_error',
+        retryable: true,
+      });
+    }
+  }));
+
   app.get('/api/orchestration/queue', requireAuth, (_req: Request, res: Response) => {
     res.json({
       queue: defaultOrchestrationQueue.getSnapshot(),
@@ -4538,28 +4714,223 @@ export function createApp(options: CreateAppOptions = {}) {
         | 'Zephyr'
         | 'Fenrir';
 
+      const validGenders = new Set<CharacterGender>(['boy', 'girl', 'male', 'female', 'neutral']);
+      const rawGender = safeString(body.gender, 20).trim().toLowerCase() as CharacterGender;
+      const explicitGender = validGenders.has(rawGender) ? rawGender : null;
+
+      const validRoles = new Set<CharacterRole>(['hero', 'villain', 'mother', 'child', 'narrator']);
+      const rawRole = safeString(body.role, 24).trim().toLowerCase() as CharacterRole;
+      const explicitRole = validRoles.has(rawRole) ? rawRole : null;
+
+      const storyTopic = safeString(body.storyTopic, 240).trim();
+      const voiceLanguage = normalizeLanguageCode(safeString(body.language ?? body.voiceLanguage, 24));
+      const explicitSpeechifyVoiceId = safeString(body.speechifyVoiceId, 128).trim() || null;
+      const hasManualSpeed = typeof body.speechifySpeed === 'number' && Number.isFinite(body.speechifySpeed);
+      const hasManualPitch = typeof body.speechifyPitch === 'number' && Number.isFinite(body.speechifyPitch);
+      const autoCastEnabled = body.autoCast !== false;
+
+      const immutableTraits = {
+        canonicalAppearance: safeString(traitsRaw.canonicalAppearance ?? body.canonicalAppearance, 600),
+        facialStructure: safeString(traitsRaw.facialStructure ?? body.facialStructure, 300),
+        ageAppearance: safeString(traitsRaw.ageAppearance ?? body.ageAppearance ?? body.age, 120),
+        hairstyle: safeString(traitsRaw.hairstyle ?? body.hairstyle, 200),
+        eyeDescription: safeString(traitsRaw.eyeDescription ?? body.eyeDescription, 160),
+        fixedClothing: safeString(traitsRaw.fixedClothing ?? body.fixedClothing, 300),
+        accessories: safeString(traitsRaw.accessories ?? body.accessories, 200),
+        visualFeatures: safeString(traitsRaw.visualFeatures ?? body.visualFeatures, 260),
+      };
+
+      let finalVoiceId = voiceId;
+      let finalGender = explicitGender;
+      let finalRole = explicitRole;
+      let finalEmotion: 'sad' | 'funny' | 'islamic_calm' | 'horror' | 'neutral' | null = null;
+      let finalSpeechifyVoiceId = explicitSpeechifyVoiceId;
+      let finalSpeed = hasManualSpeed ? clampSpeechifySpeed(body.speechifySpeed) : 0.95;
+      let finalPitch = hasManualPitch ? clampSpeechifyPitch(body.speechifyPitch) : 0;
+      let voiceCasting: Parameters<typeof activeCharacterStore.createProfile>[0]['voiceCasting'] = null;
+
+      if (autoCastEnabled) {
+        const user = req.authSession!.user;
+        const existingProfiles = await activeCharacterStore.listProfiles(user.id, user.role === 'admin');
+        const avoidVoiceIds = existingProfiles
+          .map((p) => p.speechifyVoiceId)
+          .filter((v): v is string => Boolean(v));
+
+        let availableVoices: Awaited<ReturnType<typeof fetchSpeechifyVoicesForLanguage>> = [];
+        try {
+          availableVoices = await fetchSpeechifyVoicesForLanguage(voiceLanguage, activeSpeechifyOptions);
+        } catch {
+          // Speechify key may not be configured yet; still compute & persist role/emotion/speed/pitch casting.
+          availableVoices = [];
+        }
+
+        const casted = computeAutoVoiceCasting({
+          storyTopic,
+          language: voiceLanguage,
+          gender: explicitGender,
+          age: immutableTraits.ageAppearance,
+          role: explicitRole,
+          name,
+          legacyVoiceId: validVoices.has(voiceIdRaw) ? voiceId : null,
+          immutableTraits,
+          availableVoices,
+          avoidVoiceIds,
+        });
+
+        finalVoiceId = validVoices.has(voiceIdRaw) && explicitSpeechifyVoiceId ? voiceId : casted.voiceId;
+        finalGender = explicitGender ?? casted.gender;
+        finalRole = casted.role;
+        finalEmotion = casted.topicEmotion;
+        finalSpeechifyVoiceId = explicitSpeechifyVoiceId ?? casted.speechifyVoiceId;
+        finalSpeed = hasManualSpeed ? clampSpeechifySpeed(body.speechifySpeed) : casted.speechifySpeed;
+        finalPitch = hasManualPitch ? clampSpeechifyPitch(body.speechifyPitch) : casted.speechifyPitch;
+        voiceCasting = {
+          ...casted.casting,
+          manualOverride: Boolean(explicitSpeechifyVoiceId || hasManualSpeed || hasManualPitch),
+          speed: finalSpeed,
+          pitch: finalPitch,
+        };
+      }
+
       const profile = await activeCharacterStore.createProfile({
         ownerUserId: req.authSession!.user.id,
         name,
         styleMode,
-        voiceId,
-        immutableTraits: {
-          canonicalAppearance: safeString(traitsRaw.canonicalAppearance ?? body.canonicalAppearance, 600),
-          facialStructure: safeString(traitsRaw.facialStructure ?? body.facialStructure, 300),
-          ageAppearance: safeString(traitsRaw.ageAppearance ?? body.ageAppearance, 120),
-          hairstyle: safeString(traitsRaw.hairstyle ?? body.hairstyle, 200),
-          eyeDescription: safeString(traitsRaw.eyeDescription ?? body.eyeDescription, 160),
-          fixedClothing: safeString(traitsRaw.fixedClothing ?? body.fixedClothing, 300),
-          accessories: safeString(traitsRaw.accessories ?? body.accessories, 200),
-          visualFeatures: safeString(traitsRaw.visualFeatures ?? body.visualFeatures, 260),
-        },
+        voiceId: finalVoiceId,
+        gender: finalGender,
+        role: finalRole,
+        storyTopic: storyTopic || null,
+        voiceLanguage,
+        voiceEmotion: finalEmotion,
+        speechifyVoiceId: finalSpeechifyVoiceId,
+        speechifySpeed: finalSpeed,
+        speechifyPitch: finalPitch,
+        voiceCasting,
+        immutableTraits,
       });
       await safeAudit(req, 'character.create', {
         targetType: 'character_profile',
         targetId: profile.id,
-        metadata: { name: profile.name, styleMode: profile.styleMode },
+        metadata: {
+          name: profile.name,
+          styleMode: profile.styleMode,
+          role: profile.role ?? null,
+          voiceEmotion: profile.voiceEmotion ?? null,
+          speechifyVoiceId: profile.speechifyVoiceId ?? null,
+          voiceLanguage: profile.voiceLanguage ?? 'bn-BD',
+          autoAssigned: Boolean(profile.voiceCasting?.autoAssigned),
+        },
       });
       res.status(201).json({ character: profile });
+    }),
+  );
+
+  app.patch(
+    '/api/characters/:id/voice',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const charId = safeString(req.params.id, 120);
+      const existing = await activeCharacterStore.getProfileById(charId);
+      if (!existing) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+      const user = req.authSession!.user;
+      if (user.role !== 'admin' && existing.ownerUserId !== user.id) {
+        res.status(403).json({ error: 'Forbidden.' });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const validGenders = new Set<CharacterGender>(['boy', 'girl', 'male', 'female', 'neutral']);
+      const validRoles = new Set<CharacterRole>(['hero', 'villain', 'mother', 'child', 'narrator']);
+      let nextGender: CharacterGender | null | undefined;
+      if (body.gender === null || body.gender === '') {
+        nextGender = null;
+      } else if (typeof body.gender === 'string') {
+        const g = body.gender.trim().toLowerCase() as CharacterGender;
+        if (!validGenders.has(g)) {
+          res.status(400).json({ error: 'Invalid gender value.' });
+          return;
+        }
+        nextGender = g;
+      }
+      let nextRole: CharacterRole | null | undefined;
+      if (body.role === null || body.role === '') {
+        nextRole = null;
+      } else if (typeof body.role === 'string') {
+        const r = body.role.trim().toLowerCase() as CharacterRole;
+        if (!validRoles.has(r)) {
+          res.status(400).json({ error: 'Invalid character role value.' });
+          return;
+        }
+        nextRole = r;
+      }
+      const nextStoryTopic =
+        body.storyTopic === null
+          ? null
+          : typeof body.storyTopic === 'string'
+            ? safeString(body.storyTopic, 240).trim() || null
+            : undefined;
+      const nextVoiceLanguage =
+        typeof body.voiceLanguage === 'string' && body.voiceLanguage.trim()
+          ? normalizeLanguageCode(safeString(body.voiceLanguage, 24))
+          : undefined;
+      const nextSpeechifyVoiceId =
+        body.speechifyVoiceId === null || body.speechifyVoiceId === ''
+          ? null
+          : typeof body.speechifyVoiceId === 'string'
+            ? safeString(body.speechifyVoiceId, 128).trim() || null
+            : undefined;
+      const nextSpeed =
+        typeof body.speechifySpeed === 'number' && Number.isFinite(body.speechifySpeed)
+          ? clampSpeechifySpeed(body.speechifySpeed)
+          : undefined;
+      const nextPitch =
+        typeof body.speechifyPitch === 'number' && Number.isFinite(body.speechifyPitch)
+          ? clampSpeechifyPitch(body.speechifyPitch)
+          : undefined;
+
+      const updatedCasting = existing.voiceCasting
+        ? {
+            ...existing.voiceCasting,
+            manualOverride: true,
+            ...(nextRole ? { role: nextRole } : {}),
+            ...(nextVoiceLanguage ? { language: nextVoiceLanguage } : {}),
+            ...(nextStoryTopic !== undefined ? { storyTopic: nextStoryTopic ?? '' } : {}),
+            ...(nextSpeed !== undefined ? { speed: nextSpeed } : {}),
+            ...(nextPitch !== undefined ? { pitch: nextPitch } : {}),
+            reason: `Manually overridden by user (${new Date().toISOString().slice(0, 10)})`,
+          }
+        : undefined;
+
+      const updated = await activeCharacterStore.updateVoiceSettings(charId, {
+        gender: nextGender,
+        role: nextRole,
+        storyTopic: nextStoryTopic,
+        voiceLanguage: nextVoiceLanguage,
+        speechifyVoiceId: nextSpeechifyVoiceId,
+        speechifySpeed: nextSpeed,
+        speechifyPitch: nextPitch,
+        ...(updatedCasting ? { voiceCasting: updatedCasting } : {}),
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Character profile not found.' });
+        return;
+      }
+      await safeAudit(req, 'character.voice.update', {
+        targetType: 'character_profile',
+        targetId: updated.id,
+        metadata: {
+          gender: updated.gender ?? null,
+          role: updated.role ?? null,
+          speechifyVoiceId: updated.speechifyVoiceId ?? null,
+          speechifySpeed: updated.speechifySpeed ?? 0.95,
+          speechifyPitch: updated.speechifyPitch ?? 0,
+          manualOverride: true,
+        },
+      });
+      res.json({ character: updated });
     }),
   );
 

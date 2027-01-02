@@ -1,8 +1,17 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
-import { CheckCircle2, ImagePlus, Lock, Sparkles, Trash2, Upload, Users } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ImagePlus, Lock, RefreshCw, Sparkles, Trash2, Upload, Users } from 'lucide-react';
 import { api, type AuthUser } from '../lib/api';
-import type { CharacterProfile, FluxProviderConfigStatus, ImageUsageSummary } from '../types';
+import type {
+  CharacterGender,
+  CharacterProfile,
+  CharacterRole,
+  FluxProviderConfigStatus,
+  ImageUsageSummary,
+  SpeechifyBanglaVoice,
+  SpeechifyUsageStatus,
+} from '../types';
 import { CartoonRigPackDrawer } from './CartoonRigPackDrawer';
+import { CharacterVoiceSection } from './CharacterVoiceSection';
 import { StatusText } from './StatusText';
 
 interface CharacterLibraryPanelProps {
@@ -30,6 +39,18 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
   const [name, setName] = useState('');
   const [styleMode, setStyleMode] = useState<'realistic_cinematic' | '2d_cartoon'>('realistic_cinematic');
   const [voiceId, setVoiceId] = useState<CharacterProfile['voiceId']>('Kore');
+  const [gender, setGender] = useState<CharacterGender | ''>('');
+  const [role, setRole] = useState<CharacterRole | ''>('');
+  const [storyTopic, setStoryTopic] = useState('');
+  const [voiceLanguage, setVoiceLanguage] = useState('bn-BD');
+  const [autoCast, setAutoCast] = useState(true);
+  const [speechifyVoiceId, setSpeechifyVoiceId] = useState<string>('');
+  const [speechifySpeed, setSpeechifySpeed] = useState<number>(0.95);
+  const [speedManuallyEdited, setSpeedManuallyEdited] = useState(false);
+  const [banglaVoices, setBanglaVoices] = useState<SpeechifyBanglaVoice[]>([]);
+  const [banglaVoicesLoading, setBanglaVoicesLoading] = useState<boolean>(false);
+  const [banglaVoicesError, setBanglaVoicesError] = useState<string | null>(null);
+  const [speechifyUsage, setSpeechifyUsage] = useState<SpeechifyUsageStatus | null>(null);
   const [canonicalAppearance, setCanonicalAppearance] = useState('');
   const [ageAppearance, setAgeAppearance] = useState('');
   const [facialStructure, setFacialStructure] = useState('');
@@ -46,6 +67,28 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
   const [propLicenseNote, setPropLicenseNote] = useState('Verified rights confirmed for FrameForge $0 production.');
   const [propLicenseConfirmed, setPropLicenseConfirmed] = useState(false);
   const [propUploading, setPropUploading] = useState(false);
+
+  const loadBanglaVoices = async () => {
+    setBanglaVoicesLoading(true);
+    setBanglaVoicesError(null);
+    try {
+      const res = await api.listBanglaVoices();
+      setBanglaVoices(res.voices);
+      setSpeechifyUsage(res.usage);
+    } catch (err) {
+      setBanglaVoicesError(
+        err instanceof Error ? err.message : 'Unable to fetch Bangla voices from Speechify.',
+      );
+      try {
+        const usageRes = await api.getSpeechifyUsage();
+        setSpeechifyUsage(usageRes.usage);
+      } catch {
+        // Ignore secondary usage fetch error
+      }
+    } finally {
+      setBanglaVoicesLoading(false);
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -120,6 +163,7 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
 
   useEffect(() => {
     void load();
+    void loadBanglaVoices();
   }, []);
 
   const handleCreate = async (e: FormEvent) => {
@@ -132,6 +176,13 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
         name: name.trim(),
         styleMode,
         voiceId,
+        gender: gender || null,
+        role: role || null,
+        storyTopic: storyTopic.trim() || null,
+        language: voiceLanguage,
+        autoCast,
+        ...(speechifyVoiceId ? { speechifyVoiceId } : {}),
+        ...(!autoCast || speedManuallyEdited ? { speechifySpeed } : {}),
         immutableTraits: {
           canonicalAppearance: canonicalAppearance.trim(),
           ageAppearance: ageAppearance.trim(),
@@ -145,6 +196,14 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
       });
       setCharacters((prev) => [res.character, ...prev]);
       setName('');
+      setGender('');
+      setRole('');
+      setStoryTopic('');
+      setVoiceLanguage('bn-BD');
+      setAutoCast(true);
+      setSpeechifyVoiceId('');
+      setSpeechifySpeed(0.95);
+      setSpeedManuallyEdited(false);
       setCanonicalAppearance('');
       setAgeAppearance('');
       setFacialStructure('');
@@ -152,7 +211,13 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
       setEyeDescription('');
       setFixedClothing('');
       setAccessories('');
-      setFeedback({ tone: 'success', message: `Created character profile "${res.character.name}".` });
+      const castingSummary = res.character.voiceCasting
+        ? ` Auto-cast: ${res.character.voiceCasting.role}, ${res.character.voiceCasting.topicEmotion.replace('_', ' ')}, ${res.character.voiceCasting.speed.toFixed(2)}x, pitch ${res.character.voiceCasting.pitch >= 0 ? '+' : ''}${res.character.voiceCasting.pitch.toFixed(1)}st${res.character.speechifyVoiceId ? ` (${res.character.speechifyVoiceId})` : ''}.`
+        : '';
+      setFeedback({
+        tone: 'success',
+        message: `Created character profile "${res.character.name}".${castingSummary}`,
+      });
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -303,6 +368,42 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
         </div>
       )}
 
+      {speechifyUsage && (
+        <div
+          className={`px-4 py-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+            speechifyUsage.blocked
+              ? 'bg-[#231416] border-[#7F1D1D] text-[#FCA5A5]'
+              : speechifyUsage.warning
+                ? 'bg-[#271C0B] border-[#92400E] text-[#FCD34D]'
+                : 'bg-[#12161B] border-[#202630] text-[#CBD5E1]'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {(speechifyUsage.warning || speechifyUsage.blocked) && (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            <span>
+              <strong>Speechify Bangla Usage ({speechifyUsage.monthUtc}):</strong>{' '}
+              {speechifyUsage.charactersUsed.toLocaleString()} / {speechifyUsage.hardLimit.toLocaleString()} characters
+              {' · '}Cache hits: {speechifyUsage.cacheHitCount.toLocaleString()}
+              {speechifyUsage.blocked
+                ? ' — Monthly limit reached (330,000 chars). Synthesis is blocked.'
+                : speechifyUsage.warning
+                  ? ' — Warning: passed 300,000 characters this month.'
+                  : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadBanglaVoices()}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1E2530] hover:bg-[#273140] text-[11px] text-[#E2E8F0] cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Refresh Voices
+          </button>
+        </div>
+      )}
+
       {readiness && (
         <div className="p-4 bg-[#12161B] border border-[#202630] rounded-lg grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
           <div>
@@ -376,7 +477,7 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
               </select>
             </label>
             <label className="block space-y-1 text-xs">
-              <span className="text-[#CBD5E1]">Assigned Voice</span>
+              <span className="text-[#CBD5E1]">Legacy Fallback Voice</span>
               <select
                 value={voiceId}
                 onChange={(e) => setVoiceId(e.target.value as CharacterProfile['voiceId'])}
@@ -389,6 +490,135 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
                 ))}
               </select>
             </label>
+          </div>
+
+          <div className="p-3 rounded-lg bg-[#0B0F1A] border border-[#1E293B] space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1E293B]">
+              <label className="inline-flex items-center gap-2 text-[#E2E8F0] font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCast}
+                  onChange={(e) => {
+                    setAutoCast(e.target.checked);
+                    if (e.target.checked) {
+                      setSpeedManuallyEdited(false);
+                    }
+                  }}
+                  className="accent-[#3B82F6]"
+                />
+                Auto-cast voice from story topic, language, gender, age &amp; role
+              </label>
+              <span className="text-[11px] text-[#64748B] font-mono">
+                sad: 0.90x · funny: 1.00x · islamic calm: 0.92x · horror: 0.88x
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <label className="block space-y-1 md:col-span-2">
+                <span className="text-[#CBD5E1]">Story Topic / Mood</span>
+                <input
+                  value={storyTopic}
+                  onChange={(e) => setStoryTopic(e.target.value)}
+                  placeholder="e.g., Islamic calm moral story, funny village comedy, horror ghost tale, sad farewell"
+                  className="w-full px-2.5 py-2 rounded-lg bg-[#12161B] border border-[#243047] text-[#F1F5F9]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">Voice Language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(e) => setVoiceLanguage(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-lg bg-[#12161B] border border-[#243047] text-[#F1F5F9]"
+                >
+                  <option value="bn-BD">Bangla (bn-BD)</option>
+                  <option value="en-US">English (en-US)</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">Character Role</span>
+                <select
+                  value={role}
+                  onChange={(e) => setRole(e.target.value as CharacterRole | '')}
+                  className="w-full px-2.5 py-2 rounded-lg bg-[#12161B] border border-[#243047] text-[#F1F5F9]"
+                >
+                  <option value="">Auto-detect role</option>
+                  <option value="hero">Hero</option>
+                  <option value="villain">Villain</option>
+                  <option value="mother">Mother</option>
+                  <option value="child">Child</option>
+                  <option value="narrator">Narrator</option>
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">Gender / Type</span>
+                <select
+                  value={gender}
+                  onChange={(e) => setGender(e.target.value as CharacterGender | '')}
+                  className="w-full px-2.5 py-2 rounded-lg bg-[#12161B] border border-[#243047] text-[#F1F5F9]"
+                >
+                  <option value="">Auto-detect</option>
+                  <option value="boy">Boy / Male</option>
+                  <option value="girl">Girl / Female</option>
+                  <option value="male">Adult Male</option>
+                  <option value="female">Adult Female</option>
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[#CBD5E1]">Speechify Voice (Optional)</span>
+                <select
+                  value={speechifyVoiceId}
+                  onChange={(e) => setSpeechifyVoiceId(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-lg bg-[#12161B] border border-[#243047] text-[#F1F5F9]"
+                >
+                  <option value="">Auto-assign native voice</option>
+                  {banglaVoices.some((v) => v.gender === 'male') && (
+                    <optgroup label="Male">
+                      {banglaVoices
+                        .filter((v) => v.gender === 'male')
+                        .map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.display_name} ({v.locale})
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                  {banglaVoices.some((v) => v.gender === 'female') && (
+                    <optgroup label="Female">
+                      {banglaVoices
+                        .filter((v) => v.gender === 'female')
+                        .map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.display_name} ({v.locale})
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <div className="flex justify-between text-[#CBD5E1]">
+                  <span>Voice Speed</span>
+                  <span className="font-mono text-[#93C5FD]">
+                    {autoCast && !speedManuallyEdited ? 'Auto' : `${speechifySpeed.toFixed(2)}x`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.8}
+                  max={1.1}
+                  step={0.01}
+                  value={speechifySpeed}
+                  onChange={(e) => {
+                    setSpeechifySpeed(Number(e.target.value));
+                    setSpeedManuallyEdited(true);
+                  }}
+                  className="w-full accent-[#3B82F6] mt-2 cursor-pointer"
+                />
+              </label>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -618,6 +848,36 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
                   })}
                 </div>
               )}
+
+              <CharacterVoiceSection
+                character={char}
+                voices={banglaVoices}
+                voicesLoading={banglaVoicesLoading}
+                voicesError={banglaVoicesError}
+                usage={speechifyUsage}
+                canEdit={canEdit}
+                onRetryLoadVoices={() => void loadBanglaVoices()}
+                onCharacterUpdated={(updated) =>
+                  setCharacters((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                }
+                onUsageUpdated={(partial) =>
+                  setSpeechifyUsage((prev) =>
+                    prev
+                      ? { ...prev, ...partial }
+                      : {
+                          monthUtc: new Date().toISOString().slice(0, 7),
+                          charactersUsed: partial.charactersUsed ?? 0,
+                          warnThreshold: 300_000,
+                          hardLimit: partial.hardLimit ?? 330_000,
+                          remainingChars: Math.max(0, (partial.hardLimit ?? 330_000) - (partial.charactersUsed ?? 0)),
+                          warning: Boolean(partial.warning),
+                          blocked: Boolean(partial.blocked),
+                          requestCount: 0,
+                          cacheHitCount: 0,
+                        },
+                  )
+                }
+              />
 
               {char.styleMode === '2d_cartoon' && (
                 <CartoonRigPackDrawer

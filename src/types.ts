@@ -745,6 +745,44 @@ export interface CharacterReferenceRecord {
   approvedBy: string | null;
 }
 
+export type CharacterGender = 'boy' | 'girl' | 'male' | 'female' | 'neutral';
+export type CharacterRole = 'hero' | 'villain' | 'mother' | 'child' | 'narrator';
+export type TopicEmotion = 'sad' | 'funny' | 'islamic_calm' | 'horror' | 'neutral';
+
+export interface StoredVoiceCasting {
+  autoAssigned: boolean;
+  manualOverride: boolean;
+  language: string;
+  storyTopic: string;
+  role: CharacterRole;
+  topicEmotion: TopicEmotion;
+  inferredGender: 'male' | 'female';
+  inferredAgeGroup: 'child' | 'young_adult' | 'adult' | 'elderly';
+  speed: number;
+  pitch: number;
+  reason: string;
+  castedAt: string;
+}
+
+export interface SpeechifyBanglaVoice {
+  id: string;
+  display_name: string;
+  gender: 'male' | 'female' | 'neutral';
+  locale: string;
+}
+
+export interface SpeechifyUsageStatus {
+  monthUtc: string;
+  charactersUsed: number;
+  warnThreshold: number;
+  hardLimit: number;
+  remainingChars: number;
+  warning: boolean;
+  blocked: boolean;
+  requestCount: number;
+  cacheHitCount: number;
+}
+
 export interface CharacterProfile {
   id: string;
   ownerUserId: string;
@@ -752,6 +790,15 @@ export interface CharacterProfile {
   styleMode: 'realistic_cinematic' | '2d_cartoon';
   immutableTraits: CharacterImmutableTraits;
   voiceId: 'Kore' | 'Puck' | 'Charon' | 'Zephyr' | 'Fenrir';
+  gender?: CharacterGender | null;
+  role?: CharacterRole | null;
+  storyTopic?: string | null;
+  voiceLanguage?: string;
+  voiceEmotion?: TopicEmotion | null;
+  speechifyVoiceId?: string | null;
+  speechifySpeed?: number;
+  speechifyPitch?: number;
+  voiceCasting?: StoredVoiceCasting | null;
   primaryReferenceId: string | null;
   references: CharacterReferenceRecord[];
   createdAt: string;

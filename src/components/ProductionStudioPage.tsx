@@ -58,7 +58,7 @@ export function ProductionStudioPage({
   const [movementIntensity, setMovementIntensity] = useState<'subtle' | 'balanced' | 'dynamic'>('balanced');
   const [cartoonLanguage, setCartoonLanguage] = useState<'bn-BD' | 'en-US'>('bn-BD');
   const [cinematicLanguage, setCinematicLanguage] = useState<'en-US' | 'bn-BD'>('en-US');
-  const [voiceProvider, setVoiceProvider] = useState<'auto' | 'mithi-v2-flash' | 'mithi-tiny'>('auto');
+  const [voiceProvider, setVoiceProvider] = useState<'auto' | 'speechify' | 'mithi-v2-flash' | 'mithi-tiny'>('auto');
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [durationSeconds, setDurationSeconds] = useState<number>(30);
@@ -483,10 +483,11 @@ export function ProductionStudioPage({
               <select
                 id="cartoon-voice-provider"
                 value={voiceProvider}
-                onChange={(e) => setVoiceProvider(e.target.value as 'auto' | 'mithi-v2-flash' | 'mithi-tiny')}
+                onChange={(e) => setVoiceProvider(e.target.value as 'auto' | 'speechify' | 'mithi-v2-flash' | 'mithi-tiny')}
                 className="min-h-[36px] px-2.5 bg-[#0D121E] border border-[#1E2A40] rounded-lg text-xs text-[#F1F5F9]"
               >
                 <option value="auto">Auto Mithi (bn: v2 Flash, en: Tiny)</option>
+                <option value="speechify">Speechify Bangla (bn-BD / simba-3.5)</option>
                 <option value="mithi-v2-flash">Mithi v2 Flash (Bengali Primary, Apache-2.0)</option>
                 <option value="mithi-tiny">Mithi Tiny (English Primary, Apache-2.0)</option>
               </select>
@@ -554,10 +555,11 @@ export function ProductionStudioPage({
               <select
                 id="cinematic-voice-provider"
                 value={voiceProvider}
-                onChange={(e) => setVoiceProvider(e.target.value as 'auto' | 'mithi-v2-flash' | 'mithi-tiny')}
+                onChange={(e) => setVoiceProvider(e.target.value as 'auto' | 'speechify' | 'mithi-v2-flash' | 'mithi-tiny')}
                 className="min-h-[36px] px-2.5 bg-[#0D121E] border border-[#29344E] rounded-lg text-xs text-[#F1F5F9]"
               >
                 <option value="auto">Auto Mithi (bn: v2 Flash, en: Tiny)</option>
+                <option value="speechify">Speechify Bangla (bn-BD / simba-3.5)</option>
                 <option value="mithi-v2-flash">Mithi v2 Flash (Bengali Primary, Apache-2.0)</option>
                 <option value="mithi-tiny">Mithi Tiny (English Primary, Apache-2.0)</option>
               </select>
