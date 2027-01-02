@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -214,10 +215,33 @@ export function buildConsistentShotPrompt(params: {
 export class CharacterReferenceStore {
   private readonly filePathOverride?: string;
   private readonly usePostgresOverride?: boolean;
+  private writeMutex: Promise<void> = Promise.resolve();
+  private readonly lockContext = new AsyncLocalStorage<boolean>();
 
   constructor(options: { filePath?: string; usePostgres?: boolean } = {}) {
     this.filePathOverride = options.filePath;
     this.usePostgresOverride = options.usePostgres;
+  }
+
+  /**
+   * Serializes read-modify-write voice assignment and character profile mutations
+   * cleanly without deadlocking reentrant calls in the same async call chain.
+   */
+  public async runSerialized<T>(fn: () => Promise<T> | T): Promise<T> {
+    if (this.lockContext.getStore()) {
+      return await fn();
+    }
+    const prev = this.writeMutex;
+    let release!: () => void;
+    this.writeMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await this.lockContext.run(true, fn);
+    } finally {
+      release();
+    }
   }
 
   private isPg(): boolean {
@@ -384,6 +408,7 @@ export class CharacterReferenceStore {
     speechifyPitch?: number;
     voiceCasting?: StoredVoiceCasting | null;
   }): Promise<CharacterProfile> {
+    return this.runSerialized(async () => {
     const now = new Date().toISOString();
     const safeId = (input.id?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || `char_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
     const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] as const;
@@ -480,6 +505,7 @@ export class CharacterReferenceStore {
     data.profiles.unshift(profile);
     this.saveFile(data);
     return profile;
+    });
   }
 
   public async updateVoiceSettings(
@@ -497,6 +523,7 @@ export class CharacterReferenceStore {
       voiceCasting?: StoredVoiceCasting | null;
     },
   ): Promise<CharacterProfile | null> {
+    return this.runSerialized(async () => {
     const existing = await this.getProfileById(characterId);
     if (!existing) return null;
     const now = new Date().toISOString();
@@ -581,6 +608,7 @@ export class CharacterReferenceStore {
       ...target,
       references: target.references ?? [],
     };
+    });
   }
 
   public async addReference(input: {

@@ -24,7 +24,9 @@ export const SPEECHIFY_MIN_SPEED = 0.8;
 export const SPEECHIFY_MAX_SPEED = 1.1;
 export const SPEECHIFY_MONTHLY_WARN_CHARS = 300_000;
 export const SPEECHIFY_MONTHLY_LIMIT_CHARS = 330_000;
-export const SPEECHIFY_VOICES_PAGE_SIZE = 50;
+export const SPEECHIFY_VOICES_PAGE_SIZE = 200;
+export const SPEECHIFY_VOICES_TYPE = 'shared';
+export const SPEECHIFY_VOICES_CACHE_KEY = 'voices_v2';
 export const SPEECHIFY_VOICES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS = [
   'aaliya',
@@ -894,6 +896,7 @@ function extractBanglaLocale(voice: Record<string, unknown>): string | null {
 }
 
 interface CachedSpeechifyVoiceEntry {
+  cacheVersion: string;
   apiKeyHash: string;
   fetchedAtMs: number;
   statusCode: number;
@@ -904,10 +907,14 @@ interface CachedSpeechifyVoiceEntry {
   }>;
 }
 
-let cachedPaginatedVoices: CachedSpeechifyVoiceEntry | null = null;
+const cachedVoicesByKey = new Map<string, CachedSpeechifyVoiceEntry>();
 
 export function clearSpeechifyVoicesCache(): void {
-  cachedPaginatedVoices = null;
+  cachedVoicesByKey.clear();
+}
+
+export function getSpeechifyVoicesCacheKey(): string {
+  return SPEECHIFY_VOICES_CACHE_KEY;
 }
 
 function extractAllLocales(voice: Record<string, unknown>): string[] {
@@ -969,10 +976,209 @@ export function splitBanglaVoices(allVoices: SpeechifyBanglaVoice[]): SplitBangl
   };
 }
 
+type CatalogVoiceEntry = CachedSpeechifyVoiceEntry['catalog'][number];
+
+function extractVoicesEnvelope(payload: unknown): {
+  items: unknown[];
+  hasMore: boolean;
+  nextCursor: string | null;
+} {
+  if (Array.isArray(payload)) {
+    return { items: payload, hasMore: false, nextCursor: null };
+  }
+  if (!payload || typeof payload !== 'object') {
+    return { items: [], hasMore: false, nextCursor: null };
+  }
+  const rec = payload as Record<string, unknown>;
+  const items = Array.isArray(rec.data)
+    ? rec.data
+    : Array.isArray(rec.voices)
+      ? rec.voices
+      : Array.isArray(rec.items)
+        ? rec.items
+        : [];
+  const hasMore = rec.has_more === true;
+  const rawCursor = rec.next_cursor;
+  const nextCursor =
+    typeof rawCursor === 'string' && rawCursor.trim().length > 0
+      ? rawCursor.trim()
+      : null;
+  return { items, hasMore, nextCursor };
+}
+
+function buildSpeechifyVoicesUrl(localeFilter?: string, cursor?: string | null): string {
+  const params = new URLSearchParams({
+    type: SPEECHIFY_VOICES_TYPE,
+    limit: String(SPEECHIFY_VOICES_PAGE_SIZE),
+  });
+  if (localeFilter) {
+    params.set('locale', localeFilter);
+  }
+  if (cursor) {
+    params.set('cursor', cursor);
+  }
+  return `${SPEECHIFY_API_BASE}/voices?${params.toString()}`;
+}
+
+function mergeVoiceIntoCatalog(
+  byId: Map<string, CatalogVoiceEntry>,
+  catalog: CatalogVoiceEntry[],
+  rawItem: unknown,
+): void {
+  if (!rawItem || typeof rawItem !== 'object') return;
+  const rec = rawItem as Record<string, unknown>;
+  const id = String(rec.id ?? '').trim();
+  if (!id) return;
+
+  const locales = extractAllLocales(rec);
+  const bnLocale = extractBanglaLocale(rec);
+  const primaryLocale = bnLocale ?? extractVoicePrimaryLocale(rec);
+
+  const existing = byId.get(id);
+  if (existing) {
+    for (const loc of locales) {
+      if (!existing.locales.some((x) => x.toLowerCase() === loc.toLowerCase())) {
+        existing.locales.push(loc);
+      }
+    }
+    if (bnLocale) {
+      if (
+        !existing.bnLocale ||
+        banglaLocaleRank(bnLocale) < banglaLocaleRank(existing.bnLocale)
+      ) {
+        existing.bnLocale = bnLocale;
+        existing.voice.locale = bnLocale;
+      }
+    }
+    return;
+  }
+
+  const entry: CatalogVoiceEntry = {
+    voice: {
+      id,
+      display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
+      gender: normalizeVoiceGender(rec.gender),
+      locale: primaryLocale,
+    },
+    bnLocale,
+    locales,
+  };
+  byId.set(id, entry);
+  catalog.push(entry);
+}
+
+async function fetchCursorPaginatedVoicesEndpoint(params: {
+  apiKey: string;
+  apiKeyOverride?: string;
+  fetchImpl: typeof fetch;
+  byId: Map<string, CatalogVoiceEntry>;
+  catalog: CatalogVoiceEntry[];
+  localeFilter?: string;
+  nonFatalUnsupported?: boolean;
+}): Promise<{ statusCode: number | null }> {
+  const maxPages = 100;
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  let lastStatusCode: number | null = null;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const endpointUrl = buildSpeechifyVoicesUrl(params.localeFilter, cursor);
+    let response: Response;
+    try {
+      response = await params.fetchImpl(endpointUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const errMsg = redactSpeechifySecretFull(
+        err instanceof Error ? err.message : 'Network error',
+        params.apiKeyOverride,
+      );
+      console.error('[speechify-call]', {
+        endpoint: endpointUrl,
+        method: 'GET',
+        voice_id: null,
+        language: params.localeFilter ?? 'all',
+        model: null,
+        statusCode: null,
+        responseBody: errMsg,
+      });
+      if (params.nonFatalUnsupported) {
+        return { statusCode: lastStatusCode };
+      }
+      throw new SpeechifyError(
+        `Could not reach Speechify voice service: ${errMsg.slice(0, 320)}`,
+        { statusCode: 502, code: 'speechify_network_error', retryable: true },
+      );
+    }
+
+    lastStatusCode = response.status;
+    const rawBodyText = await response.text().catch(() => '');
+    console.info('[speechify-call]', {
+      endpoint: endpointUrl,
+      method: 'GET',
+      voice_id: null,
+      language: params.localeFilter ?? 'all',
+      model: null,
+      statusCode: response.status,
+      responseBody: redactSpeechifySecret(rawBodyText || response.statusText, params.apiKeyOverride),
+    });
+
+    if (!response.ok) {
+      if (params.nonFatalUnsupported && response.status !== 401 && response.status !== 403) {
+        return { statusCode: response.status };
+      }
+      throw new SpeechifyError(
+        `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(rawBodyText || response.statusText, params.apiKeyOverride)}`,
+        {
+          statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
+          code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
+          retryable: response.status >= 500 || response.status === 429,
+        },
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBodyText);
+    } catch {
+      if (params.nonFatalUnsupported) {
+        return { statusCode: response.status };
+      }
+      throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
+        statusCode: 502,
+        code: 'speechify_invalid_response',
+        retryable: true,
+      });
+    }
+
+    const { items, hasMore, nextCursor } = extractVoicesEnvelope(payload);
+    for (const item of items) {
+      mergeVoiceIntoCatalog(params.byId, params.catalog, item);
+    }
+
+    if (hasMore === true && nextCursor !== null) {
+      if (seenCursors.has(nextCursor)) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+      continue;
+    }
+    break;
+  }
+
+  return { statusCode: lastStatusCode };
+}
+
 /**
- * Fetches all Speechify voices using offset pagination (?limit=50&offset=0,50,100,...)
- * until a page returns fewer than 50 voices. Merges, deduplicates by id, and caches
- * in memory for 24 hours.
+ * Fetches all Speechify voices using cursor-based pagination (?type=shared&limit=200&cursor=...)
+ * while has_more === true and next_cursor is non-null, runs direct Bangla locale queries ("bn",
+ * then "bn-IN" and "bn-BD" if needed), merges and deduplicates by ID, and caches 24h under "voices_v2".
  */
 async function fetchPaginatedSpeechifyCatalog(
   options: Pick<SpeechifyServiceOptions, 'apiKey' | 'fetchFn' | 'useVoicesCache' | 'nowFn'> & {
@@ -993,135 +1199,85 @@ async function fetchPaginatedSpeechifyCatalog(
 
   const nowMs = options.nowFn ? options.nowFn().getTime() : Date.now();
   const keyHash = hashApiKey(apiKey);
+  const cacheEntryKey = `${SPEECHIFY_VOICES_CACHE_KEY}:${keyHash}`;
   const useCache =
     !options.forceRefresh &&
     (typeof options.useVoicesCache === 'boolean' ? options.useVoicesCache : !options.fetchFn);
 
+  const cachedEntry = useCache ? cachedVoicesByKey.get(cacheEntryKey) : undefined;
   if (
-    useCache &&
-    cachedPaginatedVoices &&
-    cachedPaginatedVoices.apiKeyHash === keyHash &&
-    nowMs - cachedPaginatedVoices.fetchedAtMs < SPEECHIFY_VOICES_CACHE_TTL_MS
+    cachedEntry &&
+    cachedEntry.cacheVersion === SPEECHIFY_VOICES_CACHE_KEY &&
+    nowMs - cachedEntry.fetchedAtMs < SPEECHIFY_VOICES_CACHE_TTL_MS
   ) {
     return {
-      statusCode: cachedPaginatedVoices.statusCode,
-      catalog: cachedPaginatedVoices.catalog,
+      statusCode: cachedEntry.statusCode,
+      catalog: cachedEntry.catalog,
       fromCache: true,
     };
   }
 
   const fetchImpl = options.fetchFn ?? fetch;
-  const maxPages = 50;
-  const seen = new Set<string>();
-  const catalog: CachedSpeechifyVoiceEntry['catalog'] = [];
-  let lastStatusCode = 200;
+  const byId = new Map<string, CatalogVoiceEntry>();
+  const catalog: CatalogVoiceEntry[] = [];
 
-  for (let page = 0; page < maxPages; page += 1) {
-    const offset = page * SPEECHIFY_VOICES_PAGE_SIZE;
-    const endpointUrl = `${SPEECHIFY_API_BASE}/voices?limit=${SPEECHIFY_VOICES_PAGE_SIZE}&offset=${offset}`;
+  // 1. Fetch complete shared catalog via cursor pagination
+  const sharedRes = await fetchCursorPaginatedVoicesEndpoint({
+    apiKey,
+    apiKeyOverride: options.apiKey,
+    fetchImpl,
+    byId,
+    catalog,
+  });
 
-    let response: Response;
-    try {
-      response = await fetchImpl(endpointUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch (err) {
-      const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', options.apiKey);
-      console.error('[speechify-call]', {
-        endpoint: endpointUrl,
-        method: 'GET',
-        voice_id: null,
-        language: 'all',
-        model: null,
-        statusCode: null,
-        responseBody: errMsg,
-      });
-      throw new SpeechifyError(
-        `Could not reach Speechify voice service: ${errMsg.slice(0, 320)}`,
-        { statusCode: 502, code: 'speechify_network_error', retryable: true },
-      );
-    }
+  // 2. Direct Bangla locale query ("bn"), then "bn-IN" and "bn-BD" if either locale is not yet covered
+  await fetchCursorPaginatedVoicesEndpoint({
+    apiKey,
+    apiKeyOverride: options.apiKey,
+    fetchImpl,
+    byId,
+    catalog,
+    localeFilter: 'bn',
+    nonFatalUnsupported: true,
+  });
 
-    lastStatusCode = response.status;
-    const rawBodyText = await response.text().catch(() => '');
-    console.info('[speechify-call]', {
-      endpoint: endpointUrl,
-      method: 'GET',
-      voice_id: null,
-      language: 'all',
-      model: null,
-      statusCode: response.status,
-      responseBody: redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey),
+  const hasBnIn = catalog.some((entry) => entry.bnLocale?.toLowerCase().startsWith('bn-in'));
+  const hasBnBd = catalog.some((entry) => entry.bnLocale?.toLowerCase().startsWith('bn-bd'));
+
+  if (!hasBnIn) {
+    await fetchCursorPaginatedVoicesEndpoint({
+      apiKey,
+      apiKeyOverride: options.apiKey,
+      fetchImpl,
+      byId,
+      catalog,
+      localeFilter: 'bn-IN',
+      nonFatalUnsupported: true,
     });
-
-    if (!response.ok) {
-      throw new SpeechifyError(
-        `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey)}`,
-        {
-          statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
-          code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
-          retryable: response.status >= 500 || response.status === 429,
-        },
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = JSON.parse(rawBodyText);
-    } catch {
-      throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
-        statusCode: 502,
-        code: 'speechify_invalid_response',
-        retryable: true,
-      });
-    }
-
-    const rawList = Array.isArray(payload)
-      ? payload
-      : payload && typeof payload === 'object' && Array.isArray((payload as Record<string, unknown>).voices)
-        ? ((payload as Record<string, unknown>).voices as unknown[])
-        : [];
-
-    let addedOnPage = 0;
-    for (const item of rawList) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const id = String(rec.id ?? '').trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      addedOnPage += 1;
-      const locales = extractAllLocales(rec);
-      const bnLocale = extractBanglaLocale(rec);
-      const primaryLocale = bnLocale ?? extractVoicePrimaryLocale(rec);
-      catalog.push({
-        voice: {
-          id,
-          display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
-          gender: normalizeVoiceGender(rec.gender),
-          locale: primaryLocale,
-        },
-        bnLocale,
-        locales,
-      });
-    }
-
-    if (rawList.length < SPEECHIFY_VOICES_PAGE_SIZE || addedOnPage === 0) {
-      break;
-    }
   }
 
+  if (!hasBnBd) {
+    await fetchCursorPaginatedVoicesEndpoint({
+      apiKey,
+      apiKeyOverride: options.apiKey,
+      fetchImpl,
+      byId,
+      catalog,
+      localeFilter: 'bn-BD',
+      nonFatalUnsupported: true,
+    });
+  }
+
+  const lastStatusCode = sharedRes.statusCode ?? 200;
   if (useCache) {
-    cachedPaginatedVoices = {
+    cachedVoicesByKey.clear();
+    cachedVoicesByKey.set(cacheEntryKey, {
+      cacheVersion: SPEECHIFY_VOICES_CACHE_KEY,
       apiKeyHash: keyHash,
       fetchedAtMs: nowMs,
       statusCode: lastStatusCode,
       catalog,
-    };
+    });
   }
 
   return { statusCode: lastStatusCode, catalog, fromCache: false };
@@ -2080,7 +2236,7 @@ export async function runSpeechifyDebugCheck(
   const apiKey = getSpeechifyApiKey(options.apiKey);
   const apiKeyConfigured = apiKey.length > 0;
   const apiKeyLength = apiKey.length;
-  const voicesEndpoint = `${SPEECHIFY_API_BASE}/voices?limit=${SPEECHIFY_VOICES_PAGE_SIZE}&offset=0`;
+  const voicesEndpoint = `${SPEECHIFY_API_BASE}/voices?type=${SPEECHIFY_VOICES_TYPE}&limit=${SPEECHIFY_VOICES_PAGE_SIZE}`;
   const speechEndpoint = `${SPEECHIFY_API_BASE}/audio/speech`;
   const testPhrase = 'আসসালামু আলাইকুম';
 

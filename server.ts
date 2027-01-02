@@ -5094,75 +5094,77 @@ export function createApp(options: CreateAppOptions = {}) {
         visualFeatures: safeString(traitsRaw.visualFeatures ?? body.visualFeatures, 260),
       };
 
-      let finalVoiceId = voiceId;
-      let finalGender = explicitGender;
-      let finalRole = explicitRole;
-      let finalEmotion: 'sad' | 'funny' | 'islamic_calm' | 'horror' | 'neutral' | null = null;
-      let finalSpeechifyVoiceId = explicitSpeechifyVoiceId;
-      let finalSpeed = hasManualSpeed ? clampSpeechifySpeed(body.speechifySpeed) : 0.95;
-      let finalPitch = hasManualPitch ? clampSpeechifyPitch(body.speechifyPitch) : 0;
-      let voiceCasting: Parameters<typeof activeCharacterStore.createProfile>[0]['voiceCasting'] = null;
+      const profile = await activeCharacterStore.runSerialized(async () => {
+        let finalVoiceId = voiceId;
+        let finalGender = explicitGender;
+        let finalRole = explicitRole;
+        let finalEmotion: 'sad' | 'funny' | 'islamic_calm' | 'horror' | 'neutral' | null = null;
+        let finalSpeechifyVoiceId = explicitSpeechifyVoiceId;
+        let finalSpeed = hasManualSpeed ? clampSpeechifySpeed(body.speechifySpeed) : 0.95;
+        let finalPitch = hasManualPitch ? clampSpeechifyPitch(body.speechifyPitch) : 0;
+        let voiceCasting: Parameters<typeof activeCharacterStore.createProfile>[0]['voiceCasting'] = null;
 
-      if (autoCastEnabled) {
-        const user = req.authSession!.user;
-        const existingProfiles = await activeCharacterStore.listProfiles(user.id, user.role === 'admin');
-        const avoidVoiceIds = existingProfiles
-          .map((p) => p.speechifyVoiceId)
-          .filter((v): v is string => Boolean(v));
+        if (autoCastEnabled) {
+          const user = req.authSession!.user;
+          const existingProfiles = await activeCharacterStore.listProfiles(user.id, user.role === 'admin');
+          const avoidVoiceIds = existingProfiles
+            .map((p) => p.speechifyVoiceId)
+            .filter((v): v is string => Boolean(v));
 
-        let availableVoices: Awaited<ReturnType<typeof fetchAllSpeechifyVoices>> = [];
-        try {
-          availableVoices = voiceLanguage.toLowerCase().startsWith('bn')
-            ? await fetchAllSpeechifyVoices(activeSpeechifyOptions)
-            : await fetchSpeechifyVoicesForLanguage(voiceLanguage, activeSpeechifyOptions);
-        } catch {
-          // Speechify key may not be configured yet; still compute & persist role/emotion/speed/pitch casting.
-          availableVoices = [];
+          let availableVoices: Awaited<ReturnType<typeof fetchAllSpeechifyVoices>> = [];
+          try {
+            availableVoices = voiceLanguage.toLowerCase().startsWith('bn')
+              ? await fetchAllSpeechifyVoices(activeSpeechifyOptions)
+              : await fetchSpeechifyVoicesForLanguage(voiceLanguage, activeSpeechifyOptions);
+          } catch {
+            // Speechify key may not be configured yet; still compute & persist role/emotion/speed/pitch casting.
+            availableVoices = [];
+          }
+
+          const casted = computeAutoVoiceCasting({
+            storyTopic,
+            language: voiceLanguage,
+            gender: explicitGender,
+            age: immutableTraits.ageAppearance,
+            role: explicitRole,
+            name,
+            legacyVoiceId: validVoices.has(voiceIdRaw) ? voiceId : null,
+            immutableTraits,
+            availableVoices,
+            avoidVoiceIds,
+          });
+
+          finalVoiceId = validVoices.has(voiceIdRaw) && explicitSpeechifyVoiceId ? voiceId : casted.voiceId;
+          finalGender = explicitGender ?? casted.gender;
+          finalRole = casted.role;
+          finalEmotion = casted.topicEmotion;
+          finalSpeechifyVoiceId = explicitSpeechifyVoiceId ?? casted.speechifyVoiceId;
+          finalSpeed = hasManualSpeed ? clampSpeechifySpeed(body.speechifySpeed) : casted.speechifySpeed;
+          finalPitch = hasManualPitch ? clampSpeechifyPitch(body.speechifyPitch) : casted.speechifyPitch;
+          voiceCasting = {
+            ...casted.casting,
+            manualOverride: Boolean(explicitSpeechifyVoiceId || hasManualSpeed || hasManualPitch),
+            speed: finalSpeed,
+            pitch: finalPitch,
+          };
         }
 
-        const casted = computeAutoVoiceCasting({
-          storyTopic,
-          language: voiceLanguage,
-          gender: explicitGender,
-          age: immutableTraits.ageAppearance,
-          role: explicitRole,
+        return activeCharacterStore.createProfile({
+          ownerUserId: req.authSession!.user.id,
           name,
-          legacyVoiceId: validVoices.has(voiceIdRaw) ? voiceId : null,
+          styleMode,
+          voiceId: finalVoiceId,
+          gender: finalGender,
+          role: finalRole,
+          storyTopic: storyTopic || null,
+          voiceLanguage,
+          voiceEmotion: finalEmotion,
+          speechifyVoiceId: finalSpeechifyVoiceId,
+          speechifySpeed: finalSpeed,
+          speechifyPitch: finalPitch,
+          voiceCasting,
           immutableTraits,
-          availableVoices,
-          avoidVoiceIds,
         });
-
-        finalVoiceId = validVoices.has(voiceIdRaw) && explicitSpeechifyVoiceId ? voiceId : casted.voiceId;
-        finalGender = explicitGender ?? casted.gender;
-        finalRole = casted.role;
-        finalEmotion = casted.topicEmotion;
-        finalSpeechifyVoiceId = explicitSpeechifyVoiceId ?? casted.speechifyVoiceId;
-        finalSpeed = hasManualSpeed ? clampSpeechifySpeed(body.speechifySpeed) : casted.speechifySpeed;
-        finalPitch = hasManualPitch ? clampSpeechifyPitch(body.speechifyPitch) : casted.speechifyPitch;
-        voiceCasting = {
-          ...casted.casting,
-          manualOverride: Boolean(explicitSpeechifyVoiceId || hasManualSpeed || hasManualPitch),
-          speed: finalSpeed,
-          pitch: finalPitch,
-        };
-      }
-
-      const profile = await activeCharacterStore.createProfile({
-        ownerUserId: req.authSession!.user.id,
-        name,
-        styleMode,
-        voiceId: finalVoiceId,
-        gender: finalGender,
-        role: finalRole,
-        storyTopic: storyTopic || null,
-        voiceLanguage,
-        voiceEmotion: finalEmotion,
-        speechifyVoiceId: finalSpeechifyVoiceId,
-        speechifySpeed: finalSpeed,
-        speechifyPitch: finalPitch,
-        voiceCasting,
-        immutableTraits,
       });
       await safeAudit(req, 'character.create', {
         targetType: 'character_profile',
