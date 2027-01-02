@@ -3,7 +3,7 @@ import type { MediaStorageAdapter } from '../../../storage/types.ts';
 import { queryDb } from '../../../db/client.ts';
 import type { CharacterDesign, CharacterExpression, CharacterViewAngle, MouthViseme } from '../types.ts';
 import { computeCharacterIdentityHash, type CharacterBodyPart } from '../rigs/rig-v2/characterRigSchema.ts';
-import { saveCartoonArtworkToLibrary } from './cartoonArtworkLibrary.ts';
+import { saveCartoonArtworkToLibrary, loadLocalLibraryStore } from './cartoonArtworkLibrary.ts';
 
 export interface CharacterArtworkAsset {
   data: Buffer;
@@ -198,35 +198,70 @@ export function buildCharacterVisemePrompt(
 export async function restoreFullCharacterReference(
   storage: MediaStorageAdapter,
   characterIdentityKey: string,
-  options: { dbQuery?: typeof queryDb } = {},
+  options: { dbQuery?: typeof queryDb; libraryJsonPath?: string } = {},
 ): Promise<CharacterArtworkAsset | null> {
   if (!characterIdentityKey || !storage.getConfiguration().configured || storage.providerId !== 'cloudinary') return null;
-  if ((process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() !== 'postgres') return null;
-  const runQuery = options.dbQuery ?? queryDb;
-  const found = await runQuery<{
-    secure_url: string; checksum_sha256: string; width: number; height: number;
-  }>(
-    `SELECT secure_url, checksum_sha256, width, height
-       FROM cartoon_artwork_assets
-      WHERE asset_kind = 'character_reference'
-        AND character_identity_key = $1
-        AND approval_status <> 'rejected'
-      ORDER BY CASE WHEN approval_status = 'approved' THEN 0 ELSE 1 END,
-               created_at DESC
-      LIMIT 1`,
-    [characterIdentityKey],
-  );
-  const row = found.rows[0];
-  if (!row?.secure_url || !/^[a-f0-9]{64}$/i.test(row.checksum_sha256)) return null;
-  const downloaded = await storage.download(row.secure_url, row.checksum_sha256);
+  const isPg = (process.env.PERSISTENCE_BACKEND ?? 'file').trim().toLowerCase() === 'postgres';
+
+  let secureUrl: string | null = null;
+  let checksumSha256: string | null = null;
+  let width = 1024;
+  let height = 1024;
+
+  if (isPg) {
+    try {
+      const runQuery = options.dbQuery ?? queryDb;
+      const found = await runQuery<{
+        secure_url: string; checksum_sha256: string; width: number; height: number;
+      }>(
+        `SELECT secure_url, checksum_sha256, width, height
+           FROM cartoon_artwork_assets
+          WHERE asset_kind = 'character_reference'
+            AND character_identity_key = $1
+            AND approval_status <> 'rejected'
+          ORDER BY CASE WHEN approval_status = 'approved' THEN 0 ELSE 1 END,
+                   created_at DESC
+          LIMIT 1`,
+        [characterIdentityKey],
+      );
+      const row = found.rows[0];
+      if (row?.secure_url && /^[a-f0-9]{64}$/i.test(row.checksum_sha256)) {
+        secureUrl = row.secure_url;
+        checksumSha256 = row.checksum_sha256.toLowerCase();
+        width = Number(row.width);
+        height = Number(row.height);
+      }
+    } catch {
+      // Fall back to local store if DB query fails
+    }
+  }
+
+  if (!secureUrl || !checksumSha256) {
+    const localStore = loadLocalLibraryStore(options.libraryJsonPath);
+    const foundLocal = localStore.find(
+      (r) =>
+        r.approvalStatus !== 'rejected' &&
+        r.assetKind === 'character_reference' &&
+        r.characterIdentityKey === characterIdentityKey,
+    );
+    if (foundLocal?.secureUrl && /^[a-f0-9]{64}$/i.test(foundLocal.checksumSha256)) {
+      secureUrl = foundLocal.secureUrl;
+      checksumSha256 = foundLocal.checksumSha256.toLowerCase();
+      width = foundLocal.width;
+      height = foundLocal.height;
+    }
+  }
+
+  if (!secureUrl || !checksumSha256) return null;
+  const downloaded = await storage.download(secureUrl, checksumSha256);
   if (!downloaded.ok || !downloaded.data || downloaded.checksumMatched !== true ||
       downloaded.data.length === 0 || downloaded.data.length > 10 * 1024 * 1024) return null;
   return {
     data: downloaded.data,
-    width: Number(row.width),
-    height: Number(row.height),
-    checksumSha256: row.checksum_sha256.toLowerCase(),
-    secureUrl: row.secure_url,
+    width,
+    height,
+    checksumSha256,
+    secureUrl,
     reused: true,
   };
 }

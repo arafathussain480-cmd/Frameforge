@@ -729,6 +729,73 @@ async function main() {
     assert.ok(coldEpResult.cloudinary.reusedCount >= 39, 'expected full-body, 26 parts, 3 expr layers, 8 visemes, and prop restored via Cloudinary/Neon');
     assert.ok(coldEpisode.characters[0].rigAssetPack?.fullBodyImageUrl?.startsWith('https://res.cloudinary.com/'));
 
+    // 9. Clean-runner restoration & missing/invalid artwork failure test
+    const cleanRunnerDir = path.join(tmpDir, 'clean-runner-test');
+    const kittenDesignClean = buildKittenChotoDesign();
+    const cleanEpisode: any = {
+      schemaVersion: 1,
+      id: 'ep-clean-runner-test',
+      title: 'Clean Runner Test',
+      synopsis: 'Testing clean runner missing artwork handling',
+      genre: 'family',
+      audience: 'kids',
+      language: 'bn-BD',
+      fps: 24,
+      width: 1280,
+      height: 720,
+      targetDurationSeconds: 2,
+      characters: [kittenDesignClean],
+      scenes: [
+        {
+          id: 'scene-clean-1',
+          index: 1,
+          title: 'Clean Scene',
+          durationSeconds: 2,
+          backgroundPreset: 'sunny_park',
+          rigCompilerVersion: 'synfig-rig-v2',
+          characters: [
+            {
+              characterId: 'kitten_choto',
+              positionX: 0,
+              facing: 'front',
+              expression: 'neutral',
+              action: 'stand',
+              view: 'front',
+              rigVersion: 'synfig-rig-v2',
+            },
+          ],
+          dialogue: [],
+          musicCues: [],
+        },
+      ],
+      engine: 'synfig',
+      createdAt: new Date().toISOString(),
+    };
+
+    const cleanPipeline = new CartoonAssetPipeline({
+      cacheRootDir: cleanRunnerDir,
+      syncCloudinary: false,
+      enableOptionalFlux: false,
+      cloudflareLeonardoProvider: new CloudflareLeonardoArtworkProvider({
+        env: {
+          CLOUDFLARE_ACCOUNT_ID: 'acct-clean',
+          CLOUDFLARE_AI_API_TOKEN: 'tok-clean',
+          CLOUDFLARE_AI_ENABLE: 'true',
+          CLOUDFLARE_AI_ZERO_COST_CONFIRMED: 'true',
+        },
+        fetchImpl: async () =>
+          new Response(new Uint8Array(makeTestPng(128, 72, false, 'bg-clean')), {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          }),
+      }),
+    });
+
+    await assert.rejects(
+      () => cleanPipeline.prepareEpisodeAssets(cleanEpisode),
+      /Strict AI raster mode requires a verified transparent full-body PNG/i,
+    );
+
     console.log(
       'PASS: Provider capability audit, $0/no-FLUX/no-GPU policy gates, mid-run quota checkpoint/resume, Cloudinary/Neon persistence + cold restore, CartoonAssetPipeline, Synfig Rig V2 XML compilation, and strict fail-closed checks all passed for kitten_choto.',
     );
