@@ -1435,6 +1435,17 @@ export interface SpeechifyFemaleProbeResult {
   errorBody: string | null;
 }
 
+export interface BanglaPronunciationEntry {
+  id: string;
+  ownerUserId: string | null;
+  sourceWord: string;
+  spokenReplacement: string;
+  matchCase: boolean;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SpeechifyDebugReport {
   checkedAt: string;
   apiKeyConfigured: boolean;
@@ -1445,9 +1456,14 @@ export interface SpeechifyDebugReport {
   countsByLocale: Record<string, number>;
   allVoices: Array<{ id: string; display_name: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   bnVoiceCount: number;
+  banglaMaleCount: number;
+  banglaFemaleCount: number;
+  banglaMaleVoices: Array<{ id: string; display_name: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
+  banglaFemaleVoices: Array<{ id: string; display_name: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   sampleBnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   voicesErrorBody: string | null;
   testPhrase: string;
+  testSynthesis: SpeechifyDebugSynthesisAttempt | null;
   synthesisAttempts: SpeechifyDebugSynthesisAttempt[];
   femaleBanglaProbe: SpeechifyFemaleProbeResult[];
   workingFemaleBanglaVoices: string[];

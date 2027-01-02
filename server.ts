@@ -125,16 +125,22 @@ import {
   clampSpeechifyPitch,
   clampSpeechifySpeed,
   fetchAllSpeechifyVoices,
-  fetchSpeechifyBanglaVoices,
+  fetchSpeechifyBanglaVoicesSplit,
   fetchSpeechifyVoicesForLanguage,
   getSpeechifyUsageStatus,
   inferCharacterGender,
   resolveSpeechifyVoiceForCharacter,
   runSpeechifyDebugCheck,
   runSpeechifyDirectTest,
+  splitBanglaVoices,
   synthesizeWithSpeechify,
   type SpeechifyServiceOptions,
 } from './server/engines/voice/speechifyTts.ts';
+import {
+  deletePronunciationEntry,
+  listPronunciationEntries,
+  upsertPronunciationEntry,
+} from './server/engines/voice/pronunciationStore.ts';
 import {
   USER_SAFE_VOICE_ERROR,
   getVoiceFallbackDiagnostics,
@@ -3048,13 +3054,31 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/api/voices/bangla', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     try {
       const includeAll = String(req.query.all ?? '').toLowerCase() === 'true';
-      const [voices, usage] = await Promise.all([
-        includeAll
-          ? fetchAllSpeechifyVoices(activeSpeechifyOptions)
-          : fetchSpeechifyBanglaVoices(activeSpeechifyOptions),
-        getSpeechifyUsageStatus(activeSpeechifyOptions),
+      const usagePromise = getSpeechifyUsageStatus(activeSpeechifyOptions);
+      if (includeAll) {
+        const [allVoices, usage] = await Promise.all([
+          fetchAllSpeechifyVoices(activeSpeechifyOptions),
+          usagePromise,
+        ]);
+        const split = splitBanglaVoices(allVoices);
+        res.json({
+          male: split.male,
+          female: split.female,
+          voices: allVoices,
+          usage,
+        });
+        return;
+      }
+      const [split, usage] = await Promise.all([
+        fetchSpeechifyBanglaVoicesSplit(activeSpeechifyOptions),
+        usagePromise,
       ]);
-      res.json({ voices, usage });
+      res.json({
+        male: split.male,
+        female: split.female,
+        voices: split.voices,
+        usage,
+      });
     } catch (err) {
       if (err instanceof SpeechifyError) {
         res.status(err.statusCode).json({
@@ -3106,6 +3130,74 @@ export function createApp(options: CreateAppOptions = {}) {
     const usage = await getSpeechifyUsageStatus(activeSpeechifyOptions);
     res.json({ usage });
   }));
+
+  // ------------------------------------------------------------------
+  // Bangla Pronunciation Dictionary (audio-only speech overrides)
+  // ------------------------------------------------------------------
+  app.get('/api/voices/pronunciation', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    const entries = await listPronunciationEntries({
+      filePath: activeSpeechifyOptions.pronunciationFilePath,
+      usePostgresOverride: activeSpeechifyOptions.usePostgresOverride,
+    });
+    res.json({ entries });
+  }));
+
+  app.post(
+    '/api/voices/pronunciation',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const sourceWord = safeString(body.sourceWord, 120).trim();
+      const spokenReplacement = safeString(body.spokenReplacement, 200).trim();
+      if (!sourceWord || !spokenReplacement) {
+        res.status(400).json({ error: 'Both sourceWord and spokenReplacement are required.' });
+        return;
+      }
+      const entry = await upsertPronunciationEntry(
+        {
+          id: typeof body.id === 'string' ? safeString(body.id, 120).trim() || undefined : undefined,
+          ownerUserId: req.authSession!.user.id,
+          sourceWord,
+          spokenReplacement,
+          matchCase: Boolean(body.matchCase),
+          enabled: body.enabled !== false,
+        },
+        {
+          filePath: activeSpeechifyOptions.pronunciationFilePath,
+          usePostgresOverride: activeSpeechifyOptions.usePostgresOverride,
+        },
+      );
+      await safeAudit(req, 'voice.pronunciation.upsert', {
+        targetType: 'bangla_pronunciation',
+        targetId: entry.id,
+        metadata: { sourceWord: entry.sourceWord, spokenReplacement: entry.spokenReplacement },
+      });
+      res.status(201).json({ entry });
+    }),
+  );
+
+  app.delete(
+    '/api/voices/pronunciation/:id',
+    requireAuth,
+    requireRole('admin', 'operator'),
+    asyncHandler(async (req: Request, res: Response) => {
+      const id = safeString(req.params.id, 120).trim();
+      const deleted = await deletePronunciationEntry(id, {
+        filePath: activeSpeechifyOptions.pronunciationFilePath,
+        usePostgresOverride: activeSpeechifyOptions.usePostgresOverride,
+      });
+      if (!deleted) {
+        res.status(404).json({ error: 'Pronunciation entry not found.' });
+        return;
+      }
+      await safeAudit(req, 'voice.pronunciation.delete', {
+        targetType: 'bangla_pronunciation',
+        targetId: id,
+      });
+      res.json({ ok: true });
+    }),
+  );
 
   app.post('/api/tts/character-line', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
@@ -5018,9 +5110,11 @@ export function createApp(options: CreateAppOptions = {}) {
           .map((p) => p.speechifyVoiceId)
           .filter((v): v is string => Boolean(v));
 
-        let availableVoices: Awaited<ReturnType<typeof fetchSpeechifyVoicesForLanguage>> = [];
+        let availableVoices: Awaited<ReturnType<typeof fetchAllSpeechifyVoices>> = [];
         try {
-          availableVoices = await fetchSpeechifyVoicesForLanguage(voiceLanguage, activeSpeechifyOptions);
+          availableVoices = voiceLanguage.toLowerCase().startsWith('bn')
+            ? await fetchAllSpeechifyVoices(activeSpeechifyOptions)
+            : await fetchSpeechifyVoicesForLanguage(voiceLanguage, activeSpeechifyOptions);
         } catch {
           // Speechify key may not be configured yet; still compute & persist role/emotion/speed/pitch casting.
           availableVoices = [];

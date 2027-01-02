@@ -600,11 +600,31 @@ export const api = {
       { method: 'PATCH', body: JSON.stringify(payload) },
     ),
   listBanglaVoices: () =>
-    requestJson<{ voices: SpeechifyBanglaVoice[]; usage: SpeechifyUsageStatus }>(
-      '/api/voices/bangla',
-    ),
+    requestJson<{
+      male: SpeechifyBanglaVoice[];
+      female: SpeechifyBanglaVoice[];
+      voices: SpeechifyBanglaVoice[];
+      usage: SpeechifyUsageStatus;
+    }>('/api/voices/bangla'),
   getSpeechifyUsage: () =>
     requestJson<{ usage: SpeechifyUsageStatus }>('/api/voices/bangla/usage'),
+  listPronunciationEntries: () =>
+    requestJson<{ entries: import('../types').BanglaPronunciationEntry[] }>('/api/voices/pronunciation'),
+  upsertPronunciationEntry: (payload: {
+    id?: string;
+    sourceWord: string;
+    spokenReplacement: string;
+    matchCase?: boolean;
+    enabled?: boolean;
+  }) =>
+    requestJson<{ entry: import('../types').BanglaPronunciationEntry }>('/api/voices/pronunciation', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deletePronunciationEntry: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/voices/pronunciation/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   synthesizeCharacterLine: async (payload: {
     text: string;
     characterId: string;

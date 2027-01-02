@@ -6,6 +6,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { getPool } from '../../db/client.ts';
 import { inspectWavBuffer } from '../cartoon2d/audioEngine.ts';
+import {
+  applyPronunciationDictionary,
+  listPronunciationEntries,
+  type PronunciationEntry,
+} from './pronunciationStore.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,6 +24,16 @@ export const SPEECHIFY_MIN_SPEED = 0.8;
 export const SPEECHIFY_MAX_SPEED = 1.1;
 export const SPEECHIFY_MONTHLY_WARN_CHARS = 300_000;
 export const SPEECHIFY_MONTHLY_LIMIT_CHARS = 330_000;
+export const SPEECHIFY_VOICES_PAGE_SIZE = 50;
+export const SPEECHIFY_VOICES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS = [
+  'aaliya',
+  'aadhya',
+  'abirami',
+  'aesha',
+  'aishwarya',
+] as const;
+export const SPEECHIFY_MALE_FALLBACK_ID = 'abhijit';
 export const SPEECHIFY_TEST_PHRASE = 'আসসালামু আলাইকুম, আমি ঢাকা থেকে বলছি।';
 
 export type CharacterGender = 'boy' | 'girl' | 'male' | 'female' | 'neutral';
@@ -71,6 +86,9 @@ export interface SpeechifyServiceOptions {
   fetchFn?: typeof fetch;
   cacheDir?: string;
   usageFilePath?: string;
+  pronunciationFilePath?: string;
+  pronunciationEntries?: PronunciationEntry[];
+  useVoicesCache?: boolean;
   usePostgresOverride?: boolean;
   nowFn?: () => Date;
 }
@@ -280,15 +298,64 @@ function convertDigitsToBanglaWords(text: string): string {
   });
 }
 
+function convertTimesToBanglaWords(text: string): string {
+  const timeRegex =
+    /(?<![0-9০-৯:])([0-9০-৯]{1,2}):([0-9০-৯]{2})(?::[0-9০-৯]{2})?(?:\s*(am|pm|a\.m\.|p\.m\.|এএম|পিএম))?(?![0-9০-৯:])/gi;
+
+  return text.replace(timeRegex, (full, rawHour: string, rawMin: string, rawPeriod?: string) => {
+    const asciiHour = Number(rawHour.replace(/[০-৯]/g, (d) => BN_DIGITS_MAP[d] ?? d));
+    const asciiMin = Number(rawMin.replace(/[০-৯]/g, (d) => BN_DIGITS_MAP[d] ?? d));
+    if (!Number.isInteger(asciiHour) || !Number.isInteger(asciiMin)) return full;
+    if (asciiHour < 0 || asciiHour > 23 || asciiMin < 0 || asciiMin > 59) return full;
+
+    const periodClean = (rawPeriod ?? '').replace(/\./g, '').trim().toLowerCase();
+    const isAm = periodClean === 'am' || periodClean === 'এএম';
+    const isPm = periodClean === 'pm' || periodClean === 'পিএম';
+    const has24HourContext = asciiHour >= 13 || asciiHour === 0;
+
+    const hour12 = asciiHour % 12 === 0 ? 12 : asciiHour % 12;
+    let periodPrefix = '';
+    if (isAm) {
+      periodPrefix = asciiHour >= 5 && asciiHour <= 11 ? 'সকাল ' : 'রাত ';
+    } else if (isPm || has24HourContext) {
+      const h24 = isPm && asciiHour < 12 ? asciiHour + 12 : asciiHour;
+      if (h24 >= 5 && h24 <= 11) {
+        periodPrefix = 'সকাল ';
+      } else if (h24 >= 12 && h24 <= 15) {
+        periodPrefix = 'দুপুর ';
+      } else if (h24 >= 16 && h24 <= 17) {
+        periodPrefix = 'বিকাল ';
+      } else if (h24 >= 18 && h24 <= 19) {
+        periodPrefix = 'সন্ধ্যা ';
+      } else {
+        periodPrefix = 'রাত ';
+      }
+    }
+
+    const hourWord = `${integerToBanglaWords(hour12)}টা`;
+    if (asciiMin === 0) {
+      return `${periodPrefix}${hourWord}`;
+    }
+    return `${periodPrefix}${hourWord} ${integerToBanglaWords(asciiMin)}`;
+  });
+}
+
 /**
- * Normalizes formal/West-Bengal Bangla phrasing & digits into natural Bangladeshi Bangla
+ * Normalizes formal/West-Bengal Bangla phrasing, clock times, digits, and optional
+ * audio-only pronunciation dictionary entries into natural Bangladeshi Bangla
  * before sending text to Speechify TTS.
  */
-export function normalizeBangladeshiBangla(input: string): string {
+export function normalizeBangladeshiBangla(
+  input: string,
+  dictionaryEntries: PronunciationEntry[] = [],
+): string {
   let out = String(input ?? '').replace(/\s+/g, ' ').trim();
   if (!out) return '';
 
-  // Convert digits first so e.g. "৩টি" becomes "তিনটি" and then normalizes to "তিনটা"
+  // Convert clock expressions first (e.g. 10:30 AM, ১০:৩০) before generic digits
+  out = convertTimesToBanglaWords(out);
+
+  // Convert digits so e.g. "৩টি" becomes "তিনটি" and then normalizes to "তিনটা"
   out = convertDigitsToBanglaWords(out);
 
   // Specific requested colloquial Bangladeshi Bangla replacements using Bangla boundaries
@@ -313,6 +380,11 @@ export function normalizeBangladeshiBangla(input: string): string {
 
   for (const [pattern, replacement] of replacements) {
     out = out.replace(pattern, replacement);
+  }
+
+  // Apply custom pronunciation dictionary overrides last (audio-only, never alters saved script)
+  if (dictionaryEntries.length > 0) {
+    out = applyPronunciationDictionary(out, dictionaryEntries);
   }
 
   return out.replace(/\s+/g, ' ').trim();
@@ -418,24 +490,25 @@ export function concatenateMp3Buffers(buffers: Buffer[]): Buffer {
 }
 
 // ------------------------------------------------------------------
-// Cache Key (hash of text + voiceId + speed)
+// Cache Key (hash of text + voiceId + speed + pitch + model + language)
 // ------------------------------------------------------------------
 
 export function computeSpeechifyCacheKey(
   normalizedText: string,
   voiceId: string,
   speed: number,
+  pitch = 0,
   model = SPEECHIFY_MODEL_ID,
   language = SPEECHIFY_PRIMARY_LANGUAGE,
 ): string {
-  const clamped = clampSpeechifySpeed(speed).toFixed(2);
-  const suffix =
-    model === SPEECHIFY_MODEL_ID && language === SPEECHIFY_PRIMARY_LANGUAGE
-      ? ''
-      : `\0${model.trim()}\0${language.trim()}`;
+  const clampedSpeed = clampSpeechifySpeed(speed).toFixed(2);
+  const clampedPitch = clampSpeechifyPitch(pitch).toFixed(2);
   return crypto
     .createHash('sha256')
-    .update(`${normalizedText.trim()}\0${voiceId.trim()}\0${clamped}${suffix}`, 'utf-8')
+    .update(
+      `${normalizedText.trim()}\0${voiceId.trim()}\0${clampedSpeed}\0${clampedPitch}\0${model.trim()}\0${language.trim()}`,
+      'utf-8',
+    )
     .digest('hex');
 }
 
@@ -524,24 +597,49 @@ export function inferCharacterGender(character: {
   return 'female';
 }
 
+function pickRoundRobinVoice(
+  pool: SpeechifyBanglaVoice[],
+  usedVoiceIds: string[] = [],
+): SpeechifyBanglaVoice | null {
+  if (pool.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const id of usedVoiceIds) {
+    const clean = id.trim();
+    if (!clean) continue;
+    counts.set(clean, (counts.get(clean) ?? 0) + 1);
+  }
+  let best = pool[0];
+  let bestCount = counts.get(best.id) ?? 0;
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
+    const count = counts.get(candidate.id) ?? 0;
+    if (count < bestCount) {
+      best = candidate;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
 export function selectBanglaVoiceForGender(
   voices: SpeechifyBanglaVoice[],
   targetGender: 'male' | 'female',
   avoidVoiceIds: string[] = [],
 ): SpeechifyBanglaVoice | null {
   if (voices.length === 0) return null;
-  const avoid = new Set(avoidVoiceIds.map((v) => v.trim()).filter(Boolean));
   const matching = voices.filter((v) => v.gender === targetGender);
   const matchingBd = matching.filter((v) => v.locale.toLowerCase().startsWith('bn-bd'));
-
-  const pick = (pool: SpeechifyBanglaVoice[]) =>
-    pool.find((v) => !avoid.has(v.id)) ?? pool[0] ?? null;
+  const matchingIn = matching.filter((v) => v.locale.toLowerCase().startsWith('bn-in'));
 
   return (
-    pick(matchingBd) ??
-    pick(matching) ??
-    pick(voices.filter((v) => v.locale.toLowerCase().startsWith('bn-bd'))) ??
-    pick(voices)
+    pickRoundRobinVoice(matchingBd, avoidVoiceIds) ??
+    pickRoundRobinVoice(matchingIn, avoidVoiceIds) ??
+    pickRoundRobinVoice(matching, avoidVoiceIds) ??
+    pickRoundRobinVoice(
+      voices.filter((v) => v.locale.toLowerCase().startsWith('bn-bd')),
+      avoidVoiceIds,
+    ) ??
+    pickRoundRobinVoice(voices, avoidVoiceIds)
   );
 }
 
@@ -795,10 +893,96 @@ function extractBanglaLocale(voice: Record<string, unknown>): string | null {
   return null;
 }
 
-export async function fetchSpeechifyVoicesForLanguage(
-  languagePrefix = 'bn',
-  options: SpeechifyServiceOptions = {},
-): Promise<SpeechifyBanglaVoice[]> {
+interface CachedSpeechifyVoiceEntry {
+  apiKeyHash: string;
+  fetchedAtMs: number;
+  statusCode: number;
+  catalog: Array<{
+    voice: SpeechifyBanglaVoice;
+    bnLocale: string | null;
+    locales: string[];
+  }>;
+}
+
+let cachedPaginatedVoices: CachedSpeechifyVoiceEntry | null = null;
+
+export function clearSpeechifyVoicesCache(): void {
+  cachedPaginatedVoices = null;
+}
+
+function extractAllLocales(voice: Record<string, unknown>): string[] {
+  const found: string[] = [];
+  const pushLoc = (raw: unknown) => {
+    const val = String(raw ?? '').trim();
+    if (val && !found.some((x) => x.toLowerCase() === val.toLowerCase())) {
+      found.push(val);
+    }
+  };
+  pushLoc(voice.locale);
+  pushLoc(voice.language);
+  if (Array.isArray(voice.models)) {
+    for (const model of voice.models) {
+      if (!model || typeof model !== 'object') continue;
+      const languages = (model as Record<string, unknown>).languages;
+      if (!Array.isArray(languages)) continue;
+      for (const lang of languages) {
+        if (!lang || typeof lang !== 'object') continue;
+        pushLoc((lang as Record<string, unknown>).locale);
+      }
+    }
+  }
+  return found;
+}
+
+function hashApiKey(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey, 'utf-8').digest('hex');
+}
+
+function banglaLocaleRank(locale: string): number {
+  const lower = locale.toLowerCase();
+  if (lower.startsWith('bn-bd')) return 0;
+  if (lower.startsWith('bn-in')) return 1;
+  if (lower.startsWith('bn')) return 2;
+  return 3;
+}
+
+export interface SplitBanglaVoicesResult {
+  male: SpeechifyBanglaVoice[];
+  female: SpeechifyBanglaVoice[];
+  neutral: SpeechifyBanglaVoice[];
+  voices: SpeechifyBanglaVoice[];
+}
+
+export function splitBanglaVoices(allVoices: SpeechifyBanglaVoice[]): SplitBanglaVoicesResult {
+  const bnOnly = allVoices
+    .filter((v) => v.locale.toLowerCase().startsWith('bn'))
+    .sort((a, b) => banglaLocaleRank(a.locale) - banglaLocaleRank(b.locale));
+
+  const male = bnOnly.filter((v) => v.gender === 'male');
+  const female = bnOnly.filter((v) => v.gender === 'female');
+  const neutral = bnOnly.filter((v) => v.gender !== 'male' && v.gender !== 'female');
+  return {
+    male,
+    female,
+    neutral,
+    voices: [...male, ...female, ...neutral],
+  };
+}
+
+/**
+ * Fetches all Speechify voices using offset pagination (?limit=50&offset=0,50,100,...)
+ * until a page returns fewer than 50 voices. Merges, deduplicates by id, and caches
+ * in memory for 24 hours.
+ */
+async function fetchPaginatedSpeechifyCatalog(
+  options: Pick<SpeechifyServiceOptions, 'apiKey' | 'fetchFn' | 'useVoicesCache' | 'nowFn'> & {
+    forceRefresh?: boolean;
+  } = {},
+): Promise<{
+  statusCode: number;
+  catalog: CachedSpeechifyVoiceEntry['catalog'];
+  fromCache: boolean;
+}> {
   const apiKey = getSpeechifyApiKey(options.apiKey);
   if (!apiKey) {
     throw new SpeechifyError(
@@ -807,117 +991,172 @@ export async function fetchSpeechifyVoicesForLanguage(
     );
   }
 
+  const nowMs = options.nowFn ? options.nowFn().getTime() : Date.now();
+  const keyHash = hashApiKey(apiKey);
+  const useCache =
+    !options.forceRefresh &&
+    (typeof options.useVoicesCache === 'boolean' ? options.useVoicesCache : !options.fetchFn);
+
+  if (
+    useCache &&
+    cachedPaginatedVoices &&
+    cachedPaginatedVoices.apiKeyHash === keyHash &&
+    nowMs - cachedPaginatedVoices.fetchedAtMs < SPEECHIFY_VOICES_CACHE_TTL_MS
+  ) {
+    return {
+      statusCode: cachedPaginatedVoices.statusCode,
+      catalog: cachedPaginatedVoices.catalog,
+      fromCache: true,
+    };
+  }
+
   const fetchImpl = options.fetchFn ?? fetch;
-  const endpointUrl = `${SPEECHIFY_API_BASE}/voices`;
-  let response: Response;
-  try {
-    response = await fetchImpl(endpointUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch (err) {
-    const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', options.apiKey);
-    console.error('[speechify-call]', {
+  const maxPages = 50;
+  const seen = new Set<string>();
+  const catalog: CachedSpeechifyVoiceEntry['catalog'] = [];
+  let lastStatusCode = 200;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const offset = page * SPEECHIFY_VOICES_PAGE_SIZE;
+    const endpointUrl = `${SPEECHIFY_API_BASE}/voices?limit=${SPEECHIFY_VOICES_PAGE_SIZE}&offset=${offset}`;
+
+    let response: Response;
+    try {
+      response = await fetchImpl(endpointUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', options.apiKey);
+      console.error('[speechify-call]', {
+        endpoint: endpointUrl,
+        method: 'GET',
+        voice_id: null,
+        language: 'all',
+        model: null,
+        statusCode: null,
+        responseBody: errMsg,
+      });
+      throw new SpeechifyError(
+        `Could not reach Speechify voice service: ${errMsg.slice(0, 320)}`,
+        { statusCode: 502, code: 'speechify_network_error', retryable: true },
+      );
+    }
+
+    lastStatusCode = response.status;
+    const rawBodyText = await response.text().catch(() => '');
+    console.info('[speechify-call]', {
       endpoint: endpointUrl,
       method: 'GET',
       voice_id: null,
-      language: languagePrefix,
+      language: 'all',
       model: null,
-      statusCode: null,
-      responseBody: errMsg,
+      statusCode: response.status,
+      responseBody: redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey),
     });
-    throw new SpeechifyError(
-      `Could not reach Speechify voice service: ${errMsg.slice(0, 320)}`,
-      { statusCode: 502, code: 'speechify_network_error', retryable: true },
-    );
+
+    if (!response.ok) {
+      throw new SpeechifyError(
+        `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey)}`,
+        {
+          statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
+          code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
+          retryable: response.status >= 500 || response.status === 429,
+        },
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBodyText);
+    } catch {
+      throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
+        statusCode: 502,
+        code: 'speechify_invalid_response',
+        retryable: true,
+      });
+    }
+
+    const rawList = Array.isArray(payload)
+      ? payload
+      : payload && typeof payload === 'object' && Array.isArray((payload as Record<string, unknown>).voices)
+        ? ((payload as Record<string, unknown>).voices as unknown[])
+        : [];
+
+    let addedOnPage = 0;
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = String(rec.id ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      addedOnPage += 1;
+      const locales = extractAllLocales(rec);
+      const bnLocale = extractBanglaLocale(rec);
+      const primaryLocale = bnLocale ?? extractVoicePrimaryLocale(rec);
+      catalog.push({
+        voice: {
+          id,
+          display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
+          gender: normalizeVoiceGender(rec.gender),
+          locale: primaryLocale,
+        },
+        bnLocale,
+        locales,
+      });
+    }
+
+    if (rawList.length < SPEECHIFY_VOICES_PAGE_SIZE || addedOnPage === 0) {
+      break;
+    }
   }
 
-  const rawBodyText = await response.text().catch(() => '');
-  console.info('[speechify-call]', {
-    endpoint: endpointUrl,
-    method: 'GET',
-    voice_id: null,
-    language: languagePrefix,
-    model: null,
-    statusCode: response.status,
-    responseBody: redactSpeechifySecretFull(rawBodyText || response.statusText, options.apiKey),
-  });
-
-  if (!response.ok) {
-    throw new SpeechifyError(
-      `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey)}`,
-      {
-        statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
-        code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
-        retryable: response.status >= 500 || response.status === 429,
-      },
-    );
+  if (useCache) {
+    cachedPaginatedVoices = {
+      apiKeyHash: keyHash,
+      fetchedAtMs: nowMs,
+      statusCode: lastStatusCode,
+      catalog,
+    };
   }
 
-  let payload: unknown;
-  try {
-    payload = JSON.parse(rawBodyText);
-  } catch {
-    throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
-      statusCode: 502,
-      code: 'speechify_invalid_response',
-      retryable: true,
-    });
-  }
+  return { statusCode: lastStatusCode, catalog, fromCache: false };
+}
 
-  const rawList = Array.isArray(payload)
-    ? payload
-    : payload && typeof payload === 'object' && Array.isArray((payload as Record<string, unknown>).voices)
-      ? ((payload as Record<string, unknown>).voices as unknown[])
-      : [];
-
+export async function fetchSpeechifyVoicesForLanguage(
+  languagePrefix = 'bn',
+  options: SpeechifyServiceOptions = {},
+): Promise<SpeechifyBanglaVoice[]> {
+  const { catalog } = await fetchPaginatedSpeechifyCatalog(options);
   const targetLang = String(languagePrefix ?? 'bn').trim().toLowerCase().split('-')[0] || 'bn';
   const preferredLocale = String(languagePrefix ?? 'bn-BD').trim().toLowerCase();
 
-  const extractMatchingLocale = (voice: Record<string, unknown>): string | null => {
-    const direct = String(voice.locale ?? voice.language ?? '').trim();
-    if (direct.toLowerCase().startsWith(targetLang)) return direct;
-    if (Array.isArray(voice.models)) {
-      for (const model of voice.models) {
-        if (!model || typeof model !== 'object') continue;
-        const languages = (model as Record<string, unknown>).languages;
-        if (!Array.isArray(languages)) continue;
-        for (const lang of languages) {
-          if (!lang || typeof lang !== 'object') continue;
-          const loc = String((lang as Record<string, unknown>).locale ?? '').trim();
-          if (loc.toLowerCase().startsWith(targetLang)) return loc;
-        }
-      }
-    }
-    return null;
-  };
-
   const voices: SpeechifyBanglaVoice[] = [];
-  const seen = new Set<string>();
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const locale = targetLang === 'bn' ? extractBanglaLocale(rec) : extractMatchingLocale(rec);
-    if (!locale) continue;
-    const id = String(rec.id ?? '').trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
+  for (const item of catalog) {
+    const matchedLocale =
+      targetLang === 'bn'
+        ? item.bnLocale
+        : item.locales.find((loc) => loc.toLowerCase().startsWith(targetLang)) ?? null;
+    if (!matchedLocale) continue;
     voices.push({
-      id,
-      display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
-      gender: normalizeVoiceGender(rec.gender),
-      locale,
+      ...item.voice,
+      locale: matchedLocale,
     });
   }
 
   return voices.sort((a, b) => {
-    const aExact = a.locale.toLowerCase() === preferredLocale || (targetLang === 'bn' && a.locale.toLowerCase().startsWith('bn-bd')) ? 0 : 1;
-    const bExact = b.locale.toLowerCase() === preferredLocale || (targetLang === 'bn' && b.locale.toLowerCase().startsWith('bn-bd')) ? 0 : 1;
-    if (aExact !== bExact) return aExact - bExact;
+    if (targetLang === 'bn') {
+      const rankDiff = banglaLocaleRank(a.locale) - banglaLocaleRank(b.locale);
+      if (rankDiff !== 0) return rankDiff;
+    } else {
+      const aExact = a.locale.toLowerCase() === preferredLocale ? 0 : 1;
+      const bExact = b.locale.toLowerCase() === preferredLocale ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+    }
     if (a.gender !== b.gender) return a.gender.localeCompare(b.gender);
     return a.display_name.localeCompare(b.display_name);
   });
@@ -927,6 +1166,13 @@ export async function fetchSpeechifyBanglaVoices(
   options: SpeechifyServiceOptions = {},
 ): Promise<SpeechifyBanglaVoice[]> {
   return fetchSpeechifyVoicesForLanguage('bn-BD', options);
+}
+
+export async function fetchSpeechifyBanglaVoicesSplit(
+  options: SpeechifyServiceOptions = {},
+): Promise<SplitBanglaVoicesResult> {
+  const bnVoices = await fetchSpeechifyVoicesForLanguage('bn-BD', options);
+  return splitBanglaVoices(bnVoices);
 }
 
 function decodeBase64AudioData(raw: unknown): Buffer {
@@ -959,126 +1205,37 @@ function extractVoicePrimaryLocale(voice: Record<string, unknown>): string {
 function localePriorityRank(locale: string): number {
   const l = locale.toLowerCase();
   if (l.startsWith('bn-bd')) return 0;
-  if (l.startsWith('bn')) return 1;
-  if (l.startsWith('hi-in') || l.startsWith('hi')) return 2;
-  if (l.startsWith('ur')) return 3;
-  if (l.startsWith('en-in')) return 4;
-  if (l.startsWith('ta') || l.startsWith('te') || l.startsWith('ml') || l.startsWith('mr') || l.startsWith('gu') || l.startsWith('pa')) return 5;
-  if (l.startsWith('multi')) return 6;
-  if (l.startsWith('en-us') || l.startsWith('en-gb') || l.startsWith('en')) return 7;
-  return 8;
+  if (l.startsWith('bn-in')) return 1;
+  if (l.startsWith('bn')) return 2;
+  if (l.startsWith('hi-in') || l.startsWith('hi')) return 3;
+  if (l.startsWith('ur')) return 4;
+  if (l.startsWith('en-in')) return 5;
+  if (l.startsWith('ta') || l.startsWith('te') || l.startsWith('ml') || l.startsWith('mr') || l.startsWith('gu') || l.startsWith('pa')) return 6;
+  if (l.startsWith('multi')) return 7;
+  if (l.startsWith('en-us') || l.startsWith('en-gb') || l.startsWith('en')) return 8;
+  return 9;
 }
 
 export async function fetchAllSpeechifyVoices(
   options: SpeechifyServiceOptions = {},
 ): Promise<SpeechifyBanglaVoice[]> {
-  const apiKey = getSpeechifyApiKey(options.apiKey);
-  if (!apiKey) {
-    throw new SpeechifyError(
-      'SPEECHIFY_API_KEY is not configured on the server. Add it in Render environment variables to enable native voices.',
-      { statusCode: 503, code: 'speechify_not_configured', retryable: false },
-    );
-  }
-
-  const fetchImpl = options.fetchFn ?? fetch;
-  const endpointUrl = `${SPEECHIFY_API_BASE}/voices`;
-  let response: Response;
-  try {
-    response = await fetchImpl(endpointUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(15_000),
+  const { catalog } = await fetchPaginatedSpeechifyCatalog(options);
+  return catalog
+    .map((item) => ({ ...item.voice }))
+    .sort((a, b) => {
+      const rA = localePriorityRank(a.locale);
+      const rB = localePriorityRank(b.locale);
+      if (rA !== rB) return rA - rB;
+      if (a.gender !== b.gender) return a.gender.localeCompare(b.gender);
+      return a.display_name.localeCompare(b.display_name);
     });
-  } catch (err) {
-    const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', options.apiKey);
-    console.error('[speechify-call]', {
-      endpoint: endpointUrl,
-      method: 'GET',
-      voice_id: null,
-      language: 'all',
-      model: null,
-      statusCode: null,
-      responseBody: errMsg,
-    });
-    throw new SpeechifyError(
-      `Could not reach Speechify voice service: ${errMsg.slice(0, 320)}`,
-      { statusCode: 502, code: 'speechify_network_error', retryable: true },
-    );
-  }
-
-  const rawBodyText = await response.text().catch(() => '');
-  console.info('[speechify-call]', {
-    endpoint: endpointUrl,
-    method: 'GET',
-    voice_id: null,
-    language: 'all',
-    model: null,
-    statusCode: response.status,
-    responseBody: redactSpeechifySecretFull(rawBodyText || response.statusText, options.apiKey),
-  });
-
-  if (!response.ok) {
-    throw new SpeechifyError(
-      `Speechify voices request failed (HTTP ${response.status}): ${redactSpeechifySecret(rawBodyText || response.statusText, options.apiKey)}`,
-      {
-        statusCode: response.status === 401 || response.status === 403 ? 502 : response.status,
-        code: response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
-        retryable: response.status >= 500 || response.status === 429,
-      },
-    );
-  }
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(rawBodyText);
-  } catch {
-    throw new SpeechifyError('Speechify returned an invalid JSON voice list.', {
-      statusCode: 502,
-      code: 'speechify_invalid_response',
-      retryable: true,
-    });
-  }
-
-  const rawList = Array.isArray(payload)
-    ? payload
-    : payload && typeof payload === 'object' && Array.isArray((payload as Record<string, unknown>).voices)
-      ? ((payload as Record<string, unknown>).voices as unknown[])
-      : [];
-
-  const voices: SpeechifyBanglaVoice[] = [];
-  const seen = new Set<string>();
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const id = String(rec.id ?? '').trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const locale = extractBanglaLocale(rec) ?? extractVoicePrimaryLocale(rec);
-    voices.push({
-      id,
-      display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
-      gender: normalizeVoiceGender(rec.gender),
-      locale,
-    });
-  }
-
-  return voices.sort((a, b) => {
-    const rA = localePriorityRank(a.locale);
-    const rB = localePriorityRank(b.locale);
-    if (rA !== rB) return rA - rB;
-    if (a.gender !== b.gender) return a.gender.localeCompare(b.gender);
-    return a.display_name.localeCompare(b.display_name);
-  });
 }
 
-let cachedWorkingFemaleBanglaVoice: { voiceId: string; checkedAt: number } | null = null;
+let cachedWorkingFemaleBanglaVoices: { voices: Array<{ voiceId: string; locale: string }>; checkedAt: number } | null = null;
 const WORKING_FEMALE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export function clearWorkingFemaleBanglaVoiceCache(): void {
-  cachedWorkingFemaleBanglaVoice = null;
+  cachedWorkingFemaleBanglaVoices = null;
 }
 
 export interface SpeechifyFemaleProbeResult {
@@ -1246,87 +1403,160 @@ export async function resolveSpeechifyVoiceForCharacter(params: {
   note: string | null;
 }> {
   const { allVoices, targetGender } = params;
-  const avoid = new Set((params.avoidVoiceIds ?? []).map((v) => v.trim()).filter(Boolean));
-  const pick = (pool: SpeechifyBanglaVoice[]) => pool.find((v) => !avoid.has(v.id)) ?? pool[0] ?? null;
+  const avoidList = params.avoidVoiceIds ?? [];
+  const { male: bnMale, female: bnFemale, voices: bnSorted } = splitBanglaVoices(allVoices);
 
-  const bnVoices = allVoices.filter((v) => v.locale.toLowerCase().startsWith('bn'));
   if (targetGender === 'male') {
+    const abhijitMatch = allVoices.find((v) => v.id.toLowerCase() === SPEECHIFY_MALE_FALLBACK_ID);
     const chosen =
-      pick(bnVoices.filter((v) => v.gender === 'male' && v.locale.toLowerCase().startsWith('bn-bd'))) ??
-      pick(bnVoices.filter((v) => v.gender === 'male')) ??
-      pick(bnVoices) ??
-      pick(allVoices.filter((v) => v.gender === 'male')) ??
+      pickRoundRobinVoice(bnMale, avoidList) ??
+      abhijitMatch ??
+      pickRoundRobinVoice(bnSorted, avoidList) ??
+      pickRoundRobinVoice(allVoices.filter((v) => v.gender === 'male'), avoidList) ??
       allVoices[0];
     if (!chosen) {
-      throw new SpeechifyError('Speechify returned no voices.', { statusCode: 502, code: 'no_voices' });
-    }
-    return { voiceId: chosen.id, locale: chosen.locale, raisedPitchFallback: false, suggestedPitch: 0, note: null };
-  }
-
-  // Female character:
-  const bnFemale =
-    pick(bnVoices.filter((v) => v.gender === 'female' && v.locale.toLowerCase().startsWith('bn-bd'))) ??
-    pick(bnVoices.filter((v) => v.gender === 'female'));
-  if (bnFemale) {
-    return { voiceId: bnFemale.id, locale: bnFemale.locale, raisedPitchFallback: false, suggestedPitch: 0, note: null };
-  }
-
-  // No female bn voice exists: check cached working female voice first
-  if (
-    cachedWorkingFemaleBanglaVoice &&
-    Date.now() - cachedWorkingFemaleBanglaVoice.checkedAt < WORKING_FEMALE_CACHE_TTL_MS
-  ) {
-    const stillExists = allVoices.find((v) => v.id === cachedWorkingFemaleBanglaVoice!.voiceId);
-    if (stillExists) {
       return {
-        voiceId: stillExists.id,
-        locale: stillExists.locale,
+        voiceId: SPEECHIFY_MALE_FALLBACK_ID,
+        locale: 'bn-IN',
         raisedPitchFallback: false,
         suggestedPitch: 0,
-        note: `Using cached cross-locale female voice "${stillExists.id}" (${stillExists.locale}) for Bangla.`,
+        note: `Using fallback male voice "${SPEECHIFY_MALE_FALLBACK_ID}".`,
+      };
+    }
+    return {
+      voiceId: chosen.id,
+      locale: chosen.locale,
+      raisedPitchFallback: false,
+      suggestedPitch: 0,
+      note: null,
+    };
+  }
+
+  // Female character: prefer native Bangla female (bn-BD first, then bn-IN) with round-robin
+  const chosenBnFemale = pickRoundRobinVoice(bnFemale, avoidList);
+  if (chosenBnFemale) {
+    return {
+      voiceId: chosenBnFemale.id,
+      locale: chosenBnFemale.locale,
+      raisedPitchFallback: false,
+      suggestedPitch: 0,
+      note: null,
+    };
+  }
+
+  // Bangla female list is empty after pagination: check tested fallback female voices
+  // ['aaliya', 'aadhya', 'abirami', 'aesha', 'aishwarya'] in catalog first
+  const testedFallbackInCatalog: SpeechifyBanglaVoice[] = [];
+  for (const fallbackId of SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS) {
+    const found = allVoices.find((v) => v.id.toLowerCase() === fallbackId);
+    if (found) testedFallbackInCatalog.push(found);
+  }
+
+  if (
+    cachedWorkingFemaleBanglaVoices &&
+    Date.now() - cachedWorkingFemaleBanglaVoices.checkedAt < WORKING_FEMALE_CACHE_TTL_MS &&
+    cachedWorkingFemaleBanglaVoices.voices.length > 0
+  ) {
+    const pool: SpeechifyBanglaVoice[] = cachedWorkingFemaleBanglaVoices.voices
+      .filter(
+        (cw) =>
+          allVoices.some((v) => v.id === cw.voiceId) ||
+          (SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS as readonly string[]).includes(cw.voiceId.toLowerCase()),
+      )
+      .map((cw) => ({
+        id: cw.voiceId,
+        display_name: cw.voiceId,
+        gender: 'female',
+        locale: cw.locale,
+      }));
+    const picked = pickRoundRobinVoice(pool, avoidList);
+    if (picked) {
+      return {
+        voiceId: picked.id,
+        locale: picked.locale,
+        raisedPitchFallback: false,
+        suggestedPitch: 0,
+        note: `Using tested female voice "${picked.id}" (${picked.locale}) for Bangla.`,
       };
     }
   }
 
-  // Probe up to 5 female voices from any locale (prioritizing South Asian / multilingual)
-  const femaleCandidates = allVoices
-    .filter((v) => v.gender === 'female')
-    .sort((a, b) => localePriorityRank(a.locale) - localePriorityRank(b.locale))
-    .slice(0, 5);
+  const catalogFemaleCandidates =
+    testedFallbackInCatalog.length > 0
+      ? testedFallbackInCatalog
+      : allVoices
+          .filter((v) => v.gender === 'female')
+          .sort((a, b) => localePriorityRank(a.locale) - localePriorityRank(b.locale))
+          .slice(0, 5);
+
+  const probeCandidates: SpeechifyBanglaVoice[] =
+    catalogFemaleCandidates.length > 0
+      ? catalogFemaleCandidates
+      : SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS.map((id) => ({
+          id,
+          display_name: id,
+          gender: 'female',
+          locale: 'en-IN',
+        }));
 
   const apiKey = getSpeechifyApiKey(params.options?.apiKey);
-  if (femaleCandidates.length > 0 && apiKey) {
+  if (probeCandidates.length > 0 && apiKey) {
     const probeResults = await probeVoicesForBangla({
-      candidates: femaleCandidates,
+      candidates: probeCandidates,
       apiKey,
       fetchImpl: params.options?.fetchFn ?? fetch,
       model: params.model || SPEECHIFY_MODEL_ID,
       language: params.language || SPEECHIFY_PRIMARY_LANGUAGE,
     });
-    const working = probeResults.find((r) => r.ok);
-    if (working) {
-      cachedWorkingFemaleBanglaVoice = { voiceId: working.voiceId, checkedAt: Date.now() };
+    const workingList = probeResults.filter((r) => r.ok);
+    if (workingList.length > 0) {
+      cachedWorkingFemaleBanglaVoices = {
+        voices: workingList.map((w) => ({ voiceId: w.voiceId, locale: w.locale })),
+        checkedAt: Date.now(),
+      };
+      const workingPool: SpeechifyBanglaVoice[] = workingList.map((w) => ({
+        id: w.voiceId,
+        display_name: w.voiceId,
+        gender: 'female',
+        locale: w.locale,
+      }));
+      const working = pickRoundRobinVoice(workingPool, avoidList) ?? workingPool[0];
       console.warn(
-        `[voice-fallback] No female bn* voice available. Using verified female voice "${working.voiceId}" (${working.locale}) for Bangla.`,
+        `[voice-fallback] No female bn* voice available. Using verified female voice "${working.id}" (${working.locale}) for Bangla.`,
       );
       return {
-        voiceId: working.voiceId,
+        voiceId: working.id,
         locale: working.locale,
         raisedPitchFallback: false,
         suggestedPitch: 0,
-        note: `No female bn voice available; using cross-locale female voice "${working.voiceId}" (${working.locale}).`,
+        note: `No female bn voice available; using verified female voice "${working.id}" (${working.locale}).`,
       };
     }
+  } else if (testedFallbackInCatalog.length > 0) {
+    const picked = pickRoundRobinVoice(testedFallbackInCatalog, avoidList) ?? testedFallbackInCatalog[0];
+    return {
+      voiceId: picked.id,
+      locale: picked.locale,
+      raisedPitchFallback: false,
+      suggestedPitch: 0,
+      note: `No female bn voice available; using tested fallback female voice "${picked.id}".`,
+    };
   }
 
   // Ultimate fallback: never fail whole job for missing gender voice -> use abhijit / bn voice with raised pitch
   const abhijitOrBn =
-    bnVoices.find((v) => v.id.toLowerCase().includes('abhijit')) ??
-    bnVoices[0] ??
-    allVoices.find((v) => v.id.toLowerCase().includes('abhijit')) ??
+    bnSorted.find((v) => v.id.toLowerCase().includes(SPEECHIFY_MALE_FALLBACK_ID)) ??
+    bnSorted[0] ??
+    allVoices.find((v) => v.id.toLowerCase().includes(SPEECHIFY_MALE_FALLBACK_ID)) ??
     allVoices[0];
   if (!abhijitOrBn) {
-    throw new SpeechifyError('Speechify returned no voices.', { statusCode: 502, code: 'no_voices' });
+    return {
+      voiceId: SPEECHIFY_MALE_FALLBACK_ID,
+      locale: 'bn-IN',
+      raisedPitchFallback: true,
+      suggestedPitch: 2,
+      note: `No female voice found; falling back to "${SPEECHIFY_MALE_FALLBACK_ID}" with raised pitch (+2).`,
+    };
   }
   console.warn(
     `[voice-fallback] No working female voice found for Bangla. Falling back to "${abhijitOrBn.id}" (${abhijitOrBn.locale}) with raised pitch (+2) for girl character.`,
@@ -1503,7 +1733,19 @@ export async function synthesizeWithSpeechify(
     });
   }
 
-  const normalizedText = normalizeBangladeshiBangla(input.text);
+  let dictEntries = options.pronunciationEntries;
+  if (!dictEntries) {
+    try {
+      dictEntries = await listPronunciationEntries({
+        filePath: options.pronunciationFilePath,
+        usePostgresOverride: options.usePostgresOverride,
+      });
+    } catch {
+      dictEntries = [];
+    }
+  }
+
+  const normalizedText = normalizeBangladeshiBangla(input.text, dictEntries);
   if (!normalizedText) {
     throw new SpeechifyError('Dialogue text cannot be empty.', {
       statusCode: 400,
@@ -1520,6 +1762,7 @@ export async function synthesizeWithSpeechify(
     normalizedText,
     voiceId,
     speed,
+    pitch,
     requestedModel,
     requestedLanguage,
   );
@@ -1817,9 +2060,14 @@ export interface SpeechifyDebugReport {
   countsByLocale: Record<string, number>;
   allVoices: Array<{ id: string; display_name: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   bnVoiceCount: number;
+  banglaMaleCount: number;
+  banglaFemaleCount: number;
+  banglaMaleVoices: SpeechifyBanglaVoice[];
+  banglaFemaleVoices: SpeechifyBanglaVoice[];
   sampleBnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   voicesErrorBody: string | null;
   testPhrase: string;
+  testSynthesis: SpeechifyDebugSynthesisAttempt | null;
   synthesisAttempts: SpeechifyDebugSynthesisAttempt[];
   femaleBanglaProbe: SpeechifyFemaleProbeResult[];
   workingFemaleBanglaVoices: string[];
@@ -1832,7 +2080,7 @@ export async function runSpeechifyDebugCheck(
   const apiKey = getSpeechifyApiKey(options.apiKey);
   const apiKeyConfigured = apiKey.length > 0;
   const apiKeyLength = apiKey.length;
-  const voicesEndpoint = `${SPEECHIFY_API_BASE}/voices`;
+  const voicesEndpoint = `${SPEECHIFY_API_BASE}/voices?limit=${SPEECHIFY_VOICES_PAGE_SIZE}&offset=0`;
   const speechEndpoint = `${SPEECHIFY_API_BASE}/audio/speech`;
   const testPhrase = 'আসসালামু আলাইকুম';
 
@@ -1846,9 +2094,14 @@ export async function runSpeechifyDebugCheck(
     countsByLocale: {},
     allVoices: [],
     bnVoiceCount: 0,
+    banglaMaleCount: 0,
+    banglaFemaleCount: 0,
+    banglaMaleVoices: [],
+    banglaFemaleVoices: [],
     sampleBnVoices: [],
     voicesErrorBody: null,
     testPhrase,
+    testSynthesis: null,
     synthesisAttempts: [],
     femaleBanglaProbe: [],
     workingFemaleBanglaVoices: [],
@@ -1867,96 +2120,51 @@ export async function runSpeechifyDebugCheck(
   }
 
   const fetchImpl = options.fetchFn ?? fetch;
-  let voicesResponse: Response;
+  let catalogResult: Awaited<ReturnType<typeof fetchPaginatedSpeechifyCatalog>>;
   try {
-    voicesResponse = await fetchImpl(voicesEndpoint, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch (err) {
-    const msg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', apiKey);
-    baseReport.voicesErrorBody = msg;
-    console.error('[speechify-call]', {
-      endpoint: voicesEndpoint,
-      method: 'GET',
-      voice_id: null,
-      language: 'bn',
-      model: null,
-      statusCode: null,
-      responseBody: msg,
-    });
-    return baseReport;
-  }
-
-  baseReport.voicesStatusCode = voicesResponse.status;
-  const voicesRawText = await voicesResponse.text().catch(() => '');
-  console.info('[speechify-call]', {
-    endpoint: voicesEndpoint,
-    method: 'GET',
-    voice_id: null,
-    language: 'bn',
-    model: null,
-    statusCode: voicesResponse.status,
-    responseBody: redactSpeechifySecretFull(voicesRawText || voicesResponse.statusText, apiKey),
-  });
-
-  if (!voicesResponse.ok) {
-    baseReport.voicesErrorBody = redactSpeechifySecretFull(
-      voicesRawText || voicesResponse.statusText,
+    catalogResult = await fetchPaginatedSpeechifyCatalog({
       apiKey,
-    );
+      fetchFn: fetchImpl,
+      forceRefresh: true,
+    });
+    baseReport.voicesStatusCode = catalogResult.statusCode;
+  } catch (err) {
+    if (err instanceof SpeechifyError) {
+      baseReport.voicesStatusCode = err.statusCode === 502 && err.code === 'speechify_network_error' ? null : err.statusCode;
+      baseReport.voicesErrorBody = err.message;
+    } else {
+      baseReport.voicesErrorBody = redactSpeechifySecretFull(
+        err instanceof Error ? err.message : 'Network error',
+        apiKey,
+      );
+    }
     return baseReport;
   }
-
-  let parsedVoices: unknown = null;
-  try {
-    parsedVoices = JSON.parse(voicesRawText);
-  } catch {
-    baseReport.voicesErrorBody = 'Invalid JSON returned from /voices.';
-    return baseReport;
-  }
-
-  const rawList = Array.isArray(parsedVoices)
-    ? parsedVoices
-    : parsedVoices &&
-        typeof parsedVoices === 'object' &&
-        Array.isArray((parsedVoices as Record<string, unknown>).voices)
-      ? ((parsedVoices as Record<string, unknown>).voices as unknown[])
-      : [];
 
   const allVoices: SpeechifyBanglaVoice[] = [];
   const bnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }> = [];
   const countsByLocale: Record<string, number> = {};
-  const seenIds = new Set<string>();
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const id = String(rec.id ?? '').trim();
-    if (!id || seenIds.has(id)) continue;
-    seenIds.add(id);
-    const bnLocale = extractBanglaLocale(rec);
-    const primaryLocale = bnLocale ?? extractVoicePrimaryLocale(rec);
-    const gender = normalizeVoiceGender(rec.gender);
-    allVoices.push({
-      id,
-      display_name: String(rec.display_name ?? rec.displayName ?? rec.name ?? id).trim(),
-      gender,
-      locale: primaryLocale,
-    });
-    countsByLocale[primaryLocale] = (countsByLocale[primaryLocale] ?? 0) + 1;
-    if (bnLocale) {
-      bnVoices.push({ id, gender, locale: bnLocale });
+  for (const item of catalogResult.catalog) {
+    allVoices.push(item.voice);
+    countsByLocale[item.voice.locale] = (countsByLocale[item.voice.locale] ?? 0) + 1;
+    if (item.bnLocale) {
+      bnVoices.push({
+        id: item.voice.id,
+        gender: item.voice.gender,
+        locale: item.bnLocale,
+      });
     }
   }
 
+  const split = splitBanglaVoices(allVoices);
   baseReport.totalVoiceCount = allVoices.length;
   baseReport.countsByLocale = countsByLocale;
   baseReport.allVoices = allVoices;
   baseReport.bnVoiceCount = bnVoices.length;
+  baseReport.banglaMaleCount = split.male.length;
+  baseReport.banglaFemaleCount = split.female.length;
+  baseReport.banglaMaleVoices = split.male;
+  baseReport.banglaFemaleVoices = split.female;
   baseReport.sampleBnVoices = bnVoices.slice(0, 3);
 
   // Test synthesis with up to 5 female voices from any locale speaking Bangla
@@ -2134,6 +2342,11 @@ export async function runSpeechifyDebugCheck(
     });
     if (ok) break;
   }
+
+  baseReport.testSynthesis =
+    baseReport.synthesisAttempts.find((a) => a.ok) ??
+    baseReport.synthesisAttempts[0] ??
+    null;
 
   return baseReport;
 }

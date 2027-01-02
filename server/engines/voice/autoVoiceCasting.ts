@@ -1,6 +1,8 @@
 import type { CharacterGender, CharacterImmutableTraits } from '../cinematic/characterStore.ts';
 import type { CinematicCharacterSheet } from '../cinematic/types.ts';
 import {
+  SPEECHIFY_MALE_FALLBACK_ID,
+  SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS,
   clampSpeechifyPitch,
   clampSpeechifySpeed,
   inferCharacterGender,
@@ -201,6 +203,30 @@ function selectLegacyFallbackVoice(
   return gender === 'male' ? 'Puck' : 'Kore';
 }
 
+function pickRoundRobinPool(
+  pool: SpeechifyBanglaVoice[],
+  usedVoiceIds: string[] = [],
+): SpeechifyBanglaVoice | null {
+  if (pool.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const id of usedVoiceIds) {
+    const clean = id.trim();
+    if (!clean) continue;
+    counts.set(clean, (counts.get(clean) ?? 0) + 1);
+  }
+  let best = pool[0];
+  let bestCount = counts.get(best.id) ?? 0;
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
+    const count = counts.get(candidate.id) ?? 0;
+    if (count < bestCount) {
+      best = candidate;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
 function selectNativeVoiceForLanguageAndGender(
   voices: SpeechifyBanglaVoice[],
   language: string,
@@ -208,23 +234,68 @@ function selectNativeVoiceForLanguageAndGender(
   avoidVoiceIds: string[] = [],
 ): SpeechifyBanglaVoice | null {
   if (voices.length === 0) return null;
-  const avoid = new Set(avoidVoiceIds.map((v) => v.trim()).filter(Boolean));
   const langLower = language.toLowerCase();
   const baseLang = langLower.split('-')[0];
+
+  if (baseLang === 'bn') {
+    const bnVoices = voices
+      .filter((v) => v.locale.toLowerCase().startsWith('bn'))
+      .sort((a, b) => {
+        const aRank = a.locale.toLowerCase().startsWith('bn-bd') ? 0 : a.locale.toLowerCase().startsWith('bn-in') ? 1 : 2;
+        const bRank = b.locale.toLowerCase().startsWith('bn-bd') ? 0 : b.locale.toLowerCase().startsWith('bn-in') ? 1 : 2;
+        return aRank - bRank;
+      });
+
+    const bnGenderPool = bnVoices.filter((v) => v.gender === targetGender);
+    if (bnGenderPool.length > 0) {
+      return pickRoundRobinPool(bnGenderPool, avoidVoiceIds);
+    }
+
+    if (targetGender === 'female') {
+      const testedInCatalog: SpeechifyBanglaVoice[] = [];
+      for (const fallbackId of SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS) {
+        const match = voices.find((v) => v.id.toLowerCase() === fallbackId);
+        if (match) testedInCatalog.push(match);
+      }
+      if (testedInCatalog.length > 0) {
+        return pickRoundRobinPool(testedInCatalog, avoidVoiceIds);
+      }
+      const anyFemale = voices.filter((v) => v.gender === 'female');
+      if (anyFemale.length > 0) {
+        return pickRoundRobinPool(anyFemale, avoidVoiceIds);
+      }
+      const syntheticFallbacks: SpeechifyBanglaVoice[] = SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS.map((id) => ({
+        id,
+        display_name: id,
+        gender: 'female',
+        locale: 'en-IN',
+      }));
+      return pickRoundRobinPool(syntheticFallbacks, avoidVoiceIds);
+    }
+
+    const abhijitMatch = voices.find((v) => v.id.toLowerCase() === SPEECHIFY_MALE_FALLBACK_ID);
+    if (abhijitMatch) return abhijitMatch;
+    return (
+      pickRoundRobinPool(bnVoices, avoidVoiceIds) ??
+      pickRoundRobinPool(voices.filter((v) => v.gender === 'male'), avoidVoiceIds) ?? {
+        id: SPEECHIFY_MALE_FALLBACK_ID,
+        display_name: SPEECHIFY_MALE_FALLBACK_ID,
+        gender: 'male',
+        locale: 'bn-IN',
+      }
+    );
+  }
 
   const exactLocale = voices.filter((v) => v.locale.toLowerCase() === langLower);
   const sameLang = voices.filter((v) => v.locale.toLowerCase().startsWith(baseLang));
 
-  const pick = (pool: SpeechifyBanglaVoice[]) =>
-    pool.find((v) => !avoid.has(v.id)) ?? pool[0] ?? null;
-
   return (
-    pick(exactLocale.filter((v) => v.gender === targetGender)) ??
-    pick(sameLang.filter((v) => v.gender === targetGender)) ??
-    pick(exactLocale) ??
-    pick(sameLang) ??
-    pick(voices.filter((v) => v.gender === targetGender)) ??
-    pick(voices)
+    pickRoundRobinPool(exactLocale.filter((v) => v.gender === targetGender), avoidVoiceIds) ??
+    pickRoundRobinPool(sameLang.filter((v) => v.gender === targetGender), avoidVoiceIds) ??
+    pickRoundRobinPool(exactLocale, avoidVoiceIds) ??
+    pickRoundRobinPool(sameLang, avoidVoiceIds) ??
+    pickRoundRobinPool(voices.filter((v) => v.gender === targetGender), avoidVoiceIds) ??
+    pickRoundRobinPool(voices, avoidVoiceIds)
   );
 }
 

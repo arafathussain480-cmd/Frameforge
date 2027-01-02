@@ -154,7 +154,7 @@ test('POST /api/characters auto-casts distinct native voices and PATCH records m
   const authCookie = `${SESSION_COOKIE_NAME}=${session.rawToken}`;
 
   const mockFetch: typeof fetch = async (url) => {
-    if (String(url).endsWith('/v1/voices')) {
+    if (String(url).split('?')[0].endsWith('/v1/voices')) {
       return new Response(JSON.stringify(SAMPLE_VOICES), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },

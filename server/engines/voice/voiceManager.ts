@@ -38,11 +38,13 @@ import {
   fetchAllSpeechifyVoices,
   inferCharacterGender,
   isSpeechifyConfigured,
+  normalizeBangladeshiBangla,
   resolveSpeechifyVoiceForCharacter,
   synthesizeWithSpeechify,
   type SpeechifyBanglaVoice,
   type SpeechifyServiceOptions,
 } from './speechifyTts.ts';
+import { listPronunciationEntries } from './pronunciationStore.ts';
 import {
   MITHI_HEALTH_CHECK_TIMEOUT_MS,
   USER_SAFE_VOICE_ERROR,
@@ -934,7 +936,13 @@ export class VoiceAutomationManager {
       string,
       { voiceId: string; speed: number; pitch: number; characterId: string | null }
     >();
-    const usedSpeechifyVoiceIds = new Set<string>();
+    const usedSpeechifyVoiceIds: string[] = [];
+    const pronunciationEntries = isBn
+      ? await listPronunciationEntries({
+          filePath: activeSpeechifyOpts.pronunciationFilePath,
+          usePostgresOverride: activeSpeechifyOpts.usePostgresOverride,
+        }).catch(() => [])
+      : [];
 
     const profiledLines = await this.resolveLinesWithProfiles(input.lines, input.mode);
     const segmentInputs = this.buildSegmentsFromLines({
@@ -1190,8 +1198,15 @@ export class VoiceAutomationManager {
         while (attempt < maxAttempts && !segmentSynthesized && !fallbackTriggered) {
           attempt += 1;
           try {
+            const segmentForProvider =
+              isBn && !injectedMithiStub
+                ? {
+                    ...segInput,
+                    text: normalizeBangladeshiBangla(segInput.text, pronunciationEntries),
+                  }
+                : segInput;
             const res = await provider.synthesizeSegment({
-              segment: segInput,
+              segment: segmentForProvider,
               worker: decision.chosenWorker,
               preferredDevice: decision.executionDevice ?? 'cpu',
               expressive: input.expressive,
@@ -1366,9 +1381,9 @@ export class VoiceAutomationManager {
           const startedSp = Date.now();
           try {
             const allChars = await this.characterStore.listProfiles(input.ownerUserId ?? '', true);
-            for (const ch of allChars) {
-              if (ch.speechifyVoiceId) usedSpeechifyVoiceIds.add(ch.speechifyVoiceId);
-            }
+            const savedProfileVoiceIds = allChars
+              .map((c) => c.speechifyVoiceId)
+              .filter((v): v is string => Boolean(v));
 
             const speakerKey = segInput.speakerId.trim().toLowerCase();
             const lowerName = segInput.characterName.trim().toLowerCase();
@@ -1392,7 +1407,7 @@ export class VoiceAutomationManager {
                   pitch: matchedProfile.speechifyPitch ?? 0,
                   characterId: matchedProfile.id,
                 };
-                usedSpeechifyVoiceIds.add(speakerCfg.voiceId);
+                usedSpeechifyVoiceIds.push(speakerCfg.voiceId);
               } else {
                 if (!cachedSpeechifyVoices) {
                   cachedSpeechifyVoices = await fetchAllSpeechifyVoices(activeSpeechifyOpts);
@@ -1409,7 +1424,7 @@ export class VoiceAutomationManager {
                 const resolvedVoice = await resolveSpeechifyVoiceForCharacter({
                   allVoices: cachedSpeechifyVoices,
                   targetGender: inferredGender,
-                  avoidVoiceIds: Array.from(usedSpeechifyVoiceIds),
+                  avoidVoiceIds: [...savedProfileVoiceIds, ...usedSpeechifyVoiceIds],
                   model: settings.speechifyModel,
                   language: settings.speechifyLanguage,
                   options: activeSpeechifyOpts,
@@ -1417,7 +1432,7 @@ export class VoiceAutomationManager {
                 if (resolvedVoice.note) {
                   console.warn(`[voice-fallback] ${resolvedVoice.note}`);
                 }
-                usedSpeechifyVoiceIds.add(resolvedVoice.voiceId);
+                usedSpeechifyVoiceIds.push(resolvedVoice.voiceId);
                 speakerCfg = {
                   voiceId: resolvedVoice.voiceId,
                   speed: matchedProfile?.speechifySpeed ?? 0.95,
@@ -1448,7 +1463,10 @@ export class VoiceAutomationManager {
                 model: settings.speechifyModel,
                 language: settings.speechifyLanguage,
               },
-              activeSpeechifyOpts,
+              {
+                ...activeSpeechifyOpts,
+                pronunciationEntries,
+              },
             );
             const wav = await convertMp3BufferToWav(synth.audioBuffer, {
               pitchSemitones: speakerCfg.pitch,

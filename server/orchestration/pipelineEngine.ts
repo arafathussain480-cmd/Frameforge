@@ -2837,9 +2837,9 @@ export class PipelineEngine {
             throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
           }
 
-          const usedVoiceIds = new Set<string>(
-            allChars.map((c) => c.speechifyVoiceId).filter((v): v is string => Boolean(v)),
-          );
+          const usedVoiceIds: string[] = allChars
+            .map((c) => c.speechifyVoiceId)
+            .filter((v): v is string => Boolean(v));
           const assignedBySpeaker = new Map<string, { voiceId: string; speed: number; pitch: number }>();
           const speechifyAssets: VoiceAssetSummary[] = [];
           const wavDir = path.join(ARTIFACTS_DIR, 'voice_cache', 'speechify-wav', run.id);
@@ -2877,7 +2877,7 @@ export class PipelineEngine {
                 const resolvedVoice = await resolveSpeechifyVoiceForCharacter({
                   allVoices: banglaVoices,
                   targetGender: inferredGender,
-                  avoidVoiceIds: Array.from(usedVoiceIds),
+                  avoidVoiceIds: usedVoiceIds,
                   model: voiceSettings.speechifyModel,
                   language: voiceSettings.speechifyLanguage,
                   options: spOpts,
@@ -2885,7 +2885,7 @@ export class PipelineEngine {
                 if (resolvedVoice.note) {
                   console.warn(`[voice-fallback] ${resolvedVoice.note}`);
                 }
-                usedVoiceIds.add(resolvedVoice.voiceId);
+                usedVoiceIds.push(resolvedVoice.voiceId);
                 speakerCfg = {
                   voiceId: resolvedVoice.voiceId,
                   speed: matchedProfile?.speechifySpeed ?? 0.95,

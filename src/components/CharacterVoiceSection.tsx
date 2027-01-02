@@ -265,13 +265,21 @@ export function CharacterVoiceSection({
                 ))}
               </optgroup>
             )}
-            {femaleVoices.length > 0 && (
+            {femaleVoices.length > 0 ? (
               <optgroup label="Female">
                 {femaleVoices.map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.display_name} ({v.locale})
                   </option>
                 ))}
+              </optgroup>
+            ) : (
+              <optgroup label="Female (Tested Fallbacks)">
+                <option value="aaliya">aaliya (tested fallback)</option>
+                <option value="aadhya">aadhya (tested fallback)</option>
+                <option value="abirami">abirami (tested fallback)</option>
+                <option value="aesha">aesha (tested fallback)</option>
+                <option value="aishwarya">aishwarya (tested fallback)</option>
               </optgroup>
             )}
             {otherVoices.length > 0 && (

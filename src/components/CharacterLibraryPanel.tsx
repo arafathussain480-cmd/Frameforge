@@ -585,7 +585,7 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
                         ))}
                     </optgroup>
                   )}
-                  {banglaVoices.some((v) => v.gender === 'female') && (
+                  {banglaVoices.some((v) => v.gender === 'female') ? (
                     <optgroup label="Female">
                       {banglaVoices
                         .filter((v) => v.gender === 'female')
@@ -594,6 +594,14 @@ export function CharacterLibraryPanel({ currentUser }: CharacterLibraryPanelProp
                             {v.display_name} ({v.locale})
                           </option>
                         ))}
+                    </optgroup>
+                  ) : (
+                    <optgroup label="Female (Tested Fallbacks)">
+                      <option value="aaliya">aaliya (tested fallback)</option>
+                      <option value="aadhya">aadhya (tested fallback)</option>
+                      <option value="abirami">abirami (tested fallback)</option>
+                      <option value="aesha">aesha (tested fallback)</option>
+                      <option value="aishwarya">aishwarya (tested fallback)</option>
                     </optgroup>
                   )}
                 </select>

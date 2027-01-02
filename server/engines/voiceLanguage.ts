@@ -664,7 +664,7 @@ export function normalizeTextForSpeech(
       .replace(/(^|\s)ড\.\s*/g, '$1ডক্টর ')
       .replace(/(^|\s)মো\.\s*/g, '$1মোহাম্মদ ')
       .replace(/\s+([।?!,;:])/g, '$1')
-      .replace(/([।?!,;:])([^\s"'’”)\]])/g, '$1 $2');
+      .replace(/([।?!,;]|:(?![0-9০-৯]))([^\s"'’”)\]])/g, '$1 $2');
   } else {
     out = out
       .replace(/\be\.g\./gi, 'for example')
@@ -673,7 +673,7 @@ export function normalizeTextForSpeech(
       .replace(/\betc\./gi, 'and so on')
       .replace(/\s+([?!,;:])/g, '$1')
       .replace(/\s+(\.)(?!\d)/g, '$1')
-      .replace(/([?!,;:])([^\s"'’”)\]])/g, '$1 $2');
+      .replace(/([?!,;]|:(?![0-9০-৯]))([^\s"'’”)\]])/g, '$1 $2');
   }
 
   return out.replace(/,\s*,+/g, ',').replace(/\s+/g, ' ').trim();

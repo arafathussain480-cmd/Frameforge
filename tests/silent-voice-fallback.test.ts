@@ -53,7 +53,7 @@ const MOCK_BANGLA_VOICES = [
 function createMockSpeechifyFetch(opts: { failSpeech?: boolean } = {}): typeof fetch {
   return async (url) => {
     const urlStr = String(url);
-    if (urlStr.endsWith('/v1/voices')) {
+    if (urlStr.split('?')[0].endsWith('/v1/voices')) {
       return new Response(JSON.stringify(MOCK_BANGLA_VOICES), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },

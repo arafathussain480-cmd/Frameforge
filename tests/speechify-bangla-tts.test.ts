@@ -116,7 +116,7 @@ test('Speechify routes: voice filtering, boy/girl auto-assignment with distinct 
     const headers = new Headers(init?.headers);
     assert.equal(headers.get('authorization'), 'Bearer test-speechify-secret-key');
 
-    if (urlStr.endsWith('/v1/voices')) {
+    if (urlStr.split('?')[0].endsWith('/v1/voices')) {
       return new Response(JSON.stringify(mockVoicesPayload), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },

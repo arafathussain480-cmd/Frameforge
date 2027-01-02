@@ -36,7 +36,7 @@ test('runSpeechifyDebugCheck checks key, inspects /voices, retries bn-BD -> bn -
           : undefined;
       calls.push({ url, method, body: parsedBody });
 
-      if (url.endsWith('/voices')) {
+      if (url.split('?')[0].endsWith('/voices')) {
         return new Response(
           JSON.stringify([
             { id: 'en_us_1', gender: 'male', locale: 'en-US' },
@@ -149,7 +149,7 @@ test('GET /api/debug/speechify requires admin role and returns debug report', as
 
   const fakeFetch: typeof fetch = async (input) => {
     const url = String(input);
-    if (url.endsWith('/voices')) {
+    if (url.split('?')[0].endsWith('/voices')) {
       return new Response(
         JSON.stringify([{ id: 'bn_voice_a', gender: 'male', locale: 'bn-BD' }]),
         { status: 200, headers: { 'content-type': 'application/json' } },

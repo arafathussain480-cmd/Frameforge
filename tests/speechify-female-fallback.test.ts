@@ -57,7 +57,7 @@ test('Debug endpoint returns ALL voices, locale counts, and tests 5 female voice
   clearWorkingFemaleBanglaVoiceCache();
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/voices')) {
+    if (url.split('?')[0].endsWith('/voices')) {
       return new Response(JSON.stringify(CATALOG_WITH_ONLY_ABHIJIT_BN), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -129,7 +129,7 @@ test('Production boy + girl Bangla dialogue succeeds using working cross-locale 
   const synthRequests: Array<{ voice_id: string; model: string; language: string }> = [];
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/voices')) {
+    if (url.split('?')[0].endsWith('/voices')) {
       return new Response(JSON.stringify(CATALOG_WITH_ONLY_ABHIJIT_BN), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -214,7 +214,7 @@ test('Production falls back to abhijit with raised pitch when NO female voice wo
 
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url.endsWith('/voices')) {
+    if (url.split('?')[0].endsWith('/voices')) {
       return new Response(JSON.stringify(CATALOG_WITH_ONLY_ABHIJIT_BN), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -284,7 +284,7 @@ test('POST /api/tts/test returns audio with metadata headers on success and full
   let mode: 'ok' | 'fail' = 'ok';
   const fakeFetch: typeof fetch = async (input) => {
     const url = String(input);
-    if (url.endsWith('/voices')) {
+    if (url.split('?')[0].endsWith('/voices')) {
       return new Response(JSON.stringify(CATALOG_WITH_ONLY_ABHIJIT_BN), {
         status: 200,
         headers: { 'content-type': 'application/json' },
