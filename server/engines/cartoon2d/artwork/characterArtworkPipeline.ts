@@ -985,61 +985,48 @@ export class CharacterArtworkGenerationPipeline {
       break;
     }
 
-    if (!selectedAdapter) {
+    const libraryOnlyMode = !selectedAdapter;
+    if (libraryOnlyMode) {
+      // A complete, already-approved Cloudinary character pack must remain usable
+      // even when no live provider is currently eligible. Do not block before the
+      // per-slot Cloudinary restore pass; generation still remains forbidden.
       const report: MissingCapabilityReport = {
         characterId: character.id,
         characterName: character.name,
         characterIdentityKey: identityKey,
         requiredCapabilities: [
-          'textToImage=true',
-          'supportsReferenceConditioning=true',
-          'supportsTransparency=true (valid RGBA PNG alpha pixels)',
-          'supportsIdentityConsistency=true',
-          ...(requiresMultiView ? ['supportsMultiViewConsistency=true'] : []),
-          ...(requiresExpressions ? ['supportsExpressionConsistency=true'] : []),
-          'zeroCostConfirmed=true ($0, no paid fallback, no GPU workers, no FLUX)',
-          'commercialUseAllowed=true',
+          'complete verified transparent PNG character pack in persistent library',
+          'zero-cost provider required only if any slot is missing',
         ],
         rejectedAdapters,
         providerAudit: auditCharacterArtworkProviders({ env: this.env }),
         missingArtifactSlotsCount: plannedSlots.filter((s) => !checkpoint.completedSlots[s.slot]).length,
         recommendedNextSteps: [
-          `Import a verified transparent PNG character pack for "${character.id}" using manualCharacterPackImporter (zero API cost).`,
-          'Or configure an eligible $0, no-GPU, non-FLUX provider supporting reference-image conditioning and native RGBA transparent PNG output.',
+          'Restore the complete approved character pack from Cloudinary.',
+          'If any required slot is missing, configure an eligible $0 provider or import the missing approved assets.',
         ],
       };
-      checkpoint.lastError = {
-        code: 'missing_capability',
-        message: `Blocked before generation: no eligible $0 provider supports reference-conditioned transparent PNG generation for "${character.id}".`,
-        failedSlot: null,
-        occurredAt: new Date().toISOString(),
-      };
-      persistCheckpoint('blocked_missing_capability');
-
-      return {
-        ok: false,
-        blocked: true,
-        quotaExhausted: false,
-        characterId: character.id,
-        characterIdentityKey: identityKey,
-        characterDir,
-        checkpointPath,
-        provenancePath: fs.existsSync(provenancePath) ? provenancePath : null,
-        providerId: null,
-        modelId: null,
-        providerRequestsSent: 0,
-        reusedFromCacheCount: 0,
-        cloudinaryUploadedCount: 0,
-        cloudinaryReusedCount: 0,
-        checkpoint,
-        rigAssetPack: null,
-        propPaths: {},
-        missingCapabilityReport: report,
-        errorMessage: checkpoint.lastError.message,
-      };
+      checkpoint.lastError = null;
+      persistCheckpoint('in_progress');
+      // The report is retained for diagnostics; no generation provider is selected.
+      void report;
     }
 
-    const activeCaps = selectedAdapter.getCapabilities();
+    const activeCaps: CharacterGenerationCapabilities = selectedAdapter?.getCapabilities() ?? {
+      providerId: 'cloudinary-library',
+      modelId: 'approved-persistent-assets',
+      supportsTextToImage: false,
+      supportsReferenceConditioning: true,
+      supportsImageToImage: false,
+      supportsTransparency: true,
+      supportsMultiViewConsistency: true,
+      supportsExpressionConsistency: true,
+      supportsIdentityConsistency: true,
+      commercialUseAllowed: true,
+      zeroCostConfirmed: true,
+      forbiddenForCartoon: false,
+      paidBlocked: false,
+    };
     checkpoint.providerId = activeCaps.providerId;
     checkpoint.modelId = activeCaps.modelId;
 
@@ -1259,6 +1246,14 @@ export class CharacterArtworkGenerationPipeline {
           }
           persistCheckpoint('in_progress');
           continue;
+        }
+
+        if (!selectedAdapter) {
+          throw new CharacterArtworkPipelineError(
+            'missing_capability',
+            `Persistent character pack for "${character.id}" is incomplete: missing slot "${slotItem.slot}". No eligible $0 provider is available to generate it; refusing unverified fallback artwork.`,
+            'cloudinary-library',
+          );
         }
 
         const reqId = `ff-${character.id}-${identityKey}-${slotItem.slot}-${crypto.randomUUID().slice(0, 8)}`;
