@@ -112,8 +112,13 @@ export interface VoiceWorkerHealth {
   lifecycleNote: string;
 }
 
+export type SpeechifyModelId = 'simba-3.5' | 'simba-english' | 'simba-multilingual';
+export type SpeechifyLanguageCode = 'bn-BD' | 'bn';
+
 export interface VoiceAutomationSettings {
   preferredProvider: 'auto' | VoiceProviderId;
+  speechifyModel: SpeechifyModelId;
+  speechifyLanguage: SpeechifyLanguageCode;
   defaultCartoonLanguage: SupportedVoiceLanguage;
   defaultCinematicLanguage: SupportedVoiceLanguage;
   defaultVoices: {

@@ -124,12 +124,14 @@ import {
   SpeechifyError,
   clampSpeechifyPitch,
   clampSpeechifySpeed,
+  fetchAllSpeechifyVoices,
   fetchSpeechifyBanglaVoices,
   fetchSpeechifyVoicesForLanguage,
   getSpeechifyUsageStatus,
   inferCharacterGender,
+  resolveSpeechifyVoiceForCharacter,
   runSpeechifyDebugCheck,
-  selectBanglaVoiceForGender,
+  runSpeechifyDirectTest,
   synthesizeWithSpeechify,
   type SpeechifyServiceOptions,
 } from './server/engines/voice/speechifyTts.ts';
@@ -2808,11 +2810,31 @@ export function createApp(options: CreateAppOptions = {}) {
       if (candidateProvider === 'gemini-tts') {
         res.status(400).json({
           error:
-            'Gemini TTS has been permanently removed from FrameForge voice generation. Use auto, mithi-v2-flash, or mithi-tiny.',
+            'Gemini TTS has been permanently removed from FrameForge voice generation. Use auto, mithi-v2-flash, mithi-tiny, or speechify.',
         });
         return;
       }
       patch.preferredProvider = candidateProvider;
+    }
+    if (typeof body.speechifyModel === 'string' && body.speechifyModel.trim()) {
+      const m = safeString(body.speechifyModel, 48);
+      if (m !== 'simba-3.5' && m !== 'simba-english' && m !== 'simba-multilingual') {
+        res.status(400).json({
+          error: 'Invalid speechifyModel. Use simba-3.5, simba-english, or simba-multilingual.',
+        });
+        return;
+      }
+      patch.speechifyModel = m;
+    }
+    if (typeof body.speechifyLanguage === 'string' && body.speechifyLanguage.trim()) {
+      const lang = safeString(body.speechifyLanguage, 16);
+      if (lang !== 'bn-BD' && lang !== 'bn') {
+        res.status(400).json({
+          error: 'Invalid speechifyLanguage. Use bn-BD or bn.',
+        });
+        return;
+      }
+      patch.speechifyLanguage = lang;
     }
     if (body.defaultCartoonLanguage === 'bn-BD' || body.defaultCartoonLanguage === 'en-US') {
       patch.defaultCartoonLanguage = body.defaultCartoonLanguage;
@@ -3023,10 +3045,13 @@ export function createApp(options: CreateAppOptions = {}) {
   // ------------------------------------------------------------------
   // Speechify Bangladeshi Bangla TTS (server-side proxy only)
   // ------------------------------------------------------------------
-  app.get('/api/voices/bangla', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+  app.get('/api/voices/bangla', requireAuth, asyncHandler(async (req: Request, res: Response) => {
     try {
+      const includeAll = String(req.query.all ?? '').toLowerCase() === 'true';
       const [voices, usage] = await Promise.all([
-        fetchSpeechifyBanglaVoices(activeSpeechifyOptions),
+        includeAll
+          ? fetchAllSpeechifyVoices(activeSpeechifyOptions)
+          : fetchSpeechifyBanglaVoices(activeSpeechifyOptions),
         getSpeechifyUsageStatus(activeSpeechifyOptions),
       ]);
       res.json({ voices, usage });
@@ -3042,6 +3067,35 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       res.status(502).json({
         error: 'Failed to load Bangla voices from Speechify.',
+        code: 'speechify_upstream_error',
+        retryable: true,
+      });
+    }
+  }));
+
+  app.get('/api/voices/all', requireAuth, asyncHandler(async (_req: Request, res: Response) => {
+    try {
+      const [voices, usage] = await Promise.all([
+        fetchAllSpeechifyVoices(activeSpeechifyOptions),
+        getSpeechifyUsageStatus(activeSpeechifyOptions),
+      ]);
+      const countsByLocale: Record<string, number> = {};
+      for (const v of voices) {
+        countsByLocale[v.locale] = (countsByLocale[v.locale] ?? 0) + 1;
+      }
+      res.json({ totalVoiceCount: voices.length, countsByLocale, voices, usage });
+    } catch (err) {
+      if (err instanceof SpeechifyError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          ...(err.usage ? { usage: err.usage } : {}),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: 'Failed to load voices from Speechify.',
         code: 'speechify_upstream_error',
         retryable: true,
       });
@@ -3091,7 +3145,7 @@ export function createApp(options: CreateAppOptions = {}) {
       typeof body.speed === 'number' && Number.isFinite(body.speed)
         ? clampSpeechifySpeed(body.speed)
         : clampSpeechifySpeed(character.speechifySpeed ?? 0.95);
-    const pitch =
+    let pitch =
       typeof body.pitch === 'number' && Number.isFinite(body.pitch)
         ? clampSpeechifyPitch(body.pitch)
         : clampSpeechifyPitch(character.speechifyPitch ?? 0);
@@ -3100,11 +3154,12 @@ export function createApp(options: CreateAppOptions = {}) {
     let autoAssigned = false;
 
     try {
+      const voiceSettings = await activeVoiceManager.getSettings();
       if (!resolvedVoiceId) {
-        const banglaVoices = await fetchSpeechifyBanglaVoices(activeSpeechifyOptions);
-        if (banglaVoices.length === 0) {
+        const allVoices = await fetchAllSpeechifyVoices(activeSpeechifyOptions);
+        if (allVoices.length === 0) {
           res.status(502).json({
-            error: 'Speechify returned no Bangla (bn*) voices for this API key.',
+            error: 'Speechify returned no voices for this API key.',
             code: 'no_bangla_voices',
             retryable: true,
           });
@@ -3115,16 +3170,21 @@ export function createApp(options: CreateAppOptions = {}) {
         const usedByOthers = existingProfiles
           .filter((p) => p.id !== character.id && p.speechifyVoiceId)
           .map((p) => p.speechifyVoiceId as string);
-        const picked = selectBanglaVoiceForGender(banglaVoices, targetGender, usedByOthers);
-        if (!picked) {
-          res.status(502).json({
-            error: 'Could not auto-assign a native Bangla voice for this character.',
-            code: 'no_bangla_voices',
-            retryable: true,
-          });
-          return;
+        const resolved = await resolveSpeechifyVoiceForCharacter({
+          allVoices,
+          targetGender,
+          avoidVoiceIds: usedByOthers,
+          model: voiceSettings.speechifyModel,
+          language: voiceSettings.speechifyLanguage,
+          options: activeSpeechifyOptions,
+        });
+        if (resolved.note) {
+          console.warn(`[voice-fallback] ${resolved.note}`);
         }
-        resolvedVoiceId = picked.id;
+        resolvedVoiceId = resolved.voiceId;
+        if (resolved.raisedPitchFallback) {
+          pitch = Math.max(pitch, resolved.suggestedPitch);
+        }
         autoAssigned = true;
         await activeCharacterStore.updateVoiceSettings(character.id, {
           gender: character.gender ?? (targetGender === 'male' ? 'boy' : 'girl'),
@@ -3140,6 +3200,8 @@ export function createApp(options: CreateAppOptions = {}) {
           voiceId: resolvedVoiceId,
           speed,
           pitch,
+          model: voiceSettings.speechifyModel,
+          language: voiceSettings.speechifyLanguage,
         },
         activeSpeechifyOptions,
       );
@@ -3147,6 +3209,7 @@ export function createApp(options: CreateAppOptions = {}) {
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-TTS-Provider', 'speechify');
+      res.setHeader('X-TTS-Model', result.modelUsed);
       res.setHeader('X-TTS-Voice-Id', result.voiceId);
       res.setHeader('X-TTS-Speed', String(result.speed));
       res.setHeader('X-TTS-Language', result.languageUsed);
@@ -3190,6 +3253,137 @@ export function createApp(options: CreateAppOptions = {}) {
         retryable: true,
       });
     }
+  }));
+
+  app.post('/api/tts/test', requireAuth, asyncHandler(async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const savedSettings = await activeVoiceManager.getSettings();
+    const rawProvider = String(body.provider ?? 'auto').trim().toLowerCase();
+    const provider =
+      rawProvider === 'speechify'
+        ? 'speechify'
+        : rawProvider === 'mithi' || rawProvider === 'mithi-v2-flash'
+          ? 'mithi'
+          : 'auto';
+    const rawModel = String(body.model ?? savedSettings.speechifyModel ?? 'simba-3.5').trim();
+    const model =
+      rawModel === 'simba-3.5' || rawModel === 'simba-english' || rawModel === 'simba-multilingual'
+        ? rawModel
+        : savedSettings.speechifyModel;
+    const rawLanguage = String(body.language ?? savedSettings.speechifyLanguage ?? 'bn-BD').trim();
+    const language = rawLanguage === 'bn' || rawLanguage === 'bn-BD' ? rawLanguage : savedSettings.speechifyLanguage;
+    const voiceId = typeof body.voiceId === 'string' ? body.voiceId.trim() : '';
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+
+    if (!text) {
+      res.status(400).json({
+        ok: false,
+        providerUsed: provider,
+        model,
+        voiceId,
+        language,
+        statusCode: 400,
+        responseTimeMs: 0,
+        error: 'Test text cannot be empty.',
+      });
+      return;
+    }
+
+    const sendTestAudio = (payload: {
+      providerUsed: string;
+      model: string;
+      voiceId: string;
+      language: string;
+      statusCode: number;
+      responseTimeMs: number;
+      contentType: string;
+      audioBuffer: Buffer;
+      fallbackNote?: string | null;
+    }) => {
+      res.setHeader('Content-Type', payload.contentType);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-TTS-Provider', payload.providerUsed);
+      res.setHeader('X-TTS-Model', payload.model);
+      res.setHeader('X-TTS-Voice-Id', payload.voiceId);
+      res.setHeader('X-TTS-Language', payload.language);
+      res.setHeader('X-TTS-Status', String(payload.statusCode));
+      res.setHeader('X-TTS-Response-Time-Ms', String(payload.responseTimeMs));
+      if (payload.fallbackNote) {
+        res.setHeader('X-TTS-Fallback-Note', encodeURIComponent(payload.fallbackNote.slice(0, 400)));
+      }
+      res.status(200).send(payload.audioBuffer);
+    };
+
+    if (provider === 'speechify') {
+      const result = await runSpeechifyDirectTest(
+        { text, voiceId, language, model },
+        activeSpeechifyOptions,
+      );
+      if (result.ok) {
+        sendTestAudio(result);
+        return;
+      }
+      res.status(result.statusCode >= 400 && result.statusCode <= 599 ? result.statusCode : 502).json(result);
+      return;
+    }
+
+    if (provider === 'mithi') {
+      const mithiRes = await activeVoiceManager.testMithiSynthesis({ text, language, voiceId });
+      if (mithiRes.ok) {
+        sendTestAudio(mithiRes);
+        return;
+      }
+      res.status(mithiRes.statusCode >= 400 && mithiRes.statusCode <= 599 ? mithiRes.statusCode : 502).json(mithiRes);
+      return;
+    }
+
+    // Auto fallback: try Mithi first (5s health timeout), then Speechify with selected model/language/voiceId
+    const totalStart = Date.now();
+    const mithiRes = await activeVoiceManager.testMithiSynthesis({ text, language, voiceId });
+    if (mithiRes.ok) {
+      sendTestAudio(mithiRes);
+      return;
+    }
+
+    let resolvedVoiceId = voiceId;
+    if (!resolvedVoiceId) {
+      try {
+        const voices = await fetchAllSpeechifyVoices(activeSpeechifyOptions);
+        resolvedVoiceId = voices[0]?.id ?? '';
+      } catch (err) {
+        const totalMs = Math.max(1, Date.now() - totalStart);
+        res.status(502).json({
+          ok: false,
+          providerUsed: 'speechify',
+          model,
+          voiceId: '',
+          language,
+          statusCode: 502,
+          responseTimeMs: totalMs,
+          error: `Mithi failed (${mithiRes.error}). Speechify voice lookup failed (${err instanceof Error ? err.message : String(err)}).`,
+        });
+        return;
+      }
+    }
+
+    const spRes = await runSpeechifyDirectTest(
+      { text, voiceId: resolvedVoiceId, language, model },
+      activeSpeechifyOptions,
+    );
+    const totalMs = Math.max(1, Date.now() - totalStart);
+    if (spRes.ok) {
+      sendTestAudio({
+        ...spRes,
+        responseTimeMs: totalMs,
+        fallbackNote: `Mithi unavailable (${mithiRes.error}); fell back to Speechify.`,
+      });
+      return;
+    }
+    res.status(spRes.statusCode >= 400 && spRes.statusCode <= 599 ? spRes.statusCode : 502).json({
+      ...spRes,
+      responseTimeMs: totalMs,
+      error: `Mithi failed: ${mithiRes.error} | Speechify failed (HTTP ${spRes.statusCode}): ${spRes.error}`,
+    });
   }));
 
   app.get('/api/orchestration/queue', requireAuth, (_req: Request, res: Response) => {

@@ -48,9 +48,9 @@ import {
   SpeechifyError,
   checkSpeechifyHealth,
   convertMp3BufferToWav,
-  fetchSpeechifyBanglaVoices,
+  fetchAllSpeechifyVoices,
   inferCharacterGender,
-  selectBanglaVoiceForGender,
+  resolveSpeechifyVoiceForCharacter,
   synthesizeWithSpeechify,
   type SpeechifyServiceOptions,
 } from '../engines/voice/speechifyTts.ts';
@@ -2807,10 +2807,13 @@ export class PipelineEngine {
 
           const charStore = this.deps.characterStore ?? defaultCharacterStore;
           const spOpts = this.deps.speechifyOptions;
+          const voiceSettings = this.deps.voiceManager
+            ? await this.deps.voiceManager.getSettings()
+            : { speechifyModel: 'simba-3.5' as const, speechifyLanguage: 'bn-BD' as const };
           const allChars = await charStore.listProfiles(run.ownerUserId, true);
-          let banglaVoices: Awaited<ReturnType<typeof fetchSpeechifyBanglaVoices>> = [];
+          let banglaVoices: Awaited<ReturnType<typeof fetchAllSpeechifyVoices>> = [];
           try {
-            banglaVoices = await fetchSpeechifyBanglaVoices(spOpts);
+            banglaVoices = await fetchAllSpeechifyVoices(spOpts);
           } catch (err) {
             recordVoiceFallbackDiagnostic({
               source: 'pipeline',
@@ -2871,24 +2874,30 @@ export class PipelineEngine {
                   voiceId: matchedProfile?.voiceId ?? line.requestedVoiceId,
                   immutableTraits: matchedProfile?.immutableTraits,
                 });
-                const picked = selectBanglaVoiceForGender(
-                  banglaVoices,
-                  inferredGender,
-                  Array.from(usedVoiceIds),
-                );
-                if (!picked) {
-                  throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
+                const resolvedVoice = await resolveSpeechifyVoiceForCharacter({
+                  allVoices: banglaVoices,
+                  targetGender: inferredGender,
+                  avoidVoiceIds: Array.from(usedVoiceIds),
+                  model: voiceSettings.speechifyModel,
+                  language: voiceSettings.speechifyLanguage,
+                  options: spOpts,
+                });
+                if (resolvedVoice.note) {
+                  console.warn(`[voice-fallback] ${resolvedVoice.note}`);
                 }
-                usedVoiceIds.add(picked.id);
+                usedVoiceIds.add(resolvedVoice.voiceId);
                 speakerCfg = {
-                  voiceId: picked.id,
+                  voiceId: resolvedVoice.voiceId,
                   speed: matchedProfile?.speechifySpeed ?? 0.95,
-                  pitch: matchedProfile?.speechifyPitch ?? 0,
+                  pitch:
+                    resolvedVoice.raisedPitchFallback
+                      ? Math.max(matchedProfile?.speechifyPitch ?? 0, resolvedVoice.suggestedPitch)
+                      : (matchedProfile?.speechifyPitch ?? 0),
                 };
                 if (matchedProfile) {
                   await charStore.updateVoiceSettings(matchedProfile.id, {
                     gender: matchedProfile.gender ?? (inferredGender === 'male' ? 'boy' : 'girl'),
-                    speechifyVoiceId: picked.id,
+                    speechifyVoiceId: resolvedVoice.voiceId,
                     speechifySpeed: speakerCfg.speed,
                     speechifyPitch: speakerCfg.pitch,
                   });
@@ -2904,10 +2913,14 @@ export class PipelineEngine {
                   voiceId: speakerCfg.voiceId,
                   speed: speakerCfg.speed,
                   pitch: speakerCfg.pitch,
+                  model: voiceSettings.speechifyModel,
+                  language: voiceSettings.speechifyLanguage,
                 },
                 spOpts,
               );
-              const wav = await convertMp3BufferToWav(synth.audioBuffer);
+              const wav = await convertMp3BufferToWav(synth.audioBuffer, {
+                pitchSemitones: speakerCfg.pitch,
+              });
               const outWavPath = path.join(wavDir, `${line.lineId.replace(/[^a-zA-Z0-9_-]/g, '_')}.wav`);
               fs.writeFileSync(outWavPath, wav.wavBuffer);
               wavPathByLineId.set(line.lineId, {
@@ -2921,7 +2934,7 @@ export class PipelineEngine {
                 language: synth.languageUsed,
                 emotion: line.emotionHint ?? 'normal',
                 textPreview: line.text.slice(0, 80),
-                modelUsed: 'speechify-simba-3.5',
+                modelUsed: `speechify-${synth.modelUsed}`,
                 durationSeconds: Math.max(0.2, Number(wav.durationSeconds.toFixed(2))),
                 cached: synth.cached,
                 status: synth.cached ? 'cached' : 'synthesized',

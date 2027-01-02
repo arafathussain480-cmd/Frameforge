@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getPool } from '../../db/client.ts';
 import type {
+  SpeechifyLanguageCode,
+  SpeechifyModelId,
   VoiceAutomationSettings,
   VoiceEvaluationStatus,
   VoiceJobRecord,
@@ -11,6 +13,23 @@ import type {
   VoiceQualitySampleRecord,
   VoiceUsageEvent,
 } from './types.ts';
+
+const VALID_SPEECHIFY_MODELS = new Set<SpeechifyModelId>([
+  'simba-3.5',
+  'simba-english',
+  'simba-multilingual',
+]);
+const VALID_SPEECHIFY_LANGUAGES = new Set<SpeechifyLanguageCode>(['bn-BD', 'bn']);
+
+function sanitizeSpeechifyModel(raw: unknown): SpeechifyModelId {
+  const s = String(raw ?? '').trim() as SpeechifyModelId;
+  return VALID_SPEECHIFY_MODELS.has(s) ? s : 'simba-3.5';
+}
+
+function sanitizeSpeechifyLanguage(raw: unknown): SpeechifyLanguageCode {
+  const s = String(raw ?? '').trim() as SpeechifyLanguageCode;
+  return VALID_SPEECHIFY_LANGUAGES.has(s) ? s : 'bn-BD';
+}
 
 function isPostgresEnabled(): boolean {
   return (
@@ -26,6 +45,8 @@ function getDefaultStorePath(): string {
 export function getDefaultVoiceAutomationSettings(): VoiceAutomationSettings {
   return {
     preferredProvider: 'auto',
+    speechifyModel: 'simba-3.5',
+    speechifyLanguage: 'bn-BD',
     defaultCartoonLanguage: 'bn-BD',
     defaultCinematicLanguage: 'en-US',
     defaultVoices: {
@@ -111,6 +132,8 @@ export class VoiceAutomationStore {
           ...defaults,
           ...(parsed.settings ?? {}),
           preferredProvider: sanitizedPreferred,
+          speechifyModel: sanitizeSpeechifyModel(parsed.settings?.speechifyModel),
+          speechifyLanguage: sanitizeSpeechifyLanguage(parsed.settings?.speechifyLanguage),
           allowGeminiOptionalFallback: false,
           defaultVoices: {
             ...defaults.defaultVoices,
@@ -149,7 +172,34 @@ export class VoiceAutomationStore {
   }
 
   public async getSettings(): Promise<VoiceAutomationSettings> {
-    return this.loadState().settings;
+    const base = this.loadState().settings;
+    if (this.isPg()) {
+      try {
+        const pool = getPool();
+        const res = await pool.query<{
+          voice_preferred_provider?: string | null;
+          speechify_model?: string | null;
+          speechify_language?: string | null;
+        }>(
+          'SELECT voice_preferred_provider, speechify_model, speechify_language FROM platform_settings WHERE id = 1',
+        );
+        const row = res.rows[0];
+        if (row) {
+          return {
+            ...base,
+            preferredProvider:
+              row.voice_preferred_provider && row.voice_preferred_provider !== 'gemini-tts'
+                ? (row.voice_preferred_provider as VoiceAutomationSettings['preferredProvider'])
+                : base.preferredProvider,
+            speechifyModel: sanitizeSpeechifyModel(row.speechify_model ?? base.speechifyModel),
+            speechifyLanguage: sanitizeSpeechifyLanguage(row.speechify_language ?? base.speechifyLanguage),
+          };
+        }
+      } catch {
+        // Fallback cleanly to file-backed settings if migration 013 is not applied yet
+      }
+    }
+    return base;
   }
 
   public async updateSettings(
@@ -167,9 +217,19 @@ export class VoiceAutomationStore {
           : cur.preferredProvider === 'gemini-tts'
             ? 'auto'
             : cur.preferredProvider;
+      const nextSpeechifyModel =
+        patch.speechifyModel !== undefined
+          ? sanitizeSpeechifyModel(patch.speechifyModel)
+          : sanitizeSpeechifyModel(cur.speechifyModel);
+      const nextSpeechifyLanguage =
+        patch.speechifyLanguage !== undefined
+          ? sanitizeSpeechifyLanguage(patch.speechifyLanguage)
+          : sanitizeSpeechifyLanguage(cur.speechifyLanguage);
       const next: VoiceAutomationSettings = {
         ...cur,
         preferredProvider: nextPreferred,
+        speechifyModel: nextSpeechifyModel,
+        speechifyLanguage: nextSpeechifyLanguage,
         ...(patch.defaultCartoonLanguage ? { defaultCartoonLanguage: patch.defaultCartoonLanguage } : {}),
         ...(patch.defaultCinematicLanguage ? { defaultCinematicLanguage: patch.defaultCinematicLanguage } : {}),
         ...(patch.defaultVoices
@@ -199,6 +259,27 @@ export class VoiceAutomationStore {
       };
       state.settings = next;
       this.saveState(state);
+
+      if (this.isPg()) {
+        try {
+          const pool = getPool();
+          const pgProvider = ['auto', 'mithi-v2-flash', 'mithi-tiny', 'speechify'].includes(nextPreferred)
+            ? nextPreferred
+            : 'auto';
+          await pool.query(
+            `UPDATE platform_settings
+             SET voice_preferred_provider = $1,
+                 speechify_model = $2,
+                 speechify_language = $3,
+                 updated_at = now()
+             WHERE id = 1`,
+            [pgProvider, nextSpeechifyModel, nextSpeechifyLanguage],
+          );
+        } catch {
+          // Non-fatal if Postgres migration 013 hasn't been executed yet
+        }
+      }
+
       return next;
     });
   }

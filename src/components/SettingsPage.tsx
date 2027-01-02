@@ -14,6 +14,7 @@ import { ChannelMediaSettingsCard } from './ChannelMediaSettingsCard';
 import { GitHubSetupGuide } from './GitHubSetupGuide';
 import { QuotaGovernanceCard } from './QuotaGovernanceCard';
 import { StatusText } from './StatusText';
+import { VoiceProviderTestPanel } from './VoiceProviderTestPanel';
 
 interface SettingsPageProps {
   status: SystemStatus | null;
@@ -620,9 +621,10 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
                   }}
                   className="w-full min-h-[40px] px-2.5 bg-[#0B0F1A] border border-[#243047] rounded-lg text-[#F1F5F9]"
                 >
-                  <option value="auto">Auto Mithi (bn: v2 Flash, en: Tiny)</option>
-                  <option value="mithi-v2-flash">Mithi v2 Flash (Bengali Primary, Apache-2.0)</option>
+                  <option value="auto">Auto (Mithi → Speechify fallback)</option>
+                  <option value="mithi-v2-flash">Mithi only (v2 Flash)</option>
                   <option value="mithi-tiny">Mithi Tiny (English Primary, Apache-2.0)</option>
+                  <option value="speechify">Speechify only</option>
                 </select>
               </label>
 
@@ -822,6 +824,14 @@ export function SettingsPage({ status, currentUser, onDataChanged }: SettingsPag
                 </div>
               </div>
             )}
+
+            {/* Voice Provider Test Panel */}
+            <VoiceProviderTestPanel
+              voiceStatus={voiceStatus}
+              canEdit={Boolean(currentUser && currentUser.role !== 'viewer')}
+              onVoiceStatusChange={setVoiceStatus}
+              onFeedback={setFeedback}
+            />
 
             {/* Admin-only Silent Voice Fallback Diagnostics */}
             {currentUser?.role === 'admin' && (

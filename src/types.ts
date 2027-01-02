@@ -1317,8 +1317,13 @@ export interface VoiceWorkerHealth {
   lifecycleNote: string;
 }
 
+export type SpeechifyModelId = 'simba-3.5' | 'simba-english' | 'simba-multilingual';
+export type SpeechifyLanguageCode = 'bn-BD' | 'bn';
+
 export interface VoiceAutomationSettings {
   preferredProvider: string;
+  speechifyModel?: SpeechifyModelId;
+  speechifyLanguage?: SpeechifyLanguageCode;
   defaultCartoonLanguage: 'bn-BD' | 'en-US';
   defaultCinematicLanguage: 'bn-BD' | 'en-US';
   defaultVoices: {
@@ -1420,17 +1425,32 @@ export interface SpeechifyDebugSynthesisAttempt {
   errorBody: string | null;
 }
 
+export interface SpeechifyFemaleProbeResult {
+  voiceId: string;
+  gender: 'male' | 'female' | 'neutral';
+  locale: string;
+  statusCode: number | null;
+  ok: boolean;
+  audioBytes: number;
+  errorBody: string | null;
+}
+
 export interface SpeechifyDebugReport {
   checkedAt: string;
   apiKeyConfigured: boolean;
   apiKeyLength: number;
   voicesEndpoint: string;
   voicesStatusCode: number | null;
+  totalVoiceCount: number;
+  countsByLocale: Record<string, number>;
+  allVoices: Array<{ id: string; display_name: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   bnVoiceCount: number;
   sampleBnVoices: Array<{ id: string; gender: 'male' | 'female' | 'neutral'; locale: string }>;
   voicesErrorBody: string | null;
   testPhrase: string;
   synthesisAttempts: SpeechifyDebugSynthesisAttempt[];
+  femaleBanglaProbe: SpeechifyFemaleProbeResult[];
+  workingFemaleBanglaVoices: string[];
 }
 
 export type SubtitleStyle = 'word_highlight' | 'full_line';

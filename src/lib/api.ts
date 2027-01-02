@@ -855,6 +855,103 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  getAllSpeechifyVoices: () =>
+    requestJson<{
+      totalVoiceCount: number;
+      countsByLocale: Record<string, number>;
+      voices: Array<{
+        id: string;
+        display_name: string;
+        gender: 'male' | 'female' | 'neutral';
+        locale: string;
+      }>;
+    }>('/api/voices/all'),
+  testTtsProvider: async (input: {
+    provider: 'auto' | 'mithi' | 'speechify';
+    model: string;
+    language: string;
+    voiceId: string;
+    text: string;
+  }): Promise<
+    | {
+        ok: true;
+        providerUsed: string;
+        model: string;
+        voiceId: string;
+        language: string;
+        statusCode: number;
+        responseTimeMs: number;
+        fallbackNote: string | null;
+        audioBlob: Blob;
+      }
+    | {
+        ok: false;
+        providerUsed: string;
+        model: string;
+        voiceId: string;
+        language: string;
+        statusCode: number;
+        responseTimeMs: number;
+        error: string;
+      }
+  > => {
+    const start = Date.now();
+    const reqHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'FrameForge',
+    };
+    if (inMemoryCsrfToken) {
+      reqHeaders['X-CSRF-Token'] = inMemoryCsrfToken;
+    }
+    const res = await fetch('/api/tts/test', {
+      method: 'POST',
+      headers: reqHeaders,
+      credentials: 'include',
+      body: JSON.stringify(input),
+    });
+    const clientMs = Math.max(1, Date.now() - start);
+    if (!res.ok) {
+      const textBody = await res.text().catch(() => '');
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(textBody) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+      return {
+        ok: false,
+        providerUsed: String(parsed?.providerUsed ?? input.provider),
+        model: String(parsed?.model ?? input.model),
+        voiceId: String(parsed?.voiceId ?? input.voiceId),
+        language: String(parsed?.language ?? input.language),
+        statusCode: typeof parsed?.statusCode === 'number' ? parsed.statusCode : res.status,
+        responseTimeMs:
+          typeof parsed?.responseTimeMs === 'number' ? parsed.responseTimeMs : clientMs,
+        error: String(parsed?.error ?? (textBody || res.statusText || `HTTP ${res.status}`)),
+      };
+    }
+    const audioBlob = await res.blob();
+    const rawNote = res.headers.get('X-TTS-Fallback-Note');
+    let fallbackNote: string | null = null;
+    if (rawNote) {
+      try {
+        fallbackNote = decodeURIComponent(rawNote);
+      } catch {
+        fallbackNote = rawNote;
+      }
+    }
+    return {
+      ok: true,
+      providerUsed: res.headers.get('X-TTS-Provider') ?? input.provider,
+      model: res.headers.get('X-TTS-Model') ?? input.model,
+      voiceId: res.headers.get('X-TTS-Voice-Id') ?? input.voiceId,
+      language: res.headers.get('X-TTS-Language') ?? input.language,
+      statusCode: Number(res.headers.get('X-TTS-Status') ?? res.status) || res.status,
+      responseTimeMs: Number(res.headers.get('X-TTS-Response-Time-Ms') ?? clientMs) || clientMs,
+      fallbackNote,
+      audioBlob,
+    };
+  },
   checkVoiceWorkers: () =>
     requestJson<{ workers: import('../types').VoiceWorkerHealth[]; checkedAt: string }>(
       '/api/voice/workers/check',

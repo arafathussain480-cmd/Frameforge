@@ -35,10 +35,10 @@ import {
 import {
   checkSpeechifyHealth,
   convertMp3BufferToWav,
-  fetchSpeechifyBanglaVoices,
+  fetchAllSpeechifyVoices,
   inferCharacterGender,
   isSpeechifyConfigured,
-  selectBanglaVoiceForGender,
+  resolveSpeechifyVoiceForCharacter,
   synthesizeWithSpeechify,
   type SpeechifyBanglaVoice,
   type SpeechifyServiceOptions,
@@ -520,6 +520,160 @@ export class VoiceAutomationManager {
       );
     }
     return caps;
+  }
+
+  public async getSettings() {
+    return this.store.getSettings();
+  }
+
+  public async testMithiSynthesis(input: {
+    text: string;
+    language: string;
+    voiceId?: string;
+  }): Promise<
+    | {
+        ok: true;
+        providerUsed: string;
+        model: string;
+        voiceId: string;
+        language: string;
+        statusCode: number;
+        responseTimeMs: number;
+        contentType: 'audio/wav';
+        audioBuffer: Buffer;
+      }
+    | {
+        ok: false;
+        providerUsed: string;
+        model: string;
+        voiceId: string;
+        language: string;
+        statusCode: number;
+        responseTimeMs: number;
+        error: string;
+      }
+  > {
+    const startedAt = Date.now();
+    const providerId = 'mithi-v2-flash';
+    const modelName = 'Oomni/mithi-v2-flash';
+    const langNormalized = input.language === 'en-US' ? 'en-US' : 'bn-BD';
+    const provider = this.registry.get(providerId);
+    const voiceId = (input.voiceId ?? '').trim() || 'charvi';
+
+    if (!provider) {
+      return {
+        ok: false,
+        providerUsed: providerId,
+        model: modelName,
+        voiceId,
+        language: input.language,
+        statusCode: 503,
+        responseTimeMs: Math.max(1, Date.now() - startedAt),
+        error: 'Mithi provider is not registered.',
+      };
+    }
+
+    const probe = await this.probeMithiWithinTimeout();
+    const healthyWorker = probe.workers.find(
+      (w) =>
+        w.configured &&
+        w.healthy &&
+        w.supportedProviders.includes(providerId) &&
+        ((w.supportedLanguagesByProvider?.[providerId] ?? []).includes(langNormalized) ||
+          (w.supportedLanguagesByProvider?.[providerId] ?? []).length === 0),
+    );
+
+    if (!probe.bnHealthy || !healthyWorker) {
+      const responseTimeMs = Math.max(1, Date.now() - startedAt);
+      const errMsg = probe.reason ?? 'Mithi worker is unhealthy or timed out within 5s.';
+      console.error('[mithi-test]', {
+        provider: providerId,
+        model: modelName,
+        voice_id: voiceId,
+        language: input.language,
+        statusCode: 503,
+        responseTimeMs,
+        error: errMsg,
+      });
+      return {
+        ok: false,
+        providerUsed: providerId,
+        model: modelName,
+        voiceId,
+        language: input.language,
+        statusCode: 503,
+        responseTimeMs,
+        error: errMsg,
+      };
+    }
+
+    const mappedVoice = provider.mapVoiceId(voiceId, false, langNormalized);
+    try {
+      const synth = await provider.synthesizeSegment({
+        segment: {
+          segmentId: 'tts_test_seg_1',
+          lineId: 'tts_test_line_1',
+          sceneId: 'tts_test_scene_1',
+          segmentIndex: 0,
+          totalSegmentsForLine: 1,
+          speakerId: 'tts_test',
+          characterName: 'Test Speaker',
+          requestedVoiceId: mappedVoice,
+          isNarrator: false,
+          language: langNormalized,
+          emotion: 'normal',
+          text: input.text,
+          pauseAfterMs: 0,
+        },
+        worker: healthyWorker,
+        preferredDevice: healthyWorker.device,
+      });
+      const responseTimeMs = Math.max(1, Date.now() - startedAt);
+      console.info('[mithi-test]', {
+        provider: synth.providerId,
+        model: synth.modelUsed,
+        voice_id: synth.voiceUsed,
+        language: input.language,
+        statusCode: 200,
+        responseTimeMs,
+        audioBytes: synth.wavBuffer.length,
+      });
+      return {
+        ok: true,
+        providerUsed: synth.providerId,
+        model: synth.modelUsed,
+        voiceId: synth.voiceUsed,
+        language: input.language,
+        statusCode: 200,
+        responseTimeMs,
+        contentType: 'audio/wav',
+        audioBuffer: synth.wavBuffer,
+      };
+    } catch (err) {
+      const responseTimeMs = Math.max(1, Date.now() - startedAt);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const statusCode =
+        err instanceof VoiceProviderError && err.httpStatus ? err.httpStatus : 502;
+      console.error('[mithi-test]', {
+        provider: providerId,
+        model: modelName,
+        voice_id: mappedVoice,
+        language: input.language,
+        statusCode,
+        responseTimeMs,
+        error: errMsg,
+      });
+      return {
+        ok: false,
+        providerUsed: providerId,
+        model: modelName,
+        voiceId: mappedVoice,
+        language: input.language,
+        statusCode,
+        responseTimeMs,
+        error: errMsg,
+      };
+    }
   }
 
   public async getStatus(speechifyOverride?: SpeechifyServiceOptions): Promise<VoiceSystemStatusSnapshot> {
@@ -1241,10 +1395,10 @@ export class VoiceAutomationManager {
                 usedSpeechifyVoiceIds.add(speakerCfg.voiceId);
               } else {
                 if (!cachedSpeechifyVoices) {
-                  cachedSpeechifyVoices = await fetchSpeechifyBanglaVoices(activeSpeechifyOpts);
+                  cachedSpeechifyVoices = await fetchAllSpeechifyVoices(activeSpeechifyOpts);
                 }
                 if (cachedSpeechifyVoices.length === 0) {
-                  throw new Error('Speechify returned no Bangla (bn*) voices.');
+                  throw new Error('Speechify returned no voices.');
                 }
                 const inferredGender = inferCharacterGender({
                   gender: matchedProfile?.gender,
@@ -1252,25 +1406,31 @@ export class VoiceAutomationManager {
                   voiceId: matchedProfile?.voiceId ?? segInput.requestedVoiceId,
                   immutableTraits: matchedProfile?.immutableTraits,
                 });
-                const picked = selectBanglaVoiceForGender(
-                  cachedSpeechifyVoices,
-                  inferredGender,
-                  Array.from(usedSpeechifyVoiceIds),
-                );
-                if (!picked) {
-                  throw new Error('No matching Speechify Bangla voice available.');
+                const resolvedVoice = await resolveSpeechifyVoiceForCharacter({
+                  allVoices: cachedSpeechifyVoices,
+                  targetGender: inferredGender,
+                  avoidVoiceIds: Array.from(usedSpeechifyVoiceIds),
+                  model: settings.speechifyModel,
+                  language: settings.speechifyLanguage,
+                  options: activeSpeechifyOpts,
+                });
+                if (resolvedVoice.note) {
+                  console.warn(`[voice-fallback] ${resolvedVoice.note}`);
                 }
-                usedSpeechifyVoiceIds.add(picked.id);
+                usedSpeechifyVoiceIds.add(resolvedVoice.voiceId);
                 speakerCfg = {
-                  voiceId: picked.id,
+                  voiceId: resolvedVoice.voiceId,
                   speed: matchedProfile?.speechifySpeed ?? 0.95,
-                  pitch: matchedProfile?.speechifyPitch ?? 0,
+                  pitch:
+                    resolvedVoice.raisedPitchFallback
+                      ? Math.max(matchedProfile?.speechifyPitch ?? 0, resolvedVoice.suggestedPitch)
+                      : (matchedProfile?.speechifyPitch ?? 0),
                   characterId: matchedProfile?.id ?? null,
                 };
                 if (matchedProfile) {
                   await this.characterStore.updateVoiceSettings(matchedProfile.id, {
                     gender: matchedProfile.gender ?? (inferredGender === 'male' ? 'boy' : 'girl'),
-                    speechifyVoiceId: picked.id,
+                    speechifyVoiceId: resolvedVoice.voiceId,
                     speechifySpeed: speakerCfg.speed,
                     speechifyPitch: speakerCfg.pitch,
                   });
@@ -1285,10 +1445,14 @@ export class VoiceAutomationManager {
                 voiceId: speakerCfg.voiceId,
                 speed: speakerCfg.speed,
                 pitch: speakerCfg.pitch,
+                model: settings.speechifyModel,
+                language: settings.speechifyLanguage,
               },
               activeSpeechifyOpts,
             );
-            const wav = await convertMp3BufferToWav(synth.audioBuffer);
+            const wav = await convertMp3BufferToWav(synth.audioBuffer, {
+              pitchSemitones: speakerCfg.pitch,
+            });
 
             writeAtomic(cachedWavPath, wav.wavBuffer);
             writeAtomic(
@@ -1296,7 +1460,7 @@ export class VoiceAutomationManager {
               JSON.stringify({
                 cacheKey: cp.cacheKey,
                 providerUsed: 'speechify',
-                modelUsed: 'speechify-simba-3.5',
+                modelUsed: `speechify-${synth.modelUsed}`,
                 voiceId: synth.voiceId,
                 workerId: 'speechify-api',
                 executionDevice: 'cpu',
@@ -1312,7 +1476,7 @@ export class VoiceAutomationManager {
             cp.durationSeconds = wav.durationSeconds;
             cp.elapsedGenerationMs = synth.cached ? 0 : elapsedMs;
             cp.providerUsed = 'speechify';
-            cp.modelUsed = 'speechify-simba-3.5';
+            cp.modelUsed = `speechify-${synth.modelUsed}`;
             cp.voiceId = synth.voiceId;
             cp.workerId = 'speechify-api';
             cp.executionDevice = 'cpu';

@@ -106,7 +106,10 @@ test('runSpeechifyDebugCheck checks key, inspects /voices, retries bn-BD -> bn -
     assert.equal(report.synthesisAttempts[2].statusCode, 200);
     assert.equal(report.synthesisAttempts[2].ok, true);
     assert.ok(report.synthesisAttempts[2].audioBytes > 0);
-    assert.equal('model' in (calls[3].body ?? {}), false);
+    const lastCall = calls[calls.length - 1];
+    assert.equal('model' in (lastCall.body ?? {}), false);
+    assert.equal(report.totalVoiceCount, 5);
+    assert.equal(report.femaleBanglaProbe.length, 2);
 
     // Verify API key NEVER appears in logs or serialized report
     const serialized = JSON.stringify(report);
