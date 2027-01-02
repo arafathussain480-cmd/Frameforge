@@ -1021,33 +1021,63 @@ export class CartoonAssetPipeline {
       });
     }
 
-    // Zero-cost pre-flight before generating opaque environment backgrounds in strict mode:
-    // never spend Cloudflare Neurons on backgrounds if uncached props or animals are guaranteed to fail closed.
+    // Resolve strict-mode props from local cache or Cloudinary BEFORE any environment provider spends quota.
+    // A configured store is not proof that the required asset exists; validate every restored PNG.
     if (isStrictRasterMode()) {
       if ((episode.animals ?? []).length > 0) {
         throw new Error(
           `Strict raster mode refuses procedural SVG animal packs (${(episode.animals ?? []).map((a) => a.id).join(', ')}). Stopped before generating environment backgrounds.`,
         );
       }
-      const uncachedProps: string[] = [];
-      for (const s of episode.scenes ?? []) {
-        for (const prop of s.environmentSpec?.props ?? []) {
+      const unavailableProps: string[] = [];
+      for (const scene of episode.scenes ?? []) {
+        for (const prop of scene.environmentSpec?.props ?? []) {
           const expectedPath = getPropAssetPath({ prop, cacheRootDir: this.cacheRootDir });
           const rasterPath = expectedPath.replace(/\.svg$/i, '.png');
-          let validCached = false;
+          let propBytes: Buffer | null = null;
           if (fs.existsSync(rasterPath)) {
             try {
               const cached = fs.readFileSync(rasterPath);
               const check = validateCartoonAssetBuffer(cached, 'png');
-              validCached = Boolean(check.ok && check.width && check.height && hasTransparentPngPixels(cached));
-            } catch { /* invalid cache */ }
+              if (check.ok && check.width && check.height && hasTransparentPngPixels(cached)) propBytes = cached;
+            } catch { /* Invalid cache is not production artwork. */ }
           }
-          if (!validCached) uncachedProps.push(`${s.id}:${prop.id}`);
+          if (!propBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
+            const prompt = [
+              'Create one polished, highly detailed, hand-painted 2D animated film prop as a clean isolated object.',
+              `Object: ${prop.kind}; visual state: ${prop.state ?? 'default'}; requested color: ${prop.tintHex ?? 'natural material colors'}.`,
+              'Authentic Bangladeshi family-animation art direction, rich material texture, expressive cinematic lighting, clean readable silhouette, centered full object, transparent background, no characters, no text, no labels, no watermark, not 3D, not photorealistic.',
+            ].join(' ').slice(0, 11500);
+            try {
+              const restored = await restoreCartoonArtworkFromLibrary(
+                this.cloudinary,
+                { kind: 'story_prop', prompt },
+                { dbQuery: this.dbQuery },
+              );
+              if (restored && hasTransparentPngPixels(restored.data)) {
+                const check = validateCartoonAssetBuffer(restored.data, 'png');
+                if (check.ok && check.width && check.height) {
+                  propBytes = restored.data;
+                  cloudinaryReusedCount++;
+                }
+              }
+            } catch { cloudinaryFailedCount++; }
+          }
+          if (propBytes) {
+            fs.mkdirSync(path.dirname(rasterPath), { recursive: true });
+            if (!fs.existsSync(rasterPath)) {
+              const temp = `${rasterPath}.${process.pid}.preflight.tmp`;
+              fs.writeFileSync(temp, propBytes);
+              fs.renameSync(temp, rasterPath);
+            }
+          } else {
+            unavailableProps.push(`${scene.id}:${prop.id}`);
+          }
         }
       }
-      if (uncachedProps.length > 0 && !(this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured)) {
+      if (unavailableProps.length > 0) {
         throw new Error(
-          `Required transparent PNG prop artwork is unavailable (${uncachedProps.join(', ')}). Refusing SVG fallback and stopped before spending Neurons on environment backgrounds.`,
+          `Required transparent PNG prop artwork is unavailable (${unavailableProps.join(', ')}). Cloudinary restore was attempted before environment generation; no eligible transparent free prop generator is verified. Refusing SVG fallback and stopping before spending Neurons on environment backgrounds.`,
         );
       }
     }
