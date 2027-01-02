@@ -1352,20 +1352,25 @@ export class CharacterArtworkGenerationPipeline {
       for (const entry of Object.values(checkpoint.completedSlots)) {
         assetChecksumsSha256[entry.relativePath] = entry.sha256;
       }
-      const provenance: VerifiedProviderCharacterProvenanceRecord = {
-        schemaVersion: 1,
-        source: 'verified_free_provider_artwork',
-        providerId: activeCaps.providerId,
-        modelId: activeCaps.modelId,
-        usedReferenceConditioning: true,
-        licenseConfirmed: true,
-        costUsd: 0,
-        characterId: character.id,
-        characterIdentityKey: identityKey,
-        generatedAt: new Date().toISOString(),
-        assetChecksumsSha256,
-      };
-      writeAtomic(provenancePath, JSON.stringify(provenance, null, 2));
+      if (!libraryOnlyMode) {
+        const provenance: VerifiedProviderCharacterProvenanceRecord = {
+          schemaVersion: 1,
+          source: 'verified_free_provider_artwork',
+          providerId: activeCaps.providerId,
+          modelId: activeCaps.modelId,
+          usedReferenceConditioning: true,
+          licenseConfirmed: true,
+          costUsd: 0,
+          characterId: character.id,
+          characterIdentityKey: identityKey,
+          generatedAt: new Date().toISOString(),
+          assetChecksumsSha256,
+        };
+        writeAtomic(provenancePath, JSON.stringify(provenance, null, 2));
+      } else if (fs.existsSync(provenancePath)) {
+        // Do not relabel restored library assets as newly generated provider art.
+        fs.unlinkSync(provenancePath);
+      }
       checkpoint.lastError = null;
       persistCheckpoint('completed');
 
