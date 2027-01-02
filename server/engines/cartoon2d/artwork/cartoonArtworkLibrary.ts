@@ -511,8 +511,11 @@ export async function restoreCartoonArtworkFromLibrary(
     const found = localStore.find((r) => {
       if (r.approvalStatus === 'rejected') return false;
       if (lookup.kind && r.assetKind !== lookup.kind) return false;
+      if (lookup.prompt && r.prompt !== lookup.prompt.slice(0, 12000)) return false;
+      if ((r.environmentType ?? '') !== (lookup.environmentType ?? '')) return false;
+      if ((r.timeOfDay ?? '') !== (lookup.timeOfDay ?? '')) return false;
+      if ((r.weather ?? '') !== (lookup.weather ?? '')) return false;
       if (lookup.characterIdentityKey && r.characterIdentityKey !== lookup.characterIdentityKey) return false;
-      if (lookup.environmentType && r.environmentType !== lookup.environmentType) return false;
       return true;
     });
     if (!found) return null;
