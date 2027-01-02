@@ -208,6 +208,12 @@ jobs:
           SOGNI_ZERO_COST_CONFIRMED: ${{ secrets.SOGNI_ZERO_COST_CONFIRMED }}
           SOGNI_MONTHLY_FREE_SPARK_LIMIT: ${{ secrets.SOGNI_MONTHLY_FREE_SPARK_LIMIT || '400' }}
           SOGNI_PAYMENT_METHOD_EXEMPT: ${{ secrets.SOGNI_PAYMENT_METHOD_EXEMPT }}
+          SENSENOVA_API_KEY: ${{ secrets.SENSENOVA_API_KEY }}
+          SENSENOVA_ENABLE: ${{ secrets.SENSENOVA_ENABLE }}
+          SENSENOVA_ZERO_COST_CONFIRMED: ${{ secrets.SENSENOVA_ZERO_COST_CONFIRMED }}
+          SENSENOVA_BASE_URL: ${{ secrets.SENSENOVA_BASE_URL }}
+          SENSENOVA_REGION: ${{ secrets.SENSENOVA_REGION }}
+          SENSENOVA_IMAGE_MODEL: ${{ secrets.SENSENOVA_IMAGE_MODEL }}
           REQUIRE_AI_RASTER_ARTWORK: ${{ inputs.require_ai_raster_artwork }}
           RIG_COMPILER_VERSION: ${{ inputs.rig_version }}
           REQUIRE_TTS: ${{ inputs.require_tts }}
