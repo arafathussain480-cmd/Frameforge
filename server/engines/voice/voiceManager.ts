@@ -33,7 +33,9 @@ import {
   VoiceProviderRegistry,
 } from './providers.ts';
 import {
+  buildSeededFallbackVoices,
   checkSpeechifyHealth,
+  clampSpeechifySpeed,
   convertMp3BufferToWav,
   fetchAllSpeechifyVoices,
   inferCharacterGender,
@@ -73,6 +75,31 @@ import {
 import { defaultVoiceStore, type VoiceAutomationStore } from './voiceStore.ts';
 
 const execFileAsync = promisify(execFile);
+
+const LEGACY_GEMINI_OR_MITHI_VOICE_IDS = new Set<string>([
+  'kore',
+  'puck',
+  'charon',
+  'fenrir',
+  'zephyr',
+  'charvi',
+  'satvik',
+  'ahana',
+  'anirban',
+  'vaidehi',
+  'nakul',
+  'malini',
+  'vasant',
+  'jahnavi',
+  'siddhant',
+]);
+
+function isLegacyGeminiOrMithiVoiceId(voiceId: string | null | undefined): boolean {
+  const clean = (voiceId ?? '').trim().toLowerCase();
+  if (!clean) return true;
+  if (LEGACY_GEMINI_OR_MITHI_VOICE_IDS.has(clean)) return true;
+  return clean.endsWith('-en') && LEGACY_GEMINI_OR_MITHI_VOICE_IDS.has(clean.slice(0, -3));
+}
 
 export interface VoiceDialogueLineRequest {
   lineId: string;
@@ -270,15 +297,21 @@ export async function buildTimedEpisodeVoiceWav(input: {
   outputWavPath: string;
   totalDurationSeconds?: number;
 }): Promise<{ ok: boolean; outputWavPath: string; durationSeconds: number; error: string | null }> {
-  const ready = input.segments.filter(
-    (s) => s.status === 'completed' && s.wavPath && fs.existsSync(s.wavPath),
-  );
+  const ready = input.segments.filter((s) => {
+    if (s.status !== 'completed' || !s.wavPath || !fs.existsSync(s.wavPath)) return false;
+    try {
+      const m = inspectWavBuffer(fs.readFileSync(s.wavPath));
+      return m.durationSeconds > 0.02 && m.sampleRate > 0;
+    } catch {
+      return false;
+    }
+  });
   if (ready.length === 0) {
     return {
       ok: false,
       outputWavPath: input.outputWavPath,
       durationSeconds: 0,
-      error: 'No completed voice segment WAV files available to assemble.',
+      error: 'No valid completed voice segment WAV files available to assemble.',
     };
   }
 
@@ -765,11 +798,15 @@ export class VoiceAutomationManager {
         defaultSpeakingSpeed: line.speakingSpeed,
         defaultPronunciationMap: line.pronunciationMap,
       });
+      const hasExplicitNonLegacyVoice =
+        Boolean(line.requestedVoiceId) && !isLegacyGeminiOrMithiVoiceId(line.requestedVoiceId);
       out.push({
         ...line,
-        requestedVoiceId: resolved.profile
-          ? resolved.voiceId
-          : (line.requestedVoiceId?.trim() || resolved.voiceId),
+        requestedVoiceId: hasExplicitNonLegacyVoice
+          ? line.requestedVoiceId!.trim()
+          : resolved.profile
+            ? resolved.voiceId
+            : (line.requestedVoiceId?.trim() || resolved.voiceId),
         pitchSemitones: line.pitchSemitones ?? resolved.pitchSemitones,
         speakingSpeed: line.speakingSpeed ?? resolved.speakingSpeed,
         pronunciationMap: {
@@ -896,7 +933,16 @@ export class VoiceAutomationManager {
       const allFilesExist = existing.segments.every(
         (s) => s.status === 'completed' && s.wavPath && fs.existsSync(s.wavPath),
       );
-      if (allFilesExist) {
+      const episodeWavReady =
+        input.assembleEpisodeAudio === false ||
+        existing.segments.length === 0 ||
+        Boolean(existing.mixedEpisodeWavPath && fs.existsSync(existing.mixedEpisodeWavPath));
+      const mergedLinesReady = existing.segments.every((s) => {
+        if (s.totalSegmentsForLine <= 1) return true;
+        const mp = existing.mergedLineWavPaths?.[s.lineId];
+        return Boolean(mp && fs.existsSync(mp));
+      });
+      if (allFilesExist && episodeWavReady && mergedLinesReady) {
         return existing;
       }
     }
@@ -905,6 +951,7 @@ export class VoiceAutomationManager {
     const isBn = input.language === 'bn-BD';
     const defaultPrimaryId: VoiceProviderId = isBn ? 'mithi-v2-flash' : 'mithi-tiny';
     const requestedProvider = input.preferredProvider ?? settings.preferredProvider;
+    const speechifyExplicitlyRequested = requestedProvider === 'speechify';
 
     const activeSynthOverride = input.synthesizerOverride ?? this.customTestSynth;
     const baseOverrideTarget =
@@ -915,20 +962,33 @@ export class VoiceAutomationManager {
         : undefined;
 
     const activeSpeechifyOpts = input.speechifyOptionsOverride ?? this.speechifyOptions;
-    const mithiProbe = injectedMithiStub
-      ? {
-          workers: await this.gpuManager.probeAllWorkers(),
-          timedOut: false,
-          elapsedMs: 0,
-          bnHealthy: true,
-          reason: null,
-        }
-      : await this.probeMithiWithinTimeout();
+    const mithiProbe =
+      injectedMithiStub
+        ? {
+            workers: await this.gpuManager.probeAllWorkers(),
+            timedOut: false,
+            elapsedMs: 0,
+            bnHealthy: true,
+            reason: null,
+          }
+        : speechifyExplicitlyRequested
+          ? {
+              workers: [],
+              timedOut: false,
+              elapsedMs: 0,
+              bnHealthy: false,
+              reason: 'Speechify explicitly requested for this production.',
+            }
+          : await this.probeMithiWithinTimeout();
     const workers = mithiProbe.workers;
 
-    const canUseSpeechifyFallback = isBn && !injectedMithiStub && isSpeechifyConfigured(activeSpeechifyOpts.apiKey);
+    const canUseSpeechifyFallback =
+      !injectedMithiStub &&
+      (isBn || speechifyExplicitlyRequested) &&
+      isSpeechifyConfigured(activeSpeechifyOpts.apiKey);
     let preferSpeechifyForJob =
-      isBn && !injectedMithiStub && (requestedProvider === 'speechify' || !mithiProbe.bnHealthy);
+      !injectedMithiStub &&
+      (speechifyExplicitlyRequested || (isBn && !mithiProbe.bnHealthy));
     let lastMithiFailureReason: string | null = mithiProbe.reason;
 
     let cachedSpeechifyVoices: SpeechifyBanglaVoice[] | null = null;
@@ -1370,7 +1430,7 @@ export class VoiceAutomationManager {
         }
       }
 
-      if (!segmentSynthesized && isBn && !injectedMithiStub) {
+      if (!segmentSynthesized && (isBn || speechifyExplicitlyRequested) && !injectedMithiStub) {
         preferSpeechifyForJob = true;
         const mithiFailDetail =
           lastMithiFailureReason ??
@@ -1398,22 +1458,55 @@ export class VoiceAutomationManager {
                   c.name.trim().toLowerCase() === speakerKey,
               );
 
+            const explicitManualSpeechifyVoice =
+              segInput.requestedVoiceId && !isLegacyGeminiOrMithiVoiceId(segInput.requestedVoiceId)
+                ? segInput.requestedVoiceId.trim()
+                : null;
+
+            const requestedLineSpeed =
+              typeof segInput.speakingSpeed === 'number' &&
+              Number.isFinite(segInput.speakingSpeed) &&
+              Math.abs(segInput.speakingSpeed - 1.0) >= 0.01
+                ? clampSpeechifySpeed(segInput.speakingSpeed)
+                : null;
+            const requestedLinePitch =
+              typeof segInput.pitchSemitones === 'number' &&
+              Number.isFinite(segInput.pitchSemitones) &&
+              Math.abs(segInput.pitchSemitones) >= 0.05
+                ? segInput.pitchSemitones
+                : null;
+
             let speakerCfg = assignedSpeechifyBySpeaker.get(speakerKey);
             if (!speakerCfg) {
-              if (matchedProfile?.speechifyVoiceId) {
+              if (explicitManualSpeechifyVoice) {
+                speakerCfg = {
+                  voiceId: explicitManualSpeechifyVoice,
+                  speed: requestedLineSpeed ?? matchedProfile?.speechifySpeed ?? 0.95,
+                  pitch: requestedLinePitch ?? matchedProfile?.speechifyPitch ?? 0,
+                  characterId: matchedProfile?.id ?? null,
+                };
+                usedSpeechifyVoiceIds.push(speakerCfg.voiceId);
+              } else if (matchedProfile?.speechifyVoiceId) {
                 speakerCfg = {
                   voiceId: matchedProfile.speechifyVoiceId,
-                  speed: matchedProfile.speechifySpeed ?? 0.95,
-                  pitch: matchedProfile.speechifyPitch ?? 0,
+                  speed: requestedLineSpeed ?? matchedProfile.speechifySpeed ?? 0.95,
+                  pitch: requestedLinePitch ?? matchedProfile.speechifyPitch ?? 0,
                   characterId: matchedProfile.id,
                 };
                 usedSpeechifyVoiceIds.push(speakerCfg.voiceId);
               } else {
                 if (!cachedSpeechifyVoices) {
-                  cachedSpeechifyVoices = await fetchAllSpeechifyVoices(activeSpeechifyOpts);
-                }
-                if (cachedSpeechifyVoices.length === 0) {
-                  throw new Error('Speechify returned no voices.');
+                  try {
+                    const fetchedVoices = await fetchAllSpeechifyVoices(activeSpeechifyOpts);
+                    cachedSpeechifyVoices =
+                      fetchedVoices.length > 0 ? fetchedVoices : buildSeededFallbackVoices();
+                  } catch (catalogErr) {
+                    console.warn(
+                      '[voice-fallback] Speechify /v1/voices catalog unavailable in production; using tested Speechify voice fallback pool:',
+                      catalogErr instanceof Error ? catalogErr.message : String(catalogErr),
+                    );
+                    cachedSpeechifyVoices = buildSeededFallbackVoices();
+                  }
                 }
                 const inferredGender = inferCharacterGender({
                   gender: matchedProfile?.gender,
@@ -1433,13 +1526,15 @@ export class VoiceAutomationManager {
                   console.warn(`[voice-fallback] ${resolvedVoice.note}`);
                 }
                 usedSpeechifyVoiceIds.push(resolvedVoice.voiceId);
+                const resolvedBasePitch =
+                  requestedLinePitch ?? matchedProfile?.speechifyPitch ?? 0;
                 speakerCfg = {
                   voiceId: resolvedVoice.voiceId,
-                  speed: matchedProfile?.speechifySpeed ?? 0.95,
+                  speed: requestedLineSpeed ?? matchedProfile?.speechifySpeed ?? 0.95,
                   pitch:
                     resolvedVoice.raisedPitchFallback
-                      ? Math.max(matchedProfile?.speechifyPitch ?? 0, resolvedVoice.suggestedPitch)
-                      : (matchedProfile?.speechifyPitch ?? 0),
+                      ? Math.max(resolvedBasePitch, resolvedVoice.suggestedPitch)
+                      : resolvedBasePitch,
                   characterId: matchedProfile?.id ?? null,
                 };
                 if (matchedProfile) {
@@ -1461,7 +1556,9 @@ export class VoiceAutomationManager {
                 speed: speakerCfg.speed,
                 pitch: speakerCfg.pitch,
                 model: settings.speechifyModel,
-                language: settings.speechifyLanguage,
+                language: isBn
+                  ? settings.speechifyLanguage
+                  : (settings.speechifyLanguage || 'en-US'),
               },
               {
                 ...activeSpeechifyOpts,
@@ -1585,7 +1682,7 @@ export class VoiceAutomationManager {
       }
 
       if (!segmentSynthesized) {
-        if (isBn && !injectedMithiStub) {
+        if ((isBn || speechifyExplicitlyRequested) && !injectedMithiStub) {
           // Both Mithi and Speechify failed: fail cleanly with user-safe message (do NOT pause or show blocked).
           cp.status = 'failed';
           cp.error = USER_SAFE_VOICE_ERROR;
@@ -1658,7 +1755,20 @@ export class VoiceAutomationManager {
     for (const [lineId, group] of segsByLine.entries()) {
       const sorted = [...group].sort((a, b) => a.segmentIndex - b.segmentIndex);
       if (sorted.length === 1) {
-        job.mergedLineWavPaths[lineId] = sorted[0].wavPath!;
+        const singlePath = sorted[0].wavPath!;
+        const singleMetrics = inspectWavBuffer(fs.readFileSync(singlePath));
+        const validSingle = injectedMithiStub
+          ? fs.statSync(singlePath).size > 0
+          : singleMetrics.durationSeconds > 0.02 && singleMetrics.sampleRate > 0;
+        if (!validSingle) {
+          job.status = 'failed';
+          job.stage = 'failed';
+          job.pauseReason = null;
+          job.errorMessage = USER_SAFE_VOICE_ERROR;
+          job.updatedAt = new Date().toISOString();
+          return this.store.saveJob(job);
+        }
+        job.mergedLineWavPaths[lineId] = singlePath;
       } else {
         const lineKey = crypto
           .createHash('sha256')
@@ -1674,10 +1784,36 @@ export class VoiceAutomationManager {
               segments: sorted.map((s) => ({ wavPath: s.wavPath!, pauseAfterMs: s.pauseAfterMs })),
               outputWavPath: mergedPath,
             });
+            const mergedMetrics = fs.existsSync(mergedPath)
+              ? inspectWavBuffer(fs.readFileSync(mergedPath))
+              : { durationSeconds: 0, sampleRate: 0 };
+            if (mergedMetrics.durationSeconds <= 0.02 || mergedMetrics.sampleRate <= 0) {
+              throw new Error(`Merged WAV for line ${lineId} is invalid or empty.`);
+            }
             job.mergedLineWavPaths[lineId] = mergedPath;
-          } catch {
-            // Non-fatal fallback: keep first segment path if concatenation unexpectedly fails
-            job.mergedLineWavPaths[lineId] = sorted[0].wavPath!;
+          } catch (mergeErr) {
+            recordVoiceFallbackDiagnostic({
+              source: 'voice_manager',
+              episodeId: job.episodeId,
+              voiceJobId: job.voiceJobId,
+              segmentId: lineId,
+              characterId: null,
+              characterName: sorted[0]?.characterName ?? null,
+              language: input.language,
+              primaryProvider: defaultPrimaryId,
+              fallbackProvider: 'speechify',
+              reason: 'Failed to merge multi-chunk dialogue audio segments.',
+              mithiHealthy: mithiProbe.bnHealthy,
+              mithiLatencyMs: mithiProbe.elapsedMs,
+              speechifySucceeded: false,
+              speechifyError: mergeErr instanceof Error ? mergeErr.message : String(mergeErr),
+            });
+            job.status = 'failed';
+            job.stage = 'failed';
+            job.pauseReason = null;
+            job.errorMessage = USER_SAFE_VOICE_ERROR;
+            job.updatedAt = new Date().toISOString();
+            return this.store.saveJob(job);
           }
         }
       }
@@ -1690,7 +1826,32 @@ export class VoiceAutomationManager {
         segments: job.segments,
         outputWavPath: episodeWav,
       });
-      if (assembled.ok) {
+      if (!assembled.ok) {
+        if (!injectedMithiStub) {
+          recordVoiceFallbackDiagnostic({
+            source: 'voice_manager',
+            episodeId: job.episodeId,
+            voiceJobId: job.voiceJobId,
+            segmentId: null,
+            characterId: null,
+            characterName: null,
+            language: input.language,
+            primaryProvider: defaultPrimaryId,
+            fallbackProvider: 'speechify',
+            reason: 'Episode voice WAV assembly failed.',
+            mithiHealthy: mithiProbe.bnHealthy,
+            mithiLatencyMs: mithiProbe.elapsedMs,
+            speechifySucceeded: false,
+            speechifyError: assembled.error ?? 'Episode voice assembly failed.',
+          });
+          job.status = 'failed';
+          job.stage = 'failed';
+          job.pauseReason = null;
+          job.errorMessage = USER_SAFE_VOICE_ERROR;
+          job.updatedAt = new Date().toISOString();
+          return this.store.saveJob(job);
+        }
+      } else {
         job.mixedEpisodeWavPath = assembled.outputWavPath;
       }
     }

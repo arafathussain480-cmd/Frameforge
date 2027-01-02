@@ -61,8 +61,8 @@ class ProductionEventBus {
 
 export const productionEventBus = new ProductionEventBus();
 
-function readFileRuns(): ProductionRun[] {
-  const filePath = getRunsFilePath();
+function readFileRuns(filePathOverride?: string): ProductionRun[] {
+  const filePath = filePathOverride ?? getRunsFilePath();
   if (!fs.existsSync(filePath)) return [];
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
@@ -73,8 +73,8 @@ function readFileRuns(): ProductionRun[] {
   }
 }
 
-function writeFileRuns(runs: ProductionRun[]): void {
-  const filePath = getRunsFilePath();
+function writeFileRuns(runs: ProductionRun[], filePathOverride?: string): void {
+  const filePath = filePathOverride ?? getRunsFilePath();
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -156,6 +156,17 @@ function mapPgRow(row: PgProductionRow): ProductionRun {
 
 export class ProductionRunStore {
   private readonly locks = new Map<string, Promise<void>>();
+  private readonly filePath?: string;
+  private readonly usePostgresOverride?: boolean;
+
+  constructor(options: { filePath?: string; usePostgres?: boolean } = {}) {
+    this.filePath = options.filePath;
+    this.usePostgresOverride = options.usePostgres;
+  }
+
+  private get pgActive(): boolean {
+    return this.usePostgresOverride !== undefined ? this.usePostgresOverride : isPostgresEnabled();
+  }
 
   private withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(runId) ?? Promise.resolve();
@@ -196,7 +207,7 @@ export class ProductionRunStore {
       clone.logs = clone.logs.slice(-400);
     }
 
-    if (isPostgresEnabled()) {
+    if (this.pgActive) {
       try {
         const pool = getPool();
         await pool.query(
@@ -275,18 +286,18 @@ export class ProductionRunStore {
   }
 
   private saveToFile(run: ProductionRun): void {
-    const runs = readFileRuns();
+    const runs = readFileRuns(this.filePath);
     const idx = runs.findIndex((r) => r.id === run.id);
     if (idx >= 0) {
       runs[idx] = run;
     } else {
       runs.unshift(run);
     }
-    writeFileRuns(runs.slice(0, 200));
+    writeFileRuns(runs.slice(0, 200), this.filePath);
   }
 
   public async getById(id: string): Promise<ProductionRun | null> {
-    if (isPostgresEnabled()) {
+    if (this.pgActive) {
       try {
         const pool = getPool();
         const res = await pool.query<PgProductionRow>(
@@ -298,11 +309,11 @@ export class ProductionRunStore {
         // Fallback to file
       }
     }
-    return readFileRuns().find((r) => r.id === id) ?? null;
+    return readFileRuns(this.filePath).find((r) => r.id === id) ?? null;
   }
 
   public async findByIdempotencyKey(key: string): Promise<ProductionRun | null> {
-    if (isPostgresEnabled()) {
+    if (this.pgActive) {
       try {
         const pool = getPool();
         const res = await pool.query<PgProductionRow>(
@@ -314,7 +325,7 @@ export class ProductionRunStore {
         // Fallback to file
       }
     }
-    return readFileRuns().find((r) => r.idempotencyKey === key) ?? null;
+    return readFileRuns(this.filePath).find((r) => r.idempotencyKey === key) ?? null;
   }
 
   public async list(filter?: {
@@ -323,7 +334,7 @@ export class ProductionRunStore {
     mode?: string;
   }): Promise<ProductionRun[]> {
     let rows: ProductionRun[] = [];
-    if (isPostgresEnabled()) {
+    if (this.pgActive) {
       try {
         const pool = getPool();
         const res = filter?.ownerUserId
@@ -336,10 +347,10 @@ export class ProductionRunStore {
             );
         rows = res.rows.map(mapPgRow);
       } catch {
-        rows = readFileRuns();
+        rows = readFileRuns(this.filePath);
       }
     } else {
-      rows = readFileRuns();
+      rows = readFileRuns(this.filePath);
     }
 
     return rows

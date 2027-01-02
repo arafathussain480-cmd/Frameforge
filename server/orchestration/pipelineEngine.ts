@@ -45,13 +45,7 @@ import {
   defaultCharacterStore,
 } from '../engines/cinematic/characterStore.ts';
 import {
-  SpeechifyError,
   checkSpeechifyHealth,
-  convertMp3BufferToWav,
-  fetchAllSpeechifyVoices,
-  inferCharacterGender,
-  resolveSpeechifyVoiceForCharacter,
-  synthesizeWithSpeechify,
   type SpeechifyServiceOptions,
 } from '../engines/voice/speechifyTts.ts';
 import {
@@ -2689,6 +2683,79 @@ export class PipelineEngine {
       case 'voice_generation': {
         const lineRequests: VoiceDialogueLineRequest[] = [];
         let ttsLang: SupportedVoiceLanguage = normalizeVoiceLanguage(run.ttsLanguage, run.mode);
+        const charStore = this.deps.characterStore ?? defaultCharacterStore;
+        const legacyVoiceIds = new Set([
+          'kore',
+          'puck',
+          'charon',
+          'fenrir',
+          'zephyr',
+          'charvi',
+          'satvik',
+          'ahana',
+          'anirban',
+          'vaidehi',
+          'nakul',
+          'malini',
+          'vasant',
+          'jahnavi',
+          'siddhant',
+        ]);
+        const isNonLegacyCustomVoice = (voiceId?: string | null): boolean => {
+          const clean = (voiceId ?? '').trim().toLowerCase();
+          if (!clean) return false;
+          if (legacyVoiceIds.has(clean)) return false;
+          return !(clean.endsWith('-en') && legacyVoiceIds.has(clean.slice(0, -3)));
+        };
+
+        // Resolve CharacterReferenceStore bindings BEFORE building dialogue requests so parallel execution
+        // with character_asset_prep / character_reference_prep never drops saved character voice settings.
+        if (
+          run.mode === '2d_cartoon' &&
+          run.assets.manifest2d &&
+          run.assets.manifest2d.characters.some((c) => !c.characterProfileId)
+        ) {
+          try {
+            const bindRes = await bindEpisodeCharactersToLibrary({
+              manifest: run.assets.manifest2d,
+              ownerUserId: run.ownerUserId,
+              productionRunId: run.id,
+              characterStore: charStore,
+              cacheRootDir: path.join(ARTIFACTS_DIR, 'cartoon2d_assets'),
+              materializeRigPacks: false,
+            });
+            run.assets.manifest2d = bindRes.manifest;
+            await this.deps.store.mutate(
+              runId,
+              (latest) => {
+                latest.assets.manifest2d = bindRes.manifest;
+              },
+              'stage_update',
+            );
+          } catch {
+            // Non-fatal: fall through to name/ID profile lookup below.
+          }
+        }
+
+        const savedProfiles = await charStore.listProfiles(run.ownerUserId, true).catch(() => []);
+        const findSavedProfile = (
+          profileId?: string | null,
+          speakerId?: string | null,
+          speakerName?: string | null,
+        ) => {
+          if (profileId) {
+            const byId = savedProfiles.find((p) => p.id === profileId);
+            if (byId) return byId;
+          }
+          const lowerSpk = (speakerId ?? '').trim().toLowerCase();
+          const lowerNm = (speakerName ?? '').trim().toLowerCase();
+          return savedProfiles.find(
+            (p) =>
+              (lowerSpk && p.id.toLowerCase() === lowerSpk) ||
+              (lowerNm && p.name.trim().toLowerCase() === lowerNm) ||
+              (lowerSpk && p.name.trim().toLowerCase() === lowerSpk),
+          );
+        };
 
         if (run.mode === '2d_cartoon' && run.assets.manifest2d) {
           const manifest = run.assets.manifest2d;
@@ -2705,6 +2772,9 @@ export class PipelineEngine {
             for (const line of scene.dialogue) {
               const char = charMap.get(line.speakerId);
               const isNarrator = line.speakerId === 'narrator' || !char;
+              const matchedProfile = isNarrator
+                ? undefined
+                : findSavedProfile(char?.characterProfileId, line.speakerId, char?.name);
               const direction = buildVoiceDirectionForLanguage({
                 text: line.text,
                 language: ttsLang,
@@ -2719,19 +2789,28 @@ export class PipelineEngine {
                 castVoicesInUse,
                 voiceRegistry,
               });
+              const explicitCustomVoice = isNonLegacyCustomVoice(char?.voiceId)
+                ? char!.voiceId!.trim()
+                : null;
               lineRequests.push({
                 lineId: line.id,
                 sceneId: scene.id,
                 speakerId: line.speakerId,
-                characterName: char?.name ?? 'Narrator',
-                characterProfileId: char?.characterProfileId ?? null,
-                requestedVoiceId: direction.voiceId,
+                characterName: char?.name ?? matchedProfile?.name ?? 'Narrator',
+                characterProfileId: char?.characterProfileId ?? matchedProfile?.id ?? null,
+                requestedVoiceId: explicitCustomVoice ?? direction.voiceId,
                 characterVoiceStyle: direction.style,
                 isNarrator,
                 emotionHint: direction.emotion,
                 text: line.text,
                 startOffsetSeconds: sceneBaseSec + Math.max(0, line.startOffsetSeconds),
                 expectedDurationSeconds: line.estimatedDurationSeconds,
+                ...(matchedProfile?.speechifySpeed !== undefined && matchedProfile?.speechifySpeed !== null
+                  ? { speakingSpeed: matchedProfile.speechifySpeed }
+                  : {}),
+                ...(matchedProfile?.speechifyPitch !== undefined && matchedProfile?.speechifyPitch !== null
+                  ? { pitchSemitones: matchedProfile.speechifyPitch }
+                  : {}),
               });
             }
             sceneBaseSec += scene.durationSeconds;
@@ -2755,7 +2834,12 @@ export class PipelineEngine {
                   c.id === shot.speakerId ||
                   c.name.trim().toLowerCase() === (shot.speakerId ?? '').trim().toLowerCase(),
               );
-              const isNarrator = !speaker;
+              const matchedProfile = findSavedProfile(
+                speaker?.characterProfileId,
+                speaker?.id ?? shot.speakerId,
+                speaker?.name ?? shot.speakerId,
+              );
+              const isNarrator = !speaker && !matchedProfile;
               const direction = buildVoiceDirectionForLanguage({
                 text: shot.dialogueText,
                 language: ttsLang,
@@ -2768,18 +2852,28 @@ export class PipelineEngine {
                 castVoicesInUse,
                 voiceRegistry,
               });
+              const explicitCustomVoice = isNonLegacyCustomVoice(speaker?.voiceId)
+                ? speaker!.voiceId!.trim()
+                : null;
               lineRequests.push({
                 lineId: `${shot.id}_vo`,
                 sceneId: shot.id,
                 speakerId: speaker?.id ?? shot.speakerId ?? 'narrator',
-                characterName: speaker?.name ?? shot.speakerId ?? 'Narrator',
-                requestedVoiceId: direction.voiceId,
+                characterName: speaker?.name ?? matchedProfile?.name ?? shot.speakerId ?? 'Narrator',
+                characterProfileId: speaker?.characterProfileId ?? matchedProfile?.id ?? null,
+                requestedVoiceId: explicitCustomVoice ?? direction.voiceId,
                 characterVoiceStyle: direction.style,
                 isNarrator,
                 emotionHint: direction.emotion,
                 text: shot.dialogueText,
                 startOffsetSeconds: shotBaseSec,
                 expectedDurationSeconds: Math.min(shot.durationSeconds, 4),
+                ...(matchedProfile?.speechifySpeed !== undefined && matchedProfile?.speechifySpeed !== null
+                  ? { speakingSpeed: matchedProfile.speechifySpeed }
+                  : {}),
+                ...(matchedProfile?.speechifyPitch !== undefined && matchedProfile?.speechifyPitch !== null
+                  ? { pitchSemitones: matchedProfile.speechifyPitch }
+                  : {}),
               });
             }
             shotBaseSec += shot.durationSeconds;
@@ -2797,204 +2891,6 @@ export class PipelineEngine {
               ? 'No spoken dialogue lines in manifest; music & SFX path preserved'
               : 'No voiceover lines required for cinematic shots';
           await this.deps.store.save(run, 'stage_update');
-          return;
-        }
-
-        if (run.voiceProvider === 'speechify') {
-          stage.activityMessage = 'Generating voice...';
-          stage.progressDetail = 'Generating voice...';
-          await this.deps.store.save(run, 'stage_update');
-
-          const charStore = this.deps.characterStore ?? defaultCharacterStore;
-          const spOpts = this.deps.speechifyOptions;
-          const voiceSettings = this.deps.voiceManager
-            ? await this.deps.voiceManager.getSettings()
-            : { speechifyModel: 'simba-3.5' as const, speechifyLanguage: 'bn-BD' as const };
-          const allChars = await charStore.listProfiles(run.ownerUserId, true);
-          let banglaVoices: Awaited<ReturnType<typeof fetchAllSpeechifyVoices>> = [];
-          try {
-            banglaVoices = await fetchAllSpeechifyVoices(spOpts);
-          } catch (err) {
-            recordVoiceFallbackDiagnostic({
-              source: 'pipeline',
-              episodeId: run.id,
-              voiceJobId: null,
-              segmentId: null,
-              characterId: null,
-              characterName: null,
-              language: ttsLang,
-              primaryProvider: 'speechify',
-              fallbackProvider: 'speechify',
-              reason: 'Direct Speechify voice list failed.',
-              mithiHealthy: false,
-              mithiLatencyMs: null,
-              speechifySucceeded: false,
-              speechifyError: err instanceof Error ? err.message : String(err),
-            });
-            throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
-          }
-          if (banglaVoices.length === 0) {
-            throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
-          }
-
-          const usedVoiceIds: string[] = allChars
-            .map((c) => c.speechifyVoiceId)
-            .filter((v): v is string => Boolean(v));
-          const assignedBySpeaker = new Map<string, { voiceId: string; speed: number; pitch: number }>();
-          const speechifyAssets: VoiceAssetSummary[] = [];
-          const wavDir = path.join(ARTIFACTS_DIR, 'voice_cache', 'speechify-wav', run.id);
-          fs.mkdirSync(wavDir, { recursive: true });
-          const wavPathByLineId = new Map<string, { wavPath: string; durationSeconds: number }>();
-
-          for (let i = 0; i < lineRequests.length; i += 1) {
-            const line = lineRequests[i];
-            const lowerSpeaker = line.speakerId.trim().toLowerCase();
-            const lowerName = line.characterName.trim().toLowerCase();
-            const matchedProfile =
-              (line.characterProfileId ? allChars.find((c) => c.id === line.characterProfileId) : undefined) ??
-              allChars.find(
-                (c) =>
-                  c.id.toLowerCase() === lowerSpeaker ||
-                  c.name.trim().toLowerCase() === lowerName ||
-                  c.name.trim().toLowerCase() === lowerSpeaker,
-              );
-
-            let speakerCfg = assignedBySpeaker.get(lowerSpeaker);
-            if (!speakerCfg) {
-              if (matchedProfile?.speechifyVoiceId) {
-                speakerCfg = {
-                  voiceId: matchedProfile.speechifyVoiceId,
-                  speed: matchedProfile.speechifySpeed ?? 0.95,
-                  pitch: matchedProfile.speechifyPitch ?? 0,
-                };
-              } else {
-                const inferredGender = inferCharacterGender({
-                  gender: matchedProfile?.gender,
-                  name: matchedProfile?.name ?? line.characterName,
-                  voiceId: matchedProfile?.voiceId ?? line.requestedVoiceId,
-                  immutableTraits: matchedProfile?.immutableTraits,
-                });
-                const resolvedVoice = await resolveSpeechifyVoiceForCharacter({
-                  allVoices: banglaVoices,
-                  targetGender: inferredGender,
-                  avoidVoiceIds: usedVoiceIds,
-                  model: voiceSettings.speechifyModel,
-                  language: voiceSettings.speechifyLanguage,
-                  options: spOpts,
-                });
-                if (resolvedVoice.note) {
-                  console.warn(`[voice-fallback] ${resolvedVoice.note}`);
-                }
-                usedVoiceIds.push(resolvedVoice.voiceId);
-                speakerCfg = {
-                  voiceId: resolvedVoice.voiceId,
-                  speed: matchedProfile?.speechifySpeed ?? 0.95,
-                  pitch:
-                    resolvedVoice.raisedPitchFallback
-                      ? Math.max(matchedProfile?.speechifyPitch ?? 0, resolvedVoice.suggestedPitch)
-                      : (matchedProfile?.speechifyPitch ?? 0),
-                };
-                if (matchedProfile) {
-                  await charStore.updateVoiceSettings(matchedProfile.id, {
-                    gender: matchedProfile.gender ?? (inferredGender === 'male' ? 'boy' : 'girl'),
-                    speechifyVoiceId: resolvedVoice.voiceId,
-                    speechifySpeed: speakerCfg.speed,
-                    speechifyPitch: speakerCfg.pitch,
-                  });
-                }
-              }
-              assignedBySpeaker.set(lowerSpeaker, speakerCfg);
-            }
-
-            try {
-              const synth = await synthesizeWithSpeechify(
-                {
-                  text: line.text,
-                  voiceId: speakerCfg.voiceId,
-                  speed: speakerCfg.speed,
-                  pitch: speakerCfg.pitch,
-                  model: voiceSettings.speechifyModel,
-                  language: voiceSettings.speechifyLanguage,
-                },
-                spOpts,
-              );
-              const wav = await convertMp3BufferToWav(synth.audioBuffer, {
-                pitchSemitones: speakerCfg.pitch,
-              });
-              const outWavPath = path.join(wavDir, `${line.lineId.replace(/[^a-zA-Z0-9_-]/g, '_')}.wav`);
-              fs.writeFileSync(outWavPath, wav.wavBuffer);
-              wavPathByLineId.set(line.lineId, {
-                wavPath: outWavPath,
-                durationSeconds: wav.durationSeconds,
-              });
-              speechifyAssets.push({
-                lineId: line.lineId,
-                speakerId: line.speakerId,
-                voiceId: synth.voiceId,
-                language: synth.languageUsed,
-                emotion: line.emotionHint ?? 'normal',
-                textPreview: line.text.slice(0, 80),
-                modelUsed: `speechify-${synth.modelUsed}`,
-                durationSeconds: Math.max(0.2, Number(wav.durationSeconds.toFixed(2))),
-                cached: synth.cached,
-                status: synth.cached ? 'cached' : 'synthesized',
-              });
-            } catch (err) {
-              const msg = err instanceof SpeechifyError ? err.message : (err instanceof Error ? err.message : 'Speechify synthesis failed.');
-              recordVoiceFallbackDiagnostic({
-                source: 'pipeline',
-                episodeId: run.id,
-                voiceJobId: null,
-                segmentId: line.lineId,
-                characterId: matchedProfile?.id ?? null,
-                characterName: line.characterName,
-                language: ttsLang,
-                primaryProvider: 'speechify',
-                fallbackProvider: 'speechify',
-                reason: 'Direct Speechify synthesis failed.',
-                mithiHealthy: false,
-                mithiLatencyMs: null,
-                speechifySucceeded: false,
-                speechifyError: msg,
-              });
-              throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
-            }
-          }
-
-          await this.deps.store.mutate(
-            runId,
-            (latest) => {
-              latest.blockerReason = null;
-              latest.errorMessage = null;
-              latest.assets.voiceAssets = speechifyAssets;
-              if (latest.assets.manifest2d) {
-                for (const sc of latest.assets.manifest2d.scenes) {
-                  for (const dl of sc.dialogue ?? []) {
-                    const m = wavPathByLineId.get(dl.id);
-                    if (m) {
-                      dl.audioFilePath = m.wavPath;
-                      dl.actualDurationSeconds = Number(m.durationSeconds.toFixed(3));
-                    }
-                  }
-                }
-              }
-              const st = latest.stages.find((s) => s.id === 'voice_generation');
-              if (st) {
-                st.progressPercent = 100;
-                st.progressDetail = `${speechifyAssets.length}/${lineRequests.length} voice lines ready`;
-                st.activityMessage = `Voice generated successfully (${speechifyAssets.length} line(s))`;
-                st.outputPreview = {
-                  kind: 'audio',
-                  summary: `${speechifyAssets.length} voice line(s) ready`,
-                  items: speechifyAssets.slice(0, 4).map((a) => ({
-                    label: `${a.speakerId} (${a.voiceId})`,
-                    value: `${a.language} · ${a.cached ? 'cached' : 'synthesized'}`,
-                  })),
-                };
-              }
-            },
-            'stage_update',
-          );
           return;
         }
 
@@ -3017,6 +2913,8 @@ export class PipelineEngine {
                     filePath: path.join(runCacheDir, 'voice-store.json'),
                     usePostgres: false,
                   }),
+                  characterStore: this.deps.characterStore ?? defaultCharacterStore,
+                  speechifyOptions: this.deps.speechifyOptions,
                   testSynthesizer: this.deps.synthesizeTts,
                 })
               : this.deps.voiceManager ?? defaultVoiceManager;
@@ -3099,7 +2997,10 @@ export class PipelineEngine {
               retryCount: voiceJob.retryCount,
               actualAudioDurationSeconds: voiceJob.actualAudioDurationSeconds,
               totalGenerationMs: voiceJob.totalGenerationMs,
-              pauseReason: voiceJob.status === 'completed' ? null : (ttsLang === 'bn-BD' ? null : voiceJob.pauseReason),
+              pauseReason:
+                voiceJob.status === 'completed'
+                  ? null
+                  : (ttsLang === 'bn-BD' || run.voiceProvider === 'speechify' ? null : voiceJob.pauseReason),
             };
             const st = latest.stages.find((s) => s.id === 'voice_generation');
             if (st) {
@@ -3111,7 +3012,7 @@ export class PipelineEngine {
               st.activityMessage =
                 voiceJob.status === 'completed'
                   ? `Voice generated successfully (${completedAssets.length} line(s))`
-                  : ttsLang === 'bn-BD'
+                  : (ttsLang === 'bn-BD' || run.voiceProvider === 'speechify')
                     ? USER_SAFE_VOICE_ERROR
                     : voiceJob.pauseReason ?? 'Voice generation paused cleanly with checkpoints preserved';
               st.outputPreview = {
@@ -3128,7 +3029,7 @@ export class PipelineEngine {
         );
 
         if (voiceJob.status !== 'completed') {
-          if (ttsLang === 'bn-BD' && !hasInjectedSynth) {
+          if ((ttsLang === 'bn-BD' || run.voiceProvider === 'speechify') && !hasInjectedSynth) {
             throw new StageExecutionError(USER_SAFE_VOICE_ERROR, { transient: true });
           }
           throw new StageExecutionError(
@@ -3138,10 +3039,21 @@ export class PipelineEngine {
           );
         }
 
-        // Attach finished Mithi WAV durations and merged line paths onto manifest2d so downstream rendering reuses complete multi-chunk dialogue audio.
+        // Attach finished WAV durations and merged line paths onto manifest2d so downstream rendering reuses complete multi-chunk dialogue audio.
+        let postAttachValidationError: string | null = null;
         await this.deps.store.mutate(
           runId,
           (latest) => {
+            const hasPlayableAudio = (filePath?: string | null): boolean => {
+              if (!filePath || !fs.existsSync(filePath)) return false;
+              return hasInjectedSynth ? fs.statSync(filePath).size > 0 : isValidWavFileOnDisk(filePath);
+            };
+            if (latest.mode === 'realistic_cinematic') {
+              if (!hasInjectedSynth && !hasPlayableAudio(latest.assets.mixedVoiceWavPath)) {
+                postAttachValidationError = USER_SAFE_VOICE_ERROR;
+              }
+              return;
+            }
             if (!latest.assets.manifest2d) return;
             const byLine = new Map<string, { segmentId: string; wavPath: string | null; durationSeconds: number }>();
             for (const seg of voiceJob.segments) {
@@ -3172,6 +3084,19 @@ export class PipelineEngine {
                 if (match.wavPath && isValidWavFileOnDisk(match.wavPath)) {
                   line.audioFilePath = match.wavPath;
                 }
+              }
+            }
+            // Validate every non-empty dialogue line has a real non-empty WAV on disk before proceeding to video assembly.
+            if (!hasInjectedSynth) {
+              for (const scene of latest.assets.manifest2d.scenes) {
+                for (const line of scene.dialogue ?? []) {
+                  if (!line.text?.trim()) continue;
+                  if (!hasPlayableAudio(line.audioFilePath)) {
+                    postAttachValidationError = USER_SAFE_VOICE_ERROR;
+                    break;
+                  }
+                }
+                if (postAttachValidationError) break;
               }
             }
             // Refresh SRT subtitle timings using actual WAV durations so captions stay locked to dialogue audio.
@@ -3210,6 +3135,9 @@ export class PipelineEngine {
           },
           'stage_update',
         );
+        if (postAttachValidationError) {
+          throw new StageExecutionError(postAttachValidationError, { transient: true });
+        }
         return;
       }
 

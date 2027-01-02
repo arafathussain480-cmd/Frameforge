@@ -79,15 +79,16 @@ export async function buildManifestWithSignedAssets(params: {
   signedToken?: string | null;
   mediaSettingsOverride?: ChannelMediaSettings;
   logoFilePathOverride?: string | null;
+  voiceStore?: Pick<typeof defaultVoiceStore, 'getJobById'>;
 }): Promise<EpisodeManifest> {
   const cloned = structuredClone(params.manifest);
   const baseUrl = (params.appUrl ?? '').trim().replace(/\/+$/, '');
   void params.signedToken;
 
-  // Attach completed Mithi voice segment durations & signed HTTPS URLs.
+  // Attach completed voice segment durations & signed HTTPS URLs (works for both Mithi and Speechify).
   if (params.voiceJobId) {
     try {
-      const voiceJob = await defaultVoiceStore.getJobById(params.voiceJobId);
+      const voiceJob = await (params.voiceStore ?? defaultVoiceStore).getJobById(params.voiceJobId);
       if (voiceJob) {
         const byLineId = new Map<string, { segmentId: string; downloadKey: string; durationSeconds: number; exists: boolean }>();
         for (const seg of voiceJob.segments) {

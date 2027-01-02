@@ -679,22 +679,29 @@ export async function getSpeechifyUsageStatus(
 ): Promise<SpeechifyUsageStatus> {
   const monthUtc = currentMonthUtc(options.nowFn);
   if (isPostgresEnabled(options.usePostgresOverride)) {
-    const pool = getPool();
-    const res = await pool.query<{
-      characters_used: string | number;
-      request_count: string | number;
-      cache_hit_count: string | number;
-    }>(
-      'SELECT characters_used, request_count, cache_hit_count FROM speechify_usage_monthly WHERE month_utc = $1',
-      [monthUtc],
-    );
-    const row = res.rows[0];
-    return buildUsageStatus(
-      monthUtc,
-      Number(row?.characters_used ?? 0),
-      Number(row?.request_count ?? 0),
-      Number(row?.cache_hit_count ?? 0),
-    );
+    try {
+      const pool = getPool();
+      const res = await pool.query<{
+        characters_used: string | number;
+        request_count: string | number;
+        cache_hit_count: string | number;
+      }>(
+        'SELECT characters_used, request_count, cache_hit_count FROM speechify_usage_monthly WHERE month_utc = $1',
+        [monthUtc],
+      );
+      const row = res.rows[0];
+      return buildUsageStatus(
+        monthUtc,
+        Number(row?.characters_used ?? 0),
+        Number(row?.request_count ?? 0),
+        Number(row?.cache_hit_count ?? 0),
+      );
+    } catch (err) {
+      console.warn(
+        '[speechify-usage] Postgres usage read failed; falling back to local file store:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   const filePath = options.usageFilePath ?? getDefaultUsageFilePath();
@@ -718,29 +725,36 @@ async function recordSpeechifyUsageDelta(
   const nowIso = (options.nowFn ? options.nowFn() : new Date()).toISOString();
 
   if (isPostgresEnabled(options.usePostgresOverride)) {
-    const pool = getPool();
-    const res = await pool.query<{
-      characters_used: string | number;
-      request_count: string | number;
-      cache_hit_count: string | number;
-    }>(
-      `INSERT INTO speechify_usage_monthly (month_utc, characters_used, request_count, cache_hit_count, updated_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (month_utc) DO UPDATE SET
-         characters_used = speechify_usage_monthly.characters_used + EXCLUDED.characters_used,
-         request_count = speechify_usage_monthly.request_count + EXCLUDED.request_count,
-         cache_hit_count = speechify_usage_monthly.cache_hit_count + EXCLUDED.cache_hit_count,
-         updated_at = EXCLUDED.updated_at
-       RETURNING characters_used, request_count, cache_hit_count`,
-      [monthUtc, delta.charactersAdded, delta.requestsAdded, delta.cacheHitsAdded, nowIso],
-    );
-    const row = res.rows[0];
-    return buildUsageStatus(
-      monthUtc,
-      Number(row?.characters_used ?? 0),
-      Number(row?.request_count ?? 0),
-      Number(row?.cache_hit_count ?? 0),
-    );
+    try {
+      const pool = getPool();
+      const res = await pool.query<{
+        characters_used: string | number;
+        request_count: string | number;
+        cache_hit_count: string | number;
+      }>(
+        `INSERT INTO speechify_usage_monthly (month_utc, characters_used, request_count, cache_hit_count, updated_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (month_utc) DO UPDATE SET
+           characters_used = speechify_usage_monthly.characters_used + EXCLUDED.characters_used,
+           request_count = speechify_usage_monthly.request_count + EXCLUDED.request_count,
+           cache_hit_count = speechify_usage_monthly.cache_hit_count + EXCLUDED.cache_hit_count,
+           updated_at = EXCLUDED.updated_at
+         RETURNING characters_used, request_count, cache_hit_count`,
+        [monthUtc, delta.charactersAdded, delta.requestsAdded, delta.cacheHitsAdded, nowIso],
+      );
+      const row = res.rows[0];
+      return buildUsageStatus(
+        monthUtc,
+        Number(row?.characters_used ?? 0),
+        Number(row?.request_count ?? 0),
+        Number(row?.cache_hit_count ?? 0),
+      );
+    } catch (err) {
+      console.warn(
+        '[speechify-usage] Postgres usage write failed; falling back to local file store:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   const filePath = options.usageFilePath ?? getDefaultUsageFilePath();
@@ -1539,6 +1553,27 @@ async function probeVoicesForBangla(params: {
 }
 
 /**
+ * Returns the tested Speechify male & female voice fallback pool so production can still
+ * resolve verified voices without requiring /v1/voices catalog enumeration to succeed.
+ */
+export function buildSeededFallbackVoices(): SpeechifyBanglaVoice[] {
+  return [
+    {
+      id: SPEECHIFY_MALE_FALLBACK_ID,
+      display_name: SPEECHIFY_MALE_FALLBACK_ID,
+      gender: 'male',
+      locale: 'bn-IN',
+    },
+    ...SPEECHIFY_TESTED_FEMALE_FALLBACK_IDS.map((id) => ({
+      id,
+      display_name: id,
+      gender: 'female' as const,
+      locale: 'en-IN',
+    })),
+  ];
+}
+
+/**
  * Resolves the best Speechify voice for a character without ever failing for a missing gender voice:
  * - Male: prefers bn-BD male -> bn-* male -> any bn-* voice -> any male voice -> first voice.
  * - Female: prefers bn-BD female -> bn-* female -> tests up to 5 female voices across all locales
@@ -1726,16 +1761,40 @@ export async function resolveSpeechifyVoiceForCharacter(params: {
   };
 }
 
-async function callSpeechifySpeechChunk(params: {
-  chunk: string;
+type SpeechifyRawRequestResult =
+  | {
+      ok: true;
+      audioBuffer: Buffer;
+      statusCode: number;
+      responseTimeMs: number;
+      contentType: string;
+    }
+  | {
+      ok: false;
+      statusCode: number;
+      upstreamStatus: number | null;
+      code: string;
+      retryable: boolean;
+      responseTimeMs: number;
+      error: string;
+    };
+
+async function performSpeechifyAudioSpeechRequest(params: {
+  input: string;
   voiceId: string;
   language: string;
-  model?: string;
+  model: string;
   apiKey: string;
   fetchImpl: typeof fetch;
-}): Promise<Buffer> {
+  logTag?: '[speechify-call]' | '[speechify-test]';
+}): Promise<SpeechifyRawRequestResult> {
   const endpointUrl = `${SPEECHIFY_API_BASE}/audio/speech`;
   const model = (params.model ?? '').trim() || SPEECHIFY_MODEL_ID;
+  const language = (params.language ?? '').trim() || SPEECHIFY_PRIMARY_LANGUAGE;
+  const voiceId = (params.voiceId ?? '').trim();
+  const logTag = params.logTag ?? '[speechify-call]';
+  const startedAt = Date.now();
+
   let response: Response;
   try {
     response = await params.fetchImpl(endpointUrl, {
@@ -1746,71 +1805,111 @@ async function callSpeechifySpeechChunk(params: {
         Accept: 'application/json, audio/mpeg',
       },
       body: JSON.stringify({
-        input: params.chunk,
-        voice_id: params.voiceId,
+        input: params.input,
+        voice_id: voiceId,
         audio_format: 'mp3',
-        language: params.language,
+        language,
         model,
       }),
       signal: AbortSignal.timeout(45_000),
     });
   } catch (err) {
-    const errMsg = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', params.apiKey);
-    console.error('[speechify-call]', {
+    const responseTimeMs = Math.max(1, Date.now() - startedAt);
+    const errMsg = redactSpeechifySecretFull(
+      err instanceof Error ? err.message : 'Network error',
+      params.apiKey,
+    );
+    console.error(logTag, {
       endpoint: endpointUrl,
       method: 'POST',
-      voice_id: params.voiceId,
-      language: params.language,
+      voice_id: voiceId,
+      language,
       model,
       statusCode: null,
+      responseTimeMs,
       responseBody: errMsg,
     });
-    throw err;
+    return {
+      ok: false,
+      statusCode: 502,
+      upstreamStatus: null,
+      code: 'speechify_network_error',
+      retryable: true,
+      responseTimeMs,
+      error: errMsg,
+    };
   }
+
+  const responseTimeMs = Math.max(1, Date.now() - startedAt);
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
 
   if (!response.ok) {
-    const bodyText = await response.text().catch(() => '');
-    console.error('[speechify-call]', {
+    const rawErr = await response.text().catch(() => '');
+    const redactedFull = redactSpeechifySecretFull(rawErr || response.statusText, params.apiKey);
+    console.error(logTag, {
       endpoint: endpointUrl,
       method: 'POST',
-      voice_id: params.voiceId,
-      language: params.language,
+      voice_id: voiceId,
+      language,
       model,
       statusCode: response.status,
-      responseBody: redactSpeechifySecretFull(bodyText || response.statusText, params.apiKey),
+      responseTimeMs,
+      contentType,
+      responseBody: redactedFull,
     });
-    throw new SpeechifyError(
-      `Speechify speech synthesis failed (HTTP ${response.status}, language=${params.language}): ${redactSpeechifySecret(bodyText || response.statusText, params.apiKey)}`,
-      {
-        statusCode: response.status >= 400 && response.status < 500 ? (response.status === 401 || response.status === 403 ? 502 : response.status) : 502,
-        code: response.status === 429 ? 'speechify_rate_limited' : response.status === 401 || response.status === 403 ? 'speechify_auth_failed' : 'speechify_upstream_error',
-        retryable: response.status >= 500 || response.status === 429,
-      },
-    );
+    return {
+      ok: false,
+      statusCode:
+        response.status >= 400 && response.status < 500
+          ? response.status === 401 || response.status === 403
+            ? 502
+            : response.status
+          : 502,
+      upstreamStatus: response.status,
+      code:
+        response.status === 429
+          ? 'speechify_rate_limited'
+          : response.status === 401 || response.status === 403
+            ? 'speechify_auth_failed'
+            : 'speechify_upstream_error',
+      retryable: response.status >= 500 || response.status === 429,
+      responseTimeMs,
+      error: redactedFull,
+    };
   }
 
-  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   if (contentType.includes('audio/')) {
     const ab = await response.arrayBuffer();
     const buf = Buffer.from(ab);
-    console.info('[speechify-call]', {
+    console.info(logTag, {
       endpoint: endpointUrl,
       method: 'POST',
-      voice_id: params.voiceId,
-      language: params.language,
+      voice_id: voiceId,
+      language,
       model,
       statusCode: response.status,
+      responseTimeMs,
       contentType,
       responseBody: `<binary audio ${buf.length} bytes>`,
     });
     if (buf.length === 0) {
-      throw new SpeechifyError('Speechify returned empty audio bytes.', {
+      return {
+        ok: false,
         statusCode: 502,
+        upstreamStatus: response.status,
         code: 'speechify_empty_audio',
         retryable: true,
-      });
+        responseTimeMs,
+        error: 'Speechify returned empty audio bytes.',
+      };
     }
-    return buf;
+    return {
+      ok: true,
+      audioBuffer: buf,
+      statusCode: response.status,
+      responseTimeMs,
+      contentType: contentType || 'audio/mpeg',
+    };
   }
 
   const rawText = await response.text().catch(() => '');
@@ -1826,32 +1925,107 @@ async function callSpeechifySpeechChunk(params: {
         ...json,
         audio_data: `<base64 ${String(json?.audio_data).trim().length} chars>`,
       })
-    : redactSpeechifySecretFull(rawText, params.apiKey);
-  console.info('[speechify-call]', {
-    endpoint: endpointUrl,
-    method: 'POST',
-    voice_id: params.voiceId,
-    language: params.language,
-    model,
-    statusCode: response.status,
-    contentType,
-    responseBody: loggedBody,
-  });
+    : redactSpeechifySecretFull(rawText || 'Speechify response did not include audio_data.', params.apiKey);
+  if (hasAudioData) {
+    console.info(logTag, {
+      endpoint: endpointUrl,
+      method: 'POST',
+      voice_id: voiceId,
+      language,
+      model,
+      statusCode: response.status,
+      responseTimeMs,
+      contentType,
+      responseBody: loggedBody,
+    });
+  } else {
+    console.error(logTag, {
+      endpoint: endpointUrl,
+      method: 'POST',
+      voice_id: voiceId,
+      language,
+      model,
+      statusCode: response.status,
+      responseTimeMs,
+      contentType,
+      responseBody: loggedBody,
+    });
+  }
+
+  if (!hasAudioData) {
+    return {
+      ok: false,
+      statusCode: 502,
+      upstreamStatus: response.status,
+      code: 'speechify_invalid_audio_response',
+      retryable: true,
+      responseTimeMs,
+      error: redactSpeechifySecretFull(
+        rawText || 'Speechify response did not include audio_data.',
+        params.apiKey,
+      ),
+    };
+  }
 
   const audioBuffer = decodeBase64AudioData(json?.audio_data);
   if (audioBuffer.length === 0) {
+    return {
+      ok: false,
+      statusCode: 502,
+      upstreamStatus: response.status,
+      code: 'speechify_invalid_audio_response',
+      retryable: true,
+      responseTimeMs,
+      error: 'Speechify returned empty base64 audio.',
+    };
+  }
+  return {
+    ok: true,
+    audioBuffer,
+    statusCode: response.status,
+    responseTimeMs,
+    contentType: 'audio/mpeg',
+  };
+}
+
+async function callSpeechifySpeechChunk(params: {
+  chunk: string;
+  voiceId: string;
+  language: string;
+  model?: string;
+  apiKey: string;
+  fetchImpl: typeof fetch;
+}): Promise<Buffer> {
+  const result = await performSpeechifyAudioSpeechRequest({
+    input: params.chunk,
+    voiceId: params.voiceId,
+    language: params.language,
+    model: (params.model ?? '').trim() || SPEECHIFY_MODEL_ID,
+    apiKey: params.apiKey,
+    fetchImpl: params.fetchImpl,
+    logTag: '[speechify-call]',
+  });
+  if (result.ok) {
+    return result.audioBuffer;
+  }
+  if (result.upstreamStatus !== null) {
     throw new SpeechifyError(
-      typeof json?.audio_data === 'string' && json.audio_data.trim().length > 0
-        ? 'Speechify returned empty base64 audio.'
-        : 'Speechify response did not include audio_data.',
+      `Speechify speech synthesis failed (HTTP ${result.upstreamStatus}, language=${params.language}): ${result.error.slice(0, 320)}`,
       {
-        statusCode: 502,
-        code: 'speechify_invalid_audio_response',
-        retryable: true,
+        statusCode: result.statusCode,
+        code: result.code,
+        retryable: result.retryable,
       },
     );
   }
-  return audioBuffer;
+  throw new SpeechifyError(
+    `Speechify network error (language=${params.language}): ${result.error.slice(0, 320)}`,
+    {
+      statusCode: result.statusCode,
+      code: result.code,
+      retryable: result.retryable,
+    },
+  );
 }
 
 export interface SynthesizeSpeechifyResult {
@@ -1971,7 +2145,16 @@ export async function synthesizeWithSpeechify(
   }
 
   // 4. Split text into <=400-char chunks at । ? ! boundaries
-  const chunks = splitBanglaTextIntoChunks(normalizedText, SPEECHIFY_MAX_CHUNK_CHARS);
+  const chunks = splitBanglaTextIntoChunks(normalizedText, SPEECHIFY_MAX_CHUNK_CHARS)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (chunks.length === 0) {
+    throw new SpeechifyError('Dialogue text cannot be empty.', {
+      statusCode: 400,
+      code: 'empty_text',
+      retryable: false,
+    });
+  }
   const fetchImpl = options.fetchFn ?? fetch;
   const audioChunks: Buffer[] = [];
   let languageUsed = requestedLanguage;
@@ -2116,7 +2299,11 @@ export async function convertMp3BufferToWav(
     mp3Buffer.subarray(8, 12).toString('ascii') === 'WAVE'
   ) {
     const metrics = inspectWavBuffer(mp3Buffer);
-    if (metrics.durationSeconds > 0.05) {
+    if (
+      metrics.durationSeconds > 0.05 &&
+      metrics.sampleRate > 0 &&
+      (metrics.peakAmplitude > 0.0002 || metrics.rmsAmplitude > 0.00005)
+    ) {
       return {
         wavBuffer: mp3Buffer,
         sampleRate: metrics.sampleRate || 24000,
@@ -2124,6 +2311,11 @@ export async function convertMp3BufferToWav(
         durationSeconds: metrics.durationSeconds,
       };
     }
+    throw new SpeechifyError('Speechify returned empty or silent WAV audio.', {
+      statusCode: 502,
+      code: 'speechify_invalid_audio_response',
+      retryable: true,
+    });
   }
 
   const pitchSemitones =
@@ -2145,9 +2337,10 @@ export async function convertMp3BufferToWav(
   if (Math.abs(pitchSemitones) >= 0.25) {
     const ratio = Math.pow(2, pitchSemitones / 12);
     const inv = Math.max(0.5, Math.min(2, 1 / ratio));
+    // Resample to 24kHz BEFORE asetrate so MP3s at 44.1kHz/48kHz/22.05kHz pitch-shift accurately without slowing/distorting.
     ffmpegArgs.push(
       '-af',
-      `asetrate=24000*${ratio.toFixed(4)},aresample=24000,atempo=${inv.toFixed(4)}`,
+      `aresample=24000,asetrate=24000*${ratio.toFixed(4)},aresample=24000,atempo=${inv.toFixed(4)}`,
     );
   }
   ffmpegArgs.push('-ar', '24000', '-ac', '1', '-c:a', 'pcm_s16le', tmpWav);
@@ -2157,7 +2350,11 @@ export async function convertMp3BufferToWav(
     await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 });
     const wavBuffer = fs.readFileSync(tmpWav);
     const metrics = inspectWavBuffer(wavBuffer);
-    if (metrics.durationSeconds <= 0.02) {
+    if (
+      metrics.durationSeconds <= 0.02 ||
+      metrics.sampleRate <= 0 ||
+      (metrics.peakAmplitude <= 0.0002 && metrics.rmsAmplitude <= 0.00005)
+    ) {
       throw new SpeechifyError('Converted WAV audio is invalid or empty.', {
         statusCode: 502,
         code: 'speechify_invalid_audio_response',
@@ -2596,178 +2793,37 @@ export async function runSpeechifyDirectTest(
   }
 
   const fetchImpl = options.fetchFn ?? fetch;
-  let response: Response;
-  try {
-    response = await fetchImpl(endpointUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json, audio/mpeg',
-      },
-      body: JSON.stringify({
-        input: text,
-        voice_id: voiceId,
-        audio_format: 'mp3',
-        language,
-        model,
-      }),
-      signal: AbortSignal.timeout(45_000),
-    });
-  } catch (err) {
-    const responseTimeMs = Math.max(1, Date.now() - startedAt);
-    const error = redactSpeechifySecretFull(err instanceof Error ? err.message : 'Network error', apiKey);
-    console.error('[speechify-test]', {
-      endpoint: endpointUrl,
-      method: 'POST',
-      voice_id: voiceId,
-      language,
-      model,
-      statusCode: 502,
-      responseTimeMs,
-      responseBody: error,
-    });
-    return { ok: false, providerUsed: 'speechify', model, voiceId, language, statusCode: 502, responseTimeMs, error };
-  }
-
-  const responseTimeMs = Math.max(1, Date.now() - startedAt);
-  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-
-  if (!response.ok) {
-    const rawErr = await response.text().catch(() => '');
-    const error = redactSpeechifySecretFull(rawErr || response.statusText, apiKey);
-    console.error('[speechify-test]', {
-      endpoint: endpointUrl,
-      method: 'POST',
-      voice_id: voiceId,
-      language,
-      model,
-      statusCode: response.status,
-      responseTimeMs,
-      responseBody: error,
-    });
-    return {
-      ok: false,
-      providerUsed: 'speechify',
-      model,
-      voiceId,
-      language,
-      statusCode: response.status,
-      responseTimeMs,
-      error,
-    };
-  }
-
-  if (contentType.includes('audio/')) {
-    const ab = await response.arrayBuffer();
-    const buf = Buffer.from(ab);
-    console.info('[speechify-test]', {
-      endpoint: endpointUrl,
-      method: 'POST',
-      voice_id: voiceId,
-      language,
-      model,
-      statusCode: response.status,
-      responseTimeMs,
-      contentType,
-      responseBody: `<binary audio ${buf.length} bytes>`,
-    });
-    if (buf.length === 0) {
-      return {
-        ok: false,
-        providerUsed: 'speechify',
-        model,
-        voiceId,
-        language,
-        statusCode: 502,
-        responseTimeMs,
-        error: 'Speechify returned empty audio bytes.',
-      };
-    }
-    return {
-      ok: true,
-      providerUsed: 'speechify',
-      model,
-      voiceId,
-      language,
-      statusCode: response.status,
-      responseTimeMs,
-      contentType: 'audio/mpeg',
-      audioBuffer: buf,
-    };
-  }
-
-  const rawText = await response.text().catch(() => '');
-  let json: Record<string, unknown> | null = null;
-  try {
-    json = JSON.parse(rawText) as Record<string, unknown>;
-  } catch {
-    json = null;
-  }
-  const audioData = typeof json?.audio_data === 'string' ? json.audio_data.trim() : '';
-  if (!audioData) {
-    const error = redactSpeechifySecretFull(
-      rawText || 'Speechify response did not include audio_data.',
-      apiKey,
-    );
-    console.error('[speechify-test]', {
-      endpoint: endpointUrl,
-      method: 'POST',
-      voice_id: voiceId,
-      language,
-      model,
-      statusCode: response.status,
-      responseTimeMs,
-      contentType,
-      responseBody: error,
-    });
-    return {
-      ok: false,
-      providerUsed: 'speechify',
-      model,
-      voiceId,
-      language,
-      statusCode: 502,
-      responseTimeMs,
-      error,
-    };
-  }
-
-  const audioBuffer = decodeBase64AudioData(audioData);
-  console.info('[speechify-test]', {
-    endpoint: endpointUrl,
-    method: 'POST',
-    voice_id: voiceId,
+  const result = await performSpeechifyAudioSpeechRequest({
+    input: text,
+    voiceId,
     language,
     model,
-    statusCode: response.status,
-    responseTimeMs,
-    contentType,
-    responseBody: JSON.stringify({ ...json, audio_data: `<base64 ${audioData.length} chars>` }),
+    apiKey,
+    fetchImpl,
+    logTag: '[speechify-test]',
   });
-
-  if (audioBuffer.length === 0) {
+  const totalResponseTimeMs = Math.max(1, Date.now() - startedAt);
+  if (!result.ok) {
     return {
       ok: false,
       providerUsed: 'speechify',
       model,
       voiceId,
       language,
-      statusCode: 502,
-      responseTimeMs,
-      error: 'Speechify returned empty base64 audio.',
+      statusCode: result.upstreamStatus ?? result.statusCode,
+      responseTimeMs: totalResponseTimeMs,
+      error: result.error,
     };
   }
-
   return {
     ok: true,
     providerUsed: 'speechify',
     model,
     voiceId,
     language,
-    statusCode: response.status,
-    responseTimeMs,
+    statusCode: result.statusCode,
+    responseTimeMs: totalResponseTimeMs,
     contentType: 'audio/mpeg',
-    audioBuffer,
+    audioBuffer: result.audioBuffer,
   };
 }
