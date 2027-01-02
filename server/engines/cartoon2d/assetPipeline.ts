@@ -688,8 +688,14 @@ export class CartoonAssetPipeline {
           );
         }
         if (genResult.blocked || !genResult.ok) {
+          const rejectedProviderDetails = genResult.missingCapabilityReport?.rejectedAdapters
+            .map((item) => `${item.providerId}/${item.modelId}: ${item.reasons.join('; ')}`)
+            .join(' | ');
+          const blockerDetails = rejectedProviderDetails
+            ? ` Provider checks: ${rejectedProviderDetails}`
+            : '';
           throw new Error(
-            `Character artwork generation blocked for ${character.id} (checkpoint saved at ${genResult.checkpointPath}): ${genResult.errorMessage ?? 'no eligible provider or valid artwork was produced'}`,
+            `Character artwork generation blocked for ${character.id} (checkpoint saved at ${genResult.checkpointPath}): ${genResult.errorMessage ?? 'no eligible provider or valid artwork was produced'}.${blockerDetails}`,
           );
         }
         if (genResult.ok && fs.existsSync(fullBodyPath)) {
