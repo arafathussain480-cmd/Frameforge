@@ -1041,7 +1041,11 @@ export class CartoonAssetPipeline {
             try {
               const cached = fs.readFileSync(rasterPath);
               const check = validateCartoonAssetBuffer(cached, 'png');
-              if (check.ok && check.width && check.height && hasTransparentPngPixels(cached)) propBytes = cached;
+              if (check.ok && check.width && check.height && hasTransparentPngPixels(cached)) {
+                propBytes = cached;
+                // Share the validated bytes with later scenes using the same semantic prop key.
+                restoredPropBytesByKey.set(libraryKey, cached);
+              }
             } catch { /* Invalid cache is not production artwork. */ }
           }
           if (!propBytes && this.syncCloudinary && this.cloudinary?.getConfiguration?.().configured) {
